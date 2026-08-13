@@ -1,0 +1,9 @@
+frontend_params:
+  n_feats: ${model.n_feats}
+  n_channels: 512
+  prenet: true
+
+duration_predictor_params:
+  filter_channels_dp: 512
+  kernel_size: 3
+  p_dropout: 0.1

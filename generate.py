@@ -10,7 +10,7 @@ import torch
 from tqdm.auto import tqdm
 
 # MoMoVoice imports
-from momovoice.models.momovoice_tts import MoMoVoiceTTS
+from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
@@ -117,11 +117,11 @@ def load_texts(args) -> list[dict]:
     return texts
 
 
-def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample_rate: int) -> MoMoVoiceTTS:
+def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample_rate: int) -> MoMoVoice:
     ckpt = Path(checkpoint_path)
     if not ckpt.is_file():
         raise FileNotFoundError(f"MoMoVoice checkpoint not found: {ckpt}")
-    model = MoMoVoiceTTS.load_from_checkpoint(
+    model = MoMoVoice.load_from_checkpoint(
         ckpt,
         map_location=device,
         weights_only=False,

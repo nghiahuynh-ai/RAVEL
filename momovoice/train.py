@@ -62,16 +62,16 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     log.info(f"Instantiating model <{cfg.model._target_}>")  # pylint: disable=protected-access
     model: LightningModule = hydra.utils.instantiate(cfg.model)
 
-    decoder_ckpt = cfg.model.get("decoder_pretrained_checkpoint")
-    if decoder_ckpt:
+    generator_ckpt = cfg.model.get("generator_pretrained_checkpoint")
+    if generator_ckpt:
         if cfg.get("ckpt_path"):
-            log.info("Skipping pretrained decoder load because ckpt_path is set.")
-        elif hasattr(model, "load_pretrained_decoder"):
-            decoder_strict = cfg.model.get("decoder_pretrained_strict", True)
-            log.info("Loading pretrained decoder weights from %s", decoder_ckpt)
-            model.load_pretrained_decoder(decoder_ckpt, strict=decoder_strict)
+            log.info("Skipping pretrained generator load because ckpt_path is set.")
+        elif hasattr(model, "load_pretrained_generator"):
+            generator_strict = cfg.model.get("generator_pretrained_strict", True)
+            log.info("Loading pretrained generator weights from %s", generator_ckpt)
+            model.load_pretrained_generator(generator_ckpt, strict=generator_strict)
         else:
-            raise ValueError("Configured decoder_pretrained_checkpoint, but model does not support it.")
+            raise ValueError("Configured generator_pretrained_checkpoint, but model does not support it.")
 
     log.info("Instantiating callbacks...")
     callbacks: List[Callback] = utils.instantiate_callbacks(cfg.get("callbacks"))

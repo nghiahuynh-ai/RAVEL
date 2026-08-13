@@ -14,7 +14,7 @@ from momovoice.utils.audio import mel_spectrogram_torchaudio
 class MelDataModule(LightningDataModule):
     """Lightning DataModule that yields mel-spectrogram batches only.
 
-    This is used for training the flow-matching decoder without text conditioning.
+    This is used for training an unconditional flow-matching generator.
     """
 
     def __init__(  # pylint: disable=too-many-arguments

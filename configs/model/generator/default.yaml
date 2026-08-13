@@ -1,5 +1,5 @@
 model_dim: 512
-num_layers: 2
+num_layers: 10
 num_heads: 8
 head_dim: 64
 ff_mult: 4

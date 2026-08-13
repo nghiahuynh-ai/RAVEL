@@ -69,11 +69,11 @@ def clear_device_cache(device: str):
 
 def _require_momovoice():
     try:
-        from momovoice.models.momovoice_tts import MoMoVoiceTTS
+        from momovoice.models.momovoice import MoMoVoice
         from momovoice.text import sequence_to_text, text_to_sequence
         from momovoice.utils.utils import intersperse
         return {
-            "MoMoVoiceTTS": MoMoVoiceTTS,
+            "MoMoVoice": MoMoVoice,
             "sequence_to_text": sequence_to_text,
             "text_to_sequence": text_to_sequence,
             "intersperse": intersperse,
@@ -93,7 +93,7 @@ def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample
     ckpt = Path(checkpoint_path)
     if not ckpt.is_file():
         raise FileNotFoundError(f"MoMoVoice checkpoint not found: {ckpt}")
-    model = momovoice["MoMoVoiceTTS"].load_from_checkpoint(
+    model = momovoice["MoMoVoice"].load_from_checkpoint(
         ckpt,
         map_location=device,
         weights_only=False,

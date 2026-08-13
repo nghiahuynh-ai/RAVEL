@@ -176,7 +176,7 @@ def to_numpy(tensor):
         raise TypeError("Unsupported type for conversion to numpy array")
 
 
-def get_user_data_dir(appname="momovoice_tts"):
+def get_user_data_dir(appname="momovoice"):
     """
     Args:
         appname (str): Name of application

@@ -1,4 +1,5 @@
-"""
+"""DiT-based unified speech generator.
+
 ein notation:
 b - batch
 n - sequence
@@ -35,13 +36,13 @@ def get_bigvgan_mel_spectrogram(
     fmin=0,
     fmax=None,
     center=False,
-):  # Copy from https://github.com/NVIDIA/BigVGAN/tree/main
+):
     device = waveform.device
     key = f"{n_fft}_{n_mel_channels}_{target_sample_rate}_{hop_length}_{win_length}_{fmin}_{fmax}_{device}"
 
     if key not in mel_basis_cache:
         mel = librosa_mel_fn(sr=target_sample_rate, n_fft=n_fft, n_mels=n_mel_channels, fmin=fmin, fmax=fmax)
-        mel_basis_cache[key] = torch.from_numpy(mel).float().to(device)  # TODO: why they need .float()?
+        mel_basis_cache[key] = torch.from_numpy(mel).float().to(device)
         hann_window_cache[key] = torch.hann_window(win_length).to(device)
 
     mel_basis = mel_basis_cache[key]
@@ -195,10 +196,6 @@ class ConvPositionEmbedding(nn.Module):
 
 
 def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0, theta_rescale_factor=1.0):
-    # proposed by reddit user bloc97, to rescale rotary embeddings to longer sequence length without fine-tuning
-    # has some connection to NTK literature
-    # https://www.reddit.com/r/LocalLLaMA/comments/14lz7j5/ntkaware_scaled_rope_allows_llama_models_to_have/
-    # https://github.com/lucidrains/rotary-embedding-torch/blob/main/rotary_embedding_torch/rotary_embedding_torch.py
     theta *= theta_rescale_factor ** (dim / (dim - 2))
     freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
     t = torch.arange(end, device=freqs.device)  # type: ignore
@@ -220,7 +217,7 @@ def get_pos_embed_indices(start, length, max_pos, scale=1.0):
     return pos
 
 
-# Global Response Normalization layer (Instance Normalization ?)
+# Response normalization
 
 
 class GRN(nn.Module):
@@ -235,8 +232,7 @@ class GRN(nn.Module):
         return self.gamma * (x * Nx) + self.beta + x
 
 
-# ConvNeXt-V2 Block https://github.com/facebookresearch/ConvNeXt-V2/blob/main/models/convnextv2.py
-# ref: https://github.com/bfs18/e2_tts/blob/main/rfwave/modules.py#L108
+# Convolution block
 
 
 class ConvNeXtV2Block(nn.Module):
@@ -295,10 +291,6 @@ class RMSNorm(nn.Module):
         return x
 
 
-# AdaLayerNorm
-# return with modulated x for attn input, and params for later mlp modulation
-
-
 class AdaLayerNorm(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -314,10 +306,6 @@ class AdaLayerNorm(nn.Module):
 
         x = self.norm(x) * (1 + scale_msa[:, None]) + shift_msa[:, None]
         return x, gate_msa, shift_mlp, scale_mlp, gate_mlp
-
-
-# AdaLayerNorm for final layer
-# return only with modulated x for attn input, cuz no more mlp modulation
 
 
 class AdaLayerNorm_Final(nn.Module):
@@ -354,8 +342,7 @@ class FeedForward(nn.Module):
         return self.ff(x)
 
 
-# Attention with possible joint part
-# modified from diffusers/src/diffusers/models/attention_processor.py
+# Attention
 
 
 class Attention(nn.Module):
@@ -605,7 +592,7 @@ class JointAttnProcessor:
         return x, c
 
 
-# DiT Block
+# Transformer block
 
 
 class DiTBlock(nn.Module):
@@ -657,18 +644,8 @@ class DiTBlock(nn.Module):
         return x
 
 
-# MMDiT Block https://arxiv.org/abs/2403.03206
-
-
 class MMDiTBlock(nn.Module):
-    r"""
-    modified from diffusers/src/diffusers/models/attention.py
-
-    notes.
-    _c: context related. text, cond, etc. (left part in sd3 fig2.b)
-    _x: noised input related. (right part)
-    context_pre_only: last layer only do prenorm + modulation cuz no more ffn
-    """
+    """Joint attention block."""
 
     def __init__(
         self, dim, heads, dim_head, ff_mult=4, dropout=0.1, context_dim=None, context_pre_only=False, qk_norm=None
@@ -731,7 +708,7 @@ class MMDiTBlock(nn.Module):
         return c, x
 
 
-# time step conditioning embedding
+# Timestep embedding
 
 
 class TimestepEmbedding(nn.Module):
@@ -747,7 +724,8 @@ class TimestepEmbedding(nn.Module):
         return time
 
 
-class Decoder(nn.Module):
+class Generator(nn.Module):
+    """Speech generator."""
     def __init__(
         self,
         in_channels,
@@ -833,6 +811,16 @@ class Decoder(nn.Module):
 
         t = t.to(dtype=x.dtype)
         t_emb = self.time_embed(t)
+
+        if cond is None:
+            raise ValueError("DiT requires frame-aligned phoneme conditioning.")
+        if cond.ndim != 3 or cond.shape[0] != batch or cond.shape[-1] != seq_len:
+            raise ValueError(
+                "Expected cond to have shape (batch, channels, frames) matching x; "
+                f"got x={tuple(x.shape)} and cond={tuple(cond.shape)}."
+            )
+        cond = cond.to(dtype=x.dtype)
+        x = torch.cat([x, cond], dim=1)
 
         if spks is not None:
             spks = spks.unsqueeze(-1).expand(-1, -1, seq_len)

@@ -63,11 +63,11 @@ def format_bytes(num_bytes: int) -> str:
 def print_model_size(cfg: DictConfig, config_name: str) -> None:
     model = hydra.utils.instantiate(cfg.model)
     parameter_count, trainable_count, parameter_bytes, buffer_bytes = module_stats(model)
-    decoder = getattr(model, "decoder", None)
-    decoder_estimator = getattr(decoder, "estimator", None)
-    decoder_input_proj = getattr(decoder_estimator, "input_proj", None)
-    decoder_input_channels = getattr(decoder_input_proj, "in_channels", None)
-    decoder_n_spks = getattr(decoder, "n_spks", None)
+    generator = getattr(model, "generator", None)
+    generator_estimator = getattr(generator, "estimator", None)
+    generator_input_proj = getattr(generator_estimator, "input_proj", None)
+    generator_input_channels = getattr(generator_input_proj, "in_channels", None)
+    generator_n_spks = getattr(generator, "n_spks", None)
 
     print(f"Model: {cfg.model._target_}")
     print(f"Config: {config_name} (n_spks={getattr(model, 'n_spks', 'n/a')})")
@@ -76,12 +76,12 @@ def print_model_size(cfg: DictConfig, config_name: str) -> None:
     print(f"Buffers: {format_bytes(buffer_bytes)}")
     print(f"Model state storage: {format_bytes(parameter_bytes + buffer_bytes)}")
 
-    if decoder is not None:
-        decoder_conditioning = "disabled" if decoder_n_spks == 1 else "enabled"
+    if generator is not None:
+        generator_conditioning = "disabled" if generator_n_spks == 1 else "enabled"
         print(
-            "Decoder speaker conditioning: "
-            f"{decoder_conditioning} (decoder n_spks={decoder_n_spks}, "
-            f"input channels={decoder_input_channels})"
+            "Generator speaker conditioning: "
+            f"{generator_conditioning} (generator n_spks={generator_n_spks}, "
+            f"input channels={generator_input_channels})"
         )
 
     print("\nPer-component parameters:")

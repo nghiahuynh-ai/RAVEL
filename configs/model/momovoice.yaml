@@ -1,11 +1,11 @@
 defaults:
   - _self_
-  - encoder: default.yaml
-  - decoder: default.yaml
+  - frontend: default.yaml
+  - generator: default.yaml
   - cfm: default.yaml
   - optimizer: adam.yaml
 
-_target_: momovoice.models.momovoice_tts.MoMoVoiceTTS
+_target_: momovoice.models.momovoice.MoMoVoice
 # keep this in sync with momovoice.text.symbols.symbols
 vocoder: ${data.vocoder}
 sample_rate: ${data.sample_rate}
@@ -13,13 +13,14 @@ n_vocab: 189
 n_spks: ${data.n_spks}
 spk_emb_dim: 64
 n_feats: 100
+generator_type: dit
 data_statistics: ${data.data_statistics}
 out_size: null
 prior_loss: true
 use_precomputed_durations: ${data.load_durations}
-# decoder_pretrained_checkpoint: /workspace/MoMoVoice-MoMo/logs/train/spk00_f_hcm_pretrain/runs/2026-02-02_03-19-16/checkpoints/checkpoint_epoch=010.ckpt
-decoder_pretrained_checkpoint: null
-decoder_pretrained_strict: true
+# generator_pretrained_checkpoint: /workspace/MoMoVoice-MoMo/logs/train/spk00_f_hcm_pretrain/runs/2026-02-02_03-19-16/checkpoints/checkpoint_epoch=010.ckpt
+generator_pretrained_checkpoint: null
+generator_pretrained_strict: true
 diff_loss_weight: 1.0
 prior_loss_weight: 1.0 # max/start value
 prior_loss_weight_min: 1e-3 # eta_min

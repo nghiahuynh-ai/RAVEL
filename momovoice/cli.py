@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from momovoice.models.momovoice_tts import MoMoVoiceTTS
+from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
@@ -54,7 +54,7 @@ def load_momovoice(model_name, checkpoint_path, device):
     checkpoint_path = Path(checkpoint_path)
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"MoMoVoice checkpoint not found: {checkpoint_path}")
-    model = MoMoVoiceTTS.load_from_checkpoint(
+    model = MoMoVoice.load_from_checkpoint(
         checkpoint_path,
         map_location=device,
         weights_only=False,

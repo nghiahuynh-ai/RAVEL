@@ -204,10 +204,11 @@ class BaseLightningClass(LightningModule, ABC):
                 x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
                 spks = one_batch["spks"][i].unsqueeze(0).to(self.device) if one_batch["spks"] is not None else None
                 output = self.synthesise(x[:, :x_lengths], x_lengths, n_timesteps=10, spks=spks)
-                y_enc, y_dec = output["encoder_outputs"], output["decoder_outputs"]
+                phoneme_condition = output["phoneme_condition"]
+                generator_output = output["generator_outputs"]
                 attn = output["attn"]
-                self._log_image(f"generated_enc/{i}", plot_tensor(y_enc.squeeze().cpu()))
-                self._log_image(f"generated_dec/{i}", plot_tensor(y_dec.squeeze().cpu()))
+                self._log_image(f"phoneme_condition/{i}", plot_tensor(phoneme_condition.squeeze().cpu()))
+                self._log_image(f"generated/{i}", plot_tensor(generator_output.squeeze().cpu()))
                 self._log_image(f"alignment/{i}", plot_tensor(attn.squeeze().cpu()))
 
     def on_before_optimizer_step(self, optimizer):

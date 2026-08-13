@@ -99,7 +99,7 @@ def main():
     )
     parser.add_argument("output", type=str, help="Path to output `.onnx` file")
     parser.add_argument(
-        "--n-timesteps", type=int, default=5, help="Number of steps to use for reverse diffusion in decoder (default 5)"
+        "--n-timesteps", type=int, default=5, help="Number of steps to use for reverse diffusion in generator (default 5)"
     )
     parser.add_argument(
         "--embed-vocos",

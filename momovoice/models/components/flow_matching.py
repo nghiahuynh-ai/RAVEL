@@ -3,7 +3,7 @@ from abc import ABC
 import torch
 import torch.nn.functional as F
 
-from momovoice.models.components.dit_decoder import Decoder
+from momovoice.models.components.generator import Generator
 from momovoice.utils.pylogger import get_pylogger
 
 log = get_pylogger(__name__)
@@ -22,35 +22,48 @@ class BASECFM(torch.nn.Module, ABC):
         self.n_spks = n_spks
         self.spk_emb_dim = spk_emb_dim
         self.solver = cfm_params.solver
-        if hasattr(cfm_params, "sigma_min"):
-            self.sigma_min = cfm_params.sigma_min
-        else:
-            self.sigma_min = 1e-4
 
         self.estimator = None
 
     @torch.inference_mode()
-    def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None):
-        """Forward diffusion
+    def forward(self, cond, mask, n_timesteps, temperature=1.0, spks=None):
+        """Generate a mel-spectrogram from pure Gaussian noise.
 
         Args:
-            mu (torch.Tensor): output of encoder
-                shape: (batch_size, n_feats, mel_timesteps)
+            cond (torch.Tensor): frame-aligned phoneme condition.
+                shape: (batch_size, condition_channels, mel_timesteps)
             mask (torch.Tensor): output_mask
                 shape: (batch_size, 1, mel_timesteps)
             n_timesteps (int): number of diffusion steps
             temperature (float, optional): temperature for scaling noise. Defaults to 1.0.
             spks (torch.Tensor, optional): speaker ids. Defaults to None.
                 shape: (batch_size, spk_emb_dim)
-            cond: Not used but kept for future purposes
-
         Returns:
             sample: generated mel-spectrogram
                 shape: (batch_size, n_feats, mel_timesteps)
         """
-        x0 = mu + torch.randn_like(mu) * temperature
-        t_span = torch.linspace(0, 1, n_timesteps + 1, device=mu.device)
+        self._validate_condition(cond, mask)
+        x0 = torch.randn(
+            cond.shape[0],
+            self.n_feats,
+            cond.shape[-1],
+            device=cond.device,
+            dtype=cond.dtype,
+        ) * temperature
+        t_span = torch.linspace(0, 1, n_timesteps + 1, device=cond.device, dtype=cond.dtype)
         return self.solve_euler(x0, t_span=t_span, mask=mask, spks=spks, cond=cond)
+
+    @staticmethod
+    def _validate_condition(cond, mask):
+        if cond is None:
+            raise ValueError("A frame-aligned phoneme condition is required for flow matching.")
+        if cond.ndim != 3:
+            raise ValueError(f"Expected cond to have shape (batch, channels, frames), got {tuple(cond.shape)}.")
+        if cond.shape[0] != mask.shape[0] or cond.shape[-1] != mask.shape[-1]:
+            raise ValueError(
+                "Condition and mask must have the same batch size and frame length: "
+                f"got cond={tuple(cond.shape)} and mask={tuple(mask.shape)}."
+            )
 
     def solve_euler(self, x, t_span, mask, spks=None, cond=None):
         """
@@ -63,12 +76,10 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, 1, mel_timesteps)
             spks (torch.Tensor, optional): speaker ids. Defaults to None.
                 shape: (batch_size, spk_emb_dim)
-            cond: Not used but kept for future purposes
+            cond (torch.Tensor): frame-aligned phoneme condition.
+                shape: (batch_size, condition_channels, mel_timesteps)
         """
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
-
-        # I am storing this because I can later plot it by putting a debugger here and saving it to a file
-        # Or in future might add like a return_all_steps flag
 
         for step in range(1, len(t_span)):
             dphi_dt = self.estimator(x, mask, t, spks, cond)
@@ -80,7 +91,7 @@ class BASECFM(torch.nn.Module, ABC):
 
         return x
 
-    def compute_loss(self, x1, mask, mu, spks=None, cond=None):
+    def compute_loss(self, x1, mask, cond, spks=None):
         """Computes diffusion loss
 
         Args:
@@ -88,8 +99,8 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, n_feats, mel_timesteps)
             mask (torch.Tensor): target mask
                 shape: (batch_size, 1, mel_timesteps)
-            mu (torch.Tensor): output of encoder
-                shape: (batch_size, n_feats, mel_timesteps)
+            cond (torch.Tensor): frame-aligned phoneme condition.
+                shape: (batch_size, condition_channels, mel_timesteps)
             spks (torch.Tensor, optional): speaker embedding. Defaults to None.
                 shape: (batch_size, spk_emb_dim)
 
@@ -98,22 +109,37 @@ class BASECFM(torch.nn.Module, ABC):
             xt: conditional flow sample at time t
                 shape: (batch_size, n_feats, mel_timesteps)
         """
-        b, _, t = mu.shape
+        self._validate_condition(cond, mask)
+        if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
+            raise ValueError(
+                "Target mel and condition must have the same batch size and frame length: "
+                f"got mel={tuple(x1.shape)} and cond={tuple(cond.shape)}."
+            )
 
-        # random timestep
-        t = torch.rand([b, 1, 1], device=mu.device, dtype=mu.dtype)
-        # sample noise p(x_0)
-        x0 = mu + torch.randn_like(mu) * (1 - self.sigma_min)
-        xt = t * x1 + (1 - (1 - self.sigma_min) * t) * x0
-        u = x1 - (1 - self.sigma_min) * x0
+        b = x1.shape[0]
 
-        loss = F.mse_loss(self.estimator(xt, mask, t.squeeze(), spks), u, reduction="sum") / (
+        t = torch.rand([b, 1, 1], device=x1.device, dtype=x1.dtype)
+        x0 = torch.randn_like(x1)
+        xt = t * x1 + (1 - t) * x0
+        u = x1 - x0
+
+        loss = F.mse_loss(self.estimator(xt, mask, t.squeeze(), spks, cond), u, reduction="sum") / (
             torch.sum(mask) * u.shape[1]
         )
         return loss, xt
 
-class CFM(BASECFM):
-    def __init__(self, in_channels, out_channel, cfm_params, decoder_params, n_spks=1, spk_emb_dim=64):
+
+class FlowMatchingGenerator(BASECFM):
+    def __init__(
+        self,
+        in_channels,
+        out_channel,
+        condition_channels,
+        cfm_params,
+        generator_params,
+        n_spks=1,
+        spk_emb_dim=64,
+    ):
         super().__init__(
             n_feats=in_channels,
             cfm_params=cfm_params,
@@ -121,5 +147,5 @@ class CFM(BASECFM):
             spk_emb_dim=spk_emb_dim,
         )
 
-        in_channels = in_channels + (spk_emb_dim if n_spks > 1 else 0)
-        self.estimator = Decoder(in_channels=in_channels, out_channels=out_channel, **decoder_params)
+        estimator_in_channels = in_channels + condition_channels + (spk_emb_dim if n_spks > 1 else 0)
+        self.estimator = Generator(in_channels=estimator_in_channels, out_channels=out_channel, **generator_params)

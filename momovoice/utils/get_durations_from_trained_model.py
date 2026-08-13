@@ -21,7 +21,7 @@ from tqdm.auto import tqdm
 
 from momovoice.cli import get_device
 from momovoice.data.text_mel_datamodule import TextMelDataModule
-from momovoice.models.momovoice_tts import MoMoVoiceTTS
+from momovoice.models.momovoice import MoMoVoice
 from momovoice.utils.logging_utils import pylogger
 from momovoice.utils.utils import get_phoneme_durations
 
@@ -46,7 +46,7 @@ def compute_durations(data_loader: torch.utils.data.DataLoader, model: nn.Module
 
     Args:
         data_loader (torch.utils.data.DataLoader): Dataloader
-        model (nn.Module): MoMoVoiceTTS model
+        model (nn.Module): MoMoVoice model
         device (torch.device): GPU or CPU
     """
 
@@ -158,7 +158,7 @@ def main():
     print(f"Preprocessing: {cfg['name']} from training filelist: {cfg['train_filelist_path']}")
     print("Loading model...")
     device = get_device(args)
-    model = MoMoVoiceTTS.load_from_checkpoint(args.checkpoint_path, map_location=device, weights_only=False)
+    model = MoMoVoice.load_from_checkpoint(args.checkpoint_path, map_location=device, weights_only=False)
 
     text_mel_datamodule = TextMelDataModule(**cfg)
     text_mel_datamodule.setup()
