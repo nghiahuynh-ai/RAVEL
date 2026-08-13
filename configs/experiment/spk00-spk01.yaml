@@ -1,0 +1,20 @@
+# @package _global_
+
+# to execute this experiment run:
+# python train.py experiment=multispeaker
+
+defaults:
+  - override /data: spk00-spk01.yaml
+
+# all parameters below will be merged with parameters from default configurations set above
+# this allows you to overwrite only specified parameters
+
+tags: ["multispeaker"]
+
+run_name: spk00-spk01-v0.0.1
+
+# To override cleaners by speaker ID, uncomment:
+# data:
+#   speaker_cleaners:
+#     0: [vietnamese_sgn_cleaners]
+#     1: [vietnamese_cleaners]

@@ -1,0 +1,28 @@
+_target_: momovoice.data.text_mel_datamodule.TextMelDataModule
+name: SPK00-F-HCM
+lang: vi-vn-x-south
+train_filelist_path: ../data/internal/SPK00-F-HCM/filelists/train.txt
+valid_filelist_path: ../data/internal/SPK00-F-HCM/filelists/test.txt
+batch_size: 16
+num_workers: 3
+pin_memory: True
+cleaners: [vietnamese_sgn_cleaners]
+add_blank: True
+n_spks: 1
+vocoder: vocos
+n_fft: 1024
+n_feats: 100
+sample_rate: 24000
+hop_length: 256
+win_length: 1024
+f_min: 0
+f_max: 12000
+data_statistics:  
+  # 100 feats
+  mel_mean: -5.45418119430542
+  mel_std: 2.3507440090179443
+  # 80 feats
+  # mel_mean: -6.969481468200684
+  # mel_std: 3.313577651977539
+seed: ${seed}
+load_durations: false

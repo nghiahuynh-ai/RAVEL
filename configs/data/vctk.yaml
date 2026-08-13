@@ -1,0 +1,21 @@
+defaults:
+  - ljspeech
+  - _self_
+
+_target_: momovoice.data.text_mel_datamodule.TextMelDataModule
+name: vctk
+train_filelist_path: data/filelists/vctk_audio_sid_text_train_filelist.txt
+valid_filelist_path: data/filelists/vctk_audio_sid_text_val_filelist.txt
+batch_size: 32
+add_blank: True
+n_spks: 109
+# Optional per-speaker text cleaners for multispeaker training/inference.
+# Example:
+# speaker_cleaners:
+#   0: [vietnamese_sgn_cleaners]
+#   1: [vietnamese_cleaners]
+# Any speaker ID not listed here falls back to `cleaners`.
+speaker_cleaners: null
+data_statistics:  # Computed for vctk dataset
+  mel_mean: -6.630575
+  mel_std: 2.482914

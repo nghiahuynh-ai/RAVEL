@@ -1,0 +1,16 @@
+include README.md
+include LICENSE.txt
+include requirements.*.txt
+include *.cff
+include requirements.txt
+include momovoice/VERSION
+recursive-include momovoice *.json
+recursive-include momovoice *.html
+recursive-include momovoice *.png
+recursive-include momovoice *.md
+recursive-include momovoice/vocos LICENSE
+recursive-include momovoice/vocos *.yaml
+recursive-include momovoice *.py
+recursive-include momovoice *.pyx
+recursive-exclude tests *
+prune tests*

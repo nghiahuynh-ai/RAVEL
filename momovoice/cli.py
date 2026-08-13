@@ -1,0 +1,132 @@
+"""Command-line synthesis with MoMoVoice and Vocos."""
+
+import argparse
+import datetime as dt
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import soundfile as sf
+import torch
+
+from momovoice.models.momovoice_tts import MoMoVoiceTTS
+from momovoice.text import sequence_to_text, text_to_sequence
+from momovoice.utils.utils import intersperse
+from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
+
+
+SAMPLE_RATE = 24000
+
+
+def get_device(args=None):
+    if getattr(args, "cpu", False):
+        return "cpu"
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def plot_spectrogram_to_numpy(spectrogram, filename):
+    fig, ax = plt.subplots(figsize=(12, 3))
+    image = ax.imshow(spectrogram, aspect="auto", origin="lower", interpolation="none")
+    plt.colorbar(image, ax=ax)
+    plt.xlabel("Frames")
+    plt.ylabel("Channels")
+    plt.title("Synthesised Mel-Spectrogram")
+    fig.savefig(filename)
+    plt.close(fig)
+
+
+def process_text(index: int, text: str, device: torch.device):
+    print(f"[{index}] - Input text: {text}")
+    sequence, _ = text_to_sequence(text, lang="en", cleaner_names=["english_cleaners2"])
+    x = torch.tensor(intersperse(sequence, 0), dtype=torch.long, device=device)[None]
+    x_lengths = torch.tensor([x.shape[-1]], dtype=torch.long, device=device)
+    x_phones = sequence_to_text(x.squeeze(0).tolist())
+    print(f"[{index}] - Phonetised text: {x_phones[1::2]}")
+    return {"x_orig": text, "x": x, "x_lengths": x_lengths, "x_phones": x_phones}
+
+
+def load_momovoice(model_name, checkpoint_path, device):
+    del model_name
+    checkpoint_path = Path(checkpoint_path)
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"MoMoVoice checkpoint not found: {checkpoint_path}")
+    model = MoMoVoiceTTS.load_from_checkpoint(
+        checkpoint_path,
+        map_location=device,
+        weights_only=False,
+        vocoder="vocos",
+        sample_rate=SAMPLE_RATE,
+    )
+    return model.eval()
+
+
+def to_waveform(mel, vocoder):
+    return decode(mel, vocoder).cpu().squeeze()
+
+
+def save_to_folder(filename: str, output: dict, folder: str):
+    folder_path = Path(folder)
+    folder_path.mkdir(exist_ok=True, parents=True)
+    plot_spectrogram_to_numpy(np.array(output["mel"].squeeze().float().cpu()), folder_path / f"{filename}.png")
+    np.save(folder_path / filename, output["mel"].cpu().numpy())
+    location = folder_path / f"{filename}.wav"
+    sf.write(location, output["waveform"], SAMPLE_RATE, "PCM_24")
+    return location.resolve()
+
+
+def _texts(args):
+    if args.text:
+        return [args.text]
+    if args.file:
+        with open(args.file, encoding="utf-8") as handle:
+            return [line.strip() for line in handle if line.strip()]
+    raise ValueError("Provide --text or --file.")
+
+
+@torch.inference_mode()
+def cli():
+    parser = argparse.ArgumentParser(description="🍵 MoMoVoice synthesis with Vocos")
+    parser.add_argument("--checkpoint-path", required=True, help="Path to a MoMoVoice checkpoint.")
+    parser.add_argument("--vocos-checkpoint", required=True, help="Path to local Vocos weights.")
+    parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
+    parser.add_argument("--text", help="Text to synthesize.")
+    parser.add_argument("--file", help="Text file to synthesize, one utterance per line.")
+    parser.add_argument("--spk", type=int, help="Speaker ID for multi-speaker checkpoints.")
+    parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
+    parser.add_argument("--speaking-rate", type=float, default=1.0, help="Length scale; larger values speak slower.")
+    parser.add_argument("--steps", type=int, default=10, help="ODE steps.")
+    parser.add_argument("--cpu", action="store_true", help="Force CPU inference.")
+    parser.add_argument("--output-folder", default=".", help="Directory for WAV and mel outputs.")
+    args = parser.parse_args()
+
+    if args.temperature < 0 or args.steps <= 0 or args.speaking_rate <= 0:
+        raise ValueError("Temperature must be non-negative; steps and speaking rate must be positive.")
+
+    device = get_device(args)
+    model = load_momovoice("checkpoint", args.checkpoint_path, device)
+    vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device)
+    speaker = torch.tensor([args.spk], device=device) if args.spk is not None else None
+
+    for index, text in enumerate(_texts(args)):
+        processed = process_text(index, text, device)
+        started_at = dt.datetime.now()
+        output = model.synthesise(
+            processed["x"],
+            processed["x_lengths"],
+            n_timesteps=args.steps,
+            temperature=args.temperature,
+            spks=speaker,
+            length_scale=args.speaking_rate,
+        )
+        output["waveform"] = to_waveform(output["mel"], vocoder)
+        location = save_to_folder(f"utterance_{index:03d}", output, args.output_folder)
+        elapsed = (dt.datetime.now() - started_at).total_seconds()
+        print(f"[{index}] Saved {location} ({elapsed:.2f}s)")
+
+
+if __name__ == "__main__":
+    cli()

@@ -1,93 +1,313 @@
-# MoMoVoice
+<div align="center">
 
+# 🍵 MoMoVoice: A fast TTS architecture with conditional flow matching
 
+### [Shivam Mehta](https://www.kth.se/profile/smehta), [Ruibo Tu](https://www.kth.se/profile/ruibo), [Jonas Beskow](https://www.kth.se/profile/beskow), [Éva Székely](https://www.kth.se/profile/szekely), and [Gustav Eje Henter](https://people.kth.se/~ghe/)
 
-## Getting started
+[![python](https://img.shields.io/badge/-Python_3.10-blue?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3100/)
+[![pytorch](https://img.shields.io/badge/PyTorch_2.0+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
+[![lightning](https://img.shields.io/badge/-Lightning_2.0+-792ee5?logo=pytorchlightning&logoColor=white)](https://pytorchlightning.ai/)
+[![hydra](https://img.shields.io/badge/Config-Hydra_1.3-89b8cd)](https://hydra.cc/)
+[![black](https://img.shields.io/badge/Code%20Style-Black-black.svg?labelColor=gray)](https://black.readthedocs.io/en/stable/)
+[![isort](https://img.shields.io/badge/%20imports-isort-%231674b1?style=flat&labelColor=ef8336)](https://pycqa.github.io/isort/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/momovoice-tts?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/momovoice-tts)
+<p style="text-align: center;">
+  <img src="https://shivammehta25.github.io/MoMoVoice/images/logo.png" height="128"/>
+</p>
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+</div>
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+> This is the official code implementation of 🍵 MoMoVoice [ICASSP 2024].
 
-## Add your files
+We propose 🍵 MoMoVoice, a new approach to non-autoregressive neural TTS, that uses [conditional flow matching](https://arxiv.org/abs/2210.02747) (similar to [rectified flows](https://arxiv.org/abs/2209.03003)) to speed up ODE-based speech synthesis. Our method:
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+- Is probabilistic
+- Has compact memory footprint
+- Sounds highly natural
+- Is very fast to synthesise from
 
-```
-cd existing_repo
-git remote add origin https://gitlab.com/momo-nlp-research/momovoice.git
-git branch -M main
-git push -uf origin main
-```
+Check out our [demo page](https://shivammehta25.github.io/MoMoVoice) and read [our ICASSP 2024 paper](https://arxiv.org/abs/2309.03199) for more details.
 
-## Integrate with your tools
+[Pre-trained models](https://drive.google.com/drive/folders/17C_gYgEHOxI5ZypcfE_k1piKCtyR0isJ?usp=sharing) will be automatically downloaded with the CLI or gradio interface.
 
-* [Set up project integrations](https://gitlab.com/momo-nlp-research/momovoice/-/settings/integrations)
+You can also [try 🍵 MoMoVoice in your browser on HuggingFace 🤗 spaces](https://huggingface.co/spaces/shivammehta25/MoMoVoice).
 
-## Collaborate with your team
+## Teaser video
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
-
-## Test and Deploy
-
-Use the built-in continuous integration in GitLab.
-
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
-
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+[![Watch the video](https://img.youtube.com/vi/xmvJkz3bqw0/hqdefault.jpg)](https://youtu.be/xmvJkz3bqw0)
 
 ## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+1. Create an environment (suggested but optional)
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```
+conda create -n momovoice-tts python=3.10 -y
+conda activate momovoice-tts
+```
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+2. Install MoMoVoice TTS using pip or from source
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+```bash
+pip install momovoice-tts
+```
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+from source
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+```bash
+pip install git+https://github.com/shivammehta25/MoMoVoice.git
+cd MoMoVoice
+pip install -e .
+```
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+3. Put Vocos weights at `momovoice/vocos/checkpoints/pytorch_model.bin` (or provide `--vocos-checkpoint <PATH>`) and run the CLI / jupyter notebook.
 
-## License
-For open source projects, say how it is licensed.
+```bash
+# This will download the required models
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+```
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+or open `synthesis.ipynb` on jupyter notebook
+
+### CLI Arguments
+
+- To synthesise from given text, run:
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+```
+
+- To synthesise from a file, run:
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --file <PATH TO FILE>
+```
+
+- To batch synthesise from a file, run:
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --file <PATH TO FILE>
+```
+
+Additional arguments
+
+- Speaking rate
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --speaking-rate 1.0
+```
+
+- Sampling temperature
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --temperature 0.667
+```
+
+- Euler ODE solver steps
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --steps 10
+```
+
+## Train with your own dataset
+
+Let's assume we are training with LJ Speech
+
+1. Download the dataset from [here](https://keithito.com/LJ-Speech-Dataset/), extract it to `data/LJSpeech-1.1`, and prepare the file lists to point to the extracted data like for [item 5 in the setup of the NVIDIA Tacotron 2 repo](https://github.com/NVIDIA/tacotron2#setup).
+
+2. Clone and enter the MoMoVoice repository
+
+```bash
+git clone https://github.com/shivammehta25/MoMoVoice.git
+cd MoMoVoice
+```
+
+3. Install the package from source
+
+```bash
+pip install -e .
+```
+
+4. Go to `configs/data/ljspeech.yaml` and change
+
+```yaml
+train_filelist_path: data/filelists/ljs_audio_text_train_filelist.txt
+valid_filelist_path: data/filelists/ljs_audio_text_val_filelist.txt
+```
+
+5. Generate normalisation statistics with the yaml file of dataset configuration
+
+```bash
+momovoice-data-stats -i ljspeech.yaml
+# Output:
+#{'mel_mean': -5.53662231756592, 'mel_std': 2.1161014277038574}
+# If you see dataloader shared memory issues, keep the default single worker or set it explicitly:
+# momovoice-data-stats -i ljspeech.yaml --num-workers 0
+# You can raise it (e.g. --num-workers 4) on machines with more memory.
+```
+
+Update these values in `configs/data/ljspeech.yaml` under `data_statistics` key.
+
+```bash
+data_statistics:  # Computed for ljspeech dataset
+  mel_mean: -5.536622
+  mel_std: 2.116101
+```
+
+to the paths of your train and validation filelists.
+
+6. Run the training script
+
+```bash
+make train-ljspeech
+```
+
+or
+
+```bash
+python momovoice/train.py experiment=ljspeech
+```
+
+- for a minimum memory run
+
+```bash
+python momovoice/train.py experiment=ljspeech_min_memory
+```
+
+- for multi-gpu training, run
+
+```bash
+python momovoice/train.py experiment=ljspeech trainer.devices=[0,1]
+```
+
+7. Synthesise from the custom trained model
+
+```bash
+momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+```
+
+## ONNX support
+
+> Special thanks to [@mush42](https://github.com/mush42) for implementing ONNX export and inference support.
+
+It is possible to export MoMoVoice checkpoints to [ONNX](https://onnx.ai/), and run inference on the exported ONNX graph.
+
+### ONNX export
+
+To export a checkpoint to ONNX, first install ONNX with
+
+```bash
+pip install onnx
+```
+
+then run the following:
+
+```bash
+python3 -m momovoice.onnx.export momovoice.ckpt model.onnx --n-timesteps 5
+```
+
+Pass `--embed-vocos --vocos-checkpoint <PATH TO VOCOS WEIGHTS>` to embed locally loaded Vocos in the exported graph and generate waveforms in a single run.
+
+**Note** that `n_timesteps` is treated as a hyper-parameter rather than a model input. This means you should specify it during export (not during inference). If not specified, `n_timesteps` is set to **5**.
+
+**Important**: for now, torch>=2.1.0 is needed for export since the `scaled_product_attention` operator is not exportable in older versions. Until the final version is released, those who want to export their models must install torch>=2.1.0 manually as a pre-release.
+
+### ONNX Inference
+
+To run inference on the exported model, first install `onnxruntime` using
+
+```bash
+pip install onnxruntime
+pip install onnxruntime-gpu  # for GPU inference
+```
+
+then use the following:
+
+```bash
+python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs
+```
+
+You can also control synthesis parameters:
+
+```bash
+python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --temperature 0.4 --speaking_rate 0.9 --spk 0
+```
+
+To run inference on **GPU**, make sure to install **onnxruntime-gpu** package, and then pass `--gpu` to the inference command:
+
+```bash
+python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --gpu
+```
+
+If you exported only MoMoVoice to ONNX, this will write mel-spectrogram as graphs and `numpy` arrays to the output directory.
+If you embedded the vocoder in the exported graph, this will write `.wav` audio files to the output directory.
+
+If you exported only MoMoVoice to ONNX, and you want to run a full TTS pipeline, you can pass a path to a vocoder model in `ONNX` format:
+
+```bash
+python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --vocos vocos-mel-24khz.onnx
+```
+
+This will write `.wav` audio files to the output directory.
+
+## Extract phoneme alignments from MoMoVoice
+
+If the dataset is structured as
+
+```bash
+data/
+└── LJSpeech-1.1
+    ├── metadata.csv
+    ├── README
+    ├── test.txt
+    ├── train.txt
+    ├── val.txt
+    └── wavs
+```
+Then you can extract the phoneme level alignments from a Trained MoMoVoice model using:
+```bash
+python  momovoice/utils/get_durations_from_trained_model.py -i dataset_yaml -c <checkpoint>
+```
+Example:
+```bash
+python  momovoice/utils/get_durations_from_trained_model.py -i ljspeech.yaml -c momovoice_ljspeech.ckpt
+```
+or simply:
+```bash
+momovoice-tts-get-durations -i ljspeech.yaml -c momovoice_ljspeech.ckpt
+```
+---
+## Train using extracted alignments
+
+In the datasetconfig turn on load duration.
+Example: `ljspeech.yaml`
+```
+load_durations: True
+```
+or see an examples in configs/experiment/ljspeech_from_durations.yaml
+
+
+## Citation information
+
+If you use our code or otherwise find this work useful, please cite our paper:
+
+```text
+@inproceedings{mehta2024momovoice,
+  title={MoMoVoice-{TTS}: A fast {TTS} architecture with conditional flow matching},
+  author={Mehta, Shivam and Tu, Ruibo and Beskow, Jonas and Sz{\'e}kely, {\'E}va and Henter, Gustav Eje},
+  booktitle={Proc. ICASSP},
+  year={2024}
+}
+```
+
+## Acknowledgements
+
+Since this code uses [Lightning-Hydra-Template](https://github.com/ashleve/lightning-hydra-template), you have all the powers that come with it.
+
+Other source code we would like to acknowledge:
+
+- [Coqui-TTS](https://github.com/coqui-ai/TTS/tree/dev): For helping me figure out how to make cython binaries pip installable and encouragement
+- [Hugging Face Diffusers](https://huggingface.co/): For their awesome diffusers library and its components
+- [Grad-TTS](https://github.com/huawei-noah/Speech-Backbones/tree/main/Grad-TTS): For the monotonic alignment search source code
+- [torchdyn](https://github.com/DiffEqML/torchdyn): Useful for trying other ODE solvers during research and development
+- [labml.ai](https://nn.labml.ai/transformers/rope/index.html): For the RoPE implementation
+- [Vocos](https://github.com/gemelo-ai/vocos): Vendored under its MIT license for waveform synthesis

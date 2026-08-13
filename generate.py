@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+import sys
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import torch
+from tqdm.auto import tqdm
+
+# MoMoVoice imports
+from momovoice.models.momovoice_tts import MoMoVoiceTTS
+from momovoice.text import sequence_to_text, text_to_sequence
+from momovoice.utils.utils import intersperse
+from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
+
+
+DEFAULT_TEXTS = [
+    "ngày mười ba tháng tám , phó chủ tịch nước đặng thị ngọc thịnh đã có buổi làm việc với lãnh đạo tỉnh thanh hóa về tình hình phát triển kinh tế xã hội sáu tháng đầu năm và công tác khắc phục thiệt hại do bão số ba gây ra . ",
+    "phó chủ tịch quốc hội nguyễn đức kiên nhấn mạnh tuy được hình thành từ uỷ ban kinh tế và ngân sách của quốc hội khoá mười một , nhưng tách ra thành hai uỷ ban không có nghĩa là công việc ít đi mà đòi hỏi phải hoạt động rộng hơn , sâu sát hơn , hiệu quả hơn theo đúng quy định của hiến pháp và pháp luật . ",
+    "bạn đã thanh toán , một trăm mười một ngàn đồng . ",
+    "Rồi dì Giang dặn ráng giữ gìn giọng nói . ",
+    "Sáng xưa , sương xuống xóm nhỏ rất sớm .",
+    "Trời trưa , Trâm chờ chàng trai chạy qua Chợ Lớn . ",
+    "Việt vội vàng đặt một vé xe Toàn Thắng về Vũng Tàu . ",
+    "Mẹ hỏi : Con có ngã ở sân không? , rồi nhắc nhặt hết hạt , bỏ vào sọt .",
+    "Trường Trưng Vương tổ chức trò chơi, cho các em chia đội chạy chặng ngắn .",
+    "Ra rừng, Dũng đứng đợi rồi rủ Giang đi dọc đường ra ruộng .",
+    "Giống như cô  Giang, Dũng cũng giấu thứ gì đó bí mật . ",
+]
+
+_TEXT_NORMALIZER = None
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="MoMoVoice synthesis script with configurable checkpoints and output directory.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--momovoice-checkpoint", required=True, help="Path to MoMoVoice .ckpt file.")
+    parser.add_argument("--vocos-checkpoint", required=True, help="Path to local Vocos weights.")
+    parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
+    parser.add_argument("--output-dir", required=True, help="Directory to save mel and wav outputs.")
+    parser.add_argument("--device", default="auto", help="Device string (e.g., cuda:0, cpu, mps) or auto.")
+    parser.add_argument("--n-timesteps", type=int, default=32, help="ODE steps.")
+    parser.add_argument("--length-scale", type=float, default=0.9, help="Length scale for synthesis.")
+    parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
+    parser.add_argument("--text-file", default=None, help="Path to a text file (one sentence per line).")
+    parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
+    parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
+    args = parser.parse_args()
+
+    args.sample_rate = 24000
+    
+    return args
+
+
+def resolve_device(device_arg: str) -> str:
+    if device_arg != "auto":
+        return device_arg
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def text_normalize(text: str) -> str:
+    global _TEXT_NORMALIZER
+    if _TEXT_NORMALIZER is None:
+        text_norm_root = Path(__file__).resolve().parent / "text_normalization"
+        # Ensure text_normalization's absolute imports (constants, cores, utils) resolve.
+        if str(text_norm_root) not in sys.path:
+            sys.path.insert(0, str(text_norm_root))
+        from cores.normalizer import TextNormalizer
+
+        _TEXT_NORMALIZER = TextNormalizer(str(text_norm_root / "exps" / "vncorenlp"))
+    normalized = _TEXT_NORMALIZER(text)
+    if isinstance(normalized, list):
+        normalized = " ".join([chunk for chunk in normalized if chunk])
+    return str(normalized).strip()
+
+
+def load_texts(args) -> list[dict]:
+    if args.texts:
+        texts = [{"text": t.strip(), "basename": None} for t in args.texts if t.strip()]
+    elif args.text_file:
+        text_path = Path(args.text_file)
+        if not text_path.is_file():
+            raise FileNotFoundError(f"Text file not found: {text_path}")
+        with text_path.open("r", encoding="utf-8") as f:
+            texts = []
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                basename = None
+                if "|" in line:
+                    path_part, line = line.rsplit("|", 1)
+                    line = line.strip()
+                    if path_part.strip():
+                        basename = Path(path_part.strip()).stem
+                    if not line:
+                        continue
+                normalized = text_normalize(line)
+                if normalized:
+                    texts.append({"text": normalized, "basename": basename})
+    else:
+        texts = [{"text": text, "basename": None} for text in DEFAULT_TEXTS]
+
+    if args.max_texts is not None:
+        texts = texts[: args.max_texts]
+    if not texts:
+        raise ValueError("No texts provided to synthesize.")
+    return texts
+
+
+def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample_rate: int) -> MoMoVoiceTTS:
+    ckpt = Path(checkpoint_path)
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"MoMoVoice checkpoint not found: {ckpt}")
+    model = MoMoVoiceTTS.load_from_checkpoint(
+        ckpt,
+        map_location=device,
+        weights_only=False,
+        vocoder=vocoder,
+        sample_rate=sample_rate,
+    )
+    model.eval()
+    count_params = lambda x: f"{sum(p.numel() for p in x.parameters()):,}"
+    print(f"MoMoVoice model loaded. Parameter count: {count_params(model)}")
+    return model
+
+
+@torch.inference_mode()
+def process_text(text: str, device: str):
+    sequence, _ = text_to_sequence(text, lang="vi", cleaner_names=["vietnamese_sgn_cleaners"])
+    x = torch.tensor(intersperse(sequence, 0), dtype=torch.long, device=device)[None]
+    x_lengths = torch.tensor([x.shape[-1]], dtype=torch.long, device=device)
+    x_phones = sequence_to_text(x.squeeze(0).tolist())
+    return {
+        "x_orig": text,
+        "x": x,
+        "x_lengths": x_lengths,
+        "x_phones": x_phones,
+    }
+
+
+@torch.inference_mode()
+def synthesise(text, model, device, n_timesteps, temperature, length_scale, spks=None):
+    text_processed = process_text(text, device=device)
+    start_t = dt.datetime.now()
+    output = model.synthesise(
+        text_processed["x"],
+        text_processed["x_lengths"],
+        n_timesteps=n_timesteps,
+        temperature=temperature,
+        spks=spks,
+        length_scale=length_scale,
+    )
+    output.update({"start_t": start_t, **text_processed})
+    return output
+
+
+@torch.inference_mode()
+def to_waveform(mel, vocoder):
+    return decode(mel, vocoder).squeeze().cpu().numpy()
+
+
+def save_to_folder(filename: str, output: dict, folder: str, sample_rate: int, save_mel: bool = False):
+    folder_path = Path(folder)
+    folder_path.mkdir(exist_ok=True, parents=True)
+    if save_mel:
+        np.save(folder_path / f"{filename}", output["mel"].cpu().numpy())
+    sf.write(folder_path / f"{filename}.wav", output["waveform"], sample_rate, "PCM_24")
+
+
+def main():
+    args = parse_args()
+    device = resolve_device(args.device)
+
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+
+    texts = load_texts(args)
+    model = load_momovoice_model(
+        args.momovoice_checkpoint,
+        device=device,
+        vocoder="vocos",
+        sample_rate=args.sample_rate,
+    )
+
+    vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device=device)
+
+    rtfs = []
+    rtfs_w = []
+    for i, item in enumerate(tqdm(texts)):
+        text = item["text"]
+        output = synthesise(
+            text,
+            model,
+            device=device,
+            n_timesteps=args.n_timesteps,
+            temperature=args.temperature,
+            length_scale=args.length_scale,
+        )
+        output["waveform"] = to_waveform(output["mel"], vocoder)
+
+        t = (dt.datetime.now() - output["start_t"]).total_seconds()
+        rtf_w = t * args.sample_rate / (output["waveform"].shape[-1])
+        if output.get("rtf") is not None:
+            rtfs.append(output["rtf"])
+        rtfs_w.append(rtf_w)
+
+        filename = item.get("basename") or str(i)
+        save_to_folder(
+            filename,
+            output,
+            args.output_dir,
+            args.sample_rate,
+        )
+
+    print(f"Number of ODE steps: {args.n_timesteps}")
+    if rtfs:
+        print(f"Mean RTF:\t\t\t\t{np.mean(rtfs):.6f} ± {np.std(rtfs):.6f}")
+    print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(rtfs_w):.6f} ± {np.std(rtfs_w):.6f}")
+
+
+if __name__ == "__main__":
+    main()
