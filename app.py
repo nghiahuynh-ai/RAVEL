@@ -140,6 +140,7 @@ def synthesise(
     length_scale: float,
     spk_vectors=None,
     style_vectors=None,
+    generation_mode=None,
 ):
     text_processed = process_text(text, device=device)
     start_t = dt.datetime.now()
@@ -151,6 +152,7 @@ def synthesise(
         spk_vectors=spk_vectors,
         style_vectors=style_vectors,
         length_scale=length_scale,
+        generation_mode=generation_mode,
     )
     output.update({"start_t": start_t, **text_processed})
     return output
@@ -245,8 +247,16 @@ def render_playground():
         st.info("Shorter phrases preview faster.", icon="💡")
         st.divider()
 
-        section_header("Tuning", "Control speed, temperature, and diffusion steps.")
-        n_timesteps = st.slider("ODE steps", min_value=8, max_value=64, value=32, step=2)
+        section_header("Tuning", "Control speed, temperature, and generator schedule steps.")
+        n_timesteps = st.slider("Generator schedule steps", min_value=1, max_value=64, value=32, step=1)
+        generation_mode = st.selectbox(
+            "Generation mode",
+            options=["parallel", "causal"],
+            help=(
+                "Causal mode requires a checkpoint trained with cfm.mode=meanflow_forcing; "
+                "it emits one configured mel chunk at a time, using the selected number of schedule steps per chunk."
+            ),
+        )
         length_scale = st.slider(
             "Pace (length scale)", min_value=0.6, max_value=1.3, value=0.9, step=0.05
         )
@@ -361,6 +371,7 @@ def render_playground():
                         length_scale=length_scale,
                         spk_vectors=speaker_vector,
                         style_vectors=style_vector,
+                        generation_mode=generation_mode,
                     )
                     waveform = to_waveform(output["mel"], vocoder)
 

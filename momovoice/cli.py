@@ -125,7 +125,18 @@ def cli():
     parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
     parser.add_argument("--speaking-rate", type=float, default=1.0, help="Length scale; larger values speak slower.")
-    parser.add_argument("--steps", type=int, default=10, help="ODE steps.")
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=10,
+        help="Generator schedule steps; for MeanFlow-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+    )
+    parser.add_argument(
+        "--generation-mode",
+        choices=("parallel", "causal"),
+        default=None,
+        help="MeanFlow-Forcing schedule; defaults to the checkpoint configuration.",
+    )
     parser.add_argument("--cpu", action="store_true", help="Force CPU inference.")
     parser.add_argument("--output-folder", default=".", help="Directory for WAV and mel outputs.")
     args = parser.parse_args()
@@ -150,6 +161,7 @@ def cli():
             spk_vectors=speaker_vector,
             style_vectors=style_vector,
             length_scale=args.speaking_rate,
+            generation_mode=args.generation_mode,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
         location = save_to_folder(f"utterance_{index:03d}", output, args.output_folder)

@@ -10,7 +10,7 @@ import torch
 import momovoice.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from momovoice import utils
 from momovoice.models.baselightningmodule import BaseLightningClass
-from momovoice.models.components.flow_matching import FlowMatchingGenerator
+from momovoice.models.components.flow_matching import FlowMatchingGenerator, MeanFlowForcingGenerator
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.model import (
     duration_loss,
@@ -111,7 +111,15 @@ class MoMoVoice(BaseLightningClass):
             style_emb_dim,
         )
 
-        self.generator = FlowMatchingGenerator(
+        generator_mode = getattr(cfm, "mode", "cfm")
+        generator_class = {
+            "cfm": FlowMatchingGenerator,
+            "meanflow_forcing": MeanFlowForcingGenerator,
+        }.get(generator_mode)
+        if generator_class is None:
+            raise ValueError("cfm.mode must be either 'cfm' or 'meanflow_forcing', got " f"{generator_mode!r}.")
+
+        self.generator = generator_class(
             in_channels=frontend.frontend_params.n_feats,
             out_channel=frontend.frontend_params.n_feats,
             condition_channels=frontend.frontend_params.n_channels,
@@ -302,6 +310,7 @@ class MoMoVoice(BaseLightningClass):
         spk_vectors=None,
         length_scale=1.0, 
         style_vectors=None,
+        generation_mode=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -322,6 +331,9 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, style_emb_dim)
             length_scale (float, optional): controls speech pace.
                 Increase value to slow down generated speech and vice versa.
+            generation_mode (str, optional): ``parallel`` uses the full mel
+                sequence at each schedule step. ``causal`` uses a left-to-right
+                MeanFlow-Forcing schedule and requires an MFF-trained model.
 
         Returns:
             dict: {
@@ -356,6 +368,7 @@ class MoMoVoice(BaseLightningClass):
             temperature,
             spk_vectors=spk_vectors,
             style_vectors=style_vectors,
+            generation_mode=generation_mode,
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 

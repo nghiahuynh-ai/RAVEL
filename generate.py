@@ -44,7 +44,18 @@ def parse_args():
     parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
     parser.add_argument("--output-dir", required=True, help="Directory to save mel and wav outputs.")
     parser.add_argument("--device", default="auto", help="Device string (e.g., cuda:0, cpu, mps) or auto.")
-    parser.add_argument("--n-timesteps", type=int, default=32, help="ODE steps.")
+    parser.add_argument(
+        "--n-timesteps",
+        type=int,
+        default=32,
+        help="Generator schedule steps; for MeanFlow-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+    )
+    parser.add_argument(
+        "--generation-mode",
+        choices=("parallel", "causal"),
+        default=None,
+        help="MeanFlow-Forcing schedule; defaults to the checkpoint configuration.",
+    )
     parser.add_argument("--length-scale", type=float, default=0.9, help="Length scale for synthesis.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
     parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
@@ -152,7 +163,17 @@ def process_text(text: str, device: str):
 
 
 @torch.inference_mode()
-def synthesise(text, model, device, n_timesteps, temperature, length_scale, spk_vectors=None, style_vectors=None):
+def synthesise(
+    text,
+    model,
+    device,
+    n_timesteps,
+    temperature,
+    length_scale,
+    spk_vectors=None,
+    style_vectors=None,
+    generation_mode=None,
+):
     text_processed = process_text(text, device=device)
     start_t = dt.datetime.now()
     output = model.synthesise(
@@ -163,6 +184,7 @@ def synthesise(text, model, device, n_timesteps, temperature, length_scale, spk_
         spk_vectors=spk_vectors,
         style_vectors=style_vectors,
         length_scale=length_scale,
+        generation_mode=generation_mode,
     )
     output.update({"start_t": start_t, **text_processed})
     return output
@@ -215,6 +237,7 @@ def main():
             length_scale=args.length_scale,
             spk_vectors=speaker_vector,
             style_vectors=style_vector,
+            generation_mode=args.generation_mode,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
 
@@ -232,7 +255,7 @@ def main():
             args.sample_rate,
         )
 
-    print(f"Number of ODE steps: {args.n_timesteps}")
+    print(f"Generator schedule steps: {args.n_timesteps}")
     if rtfs:
         print(f"Mean RTF:\t\t\t\t{np.mean(rtfs):.6f} ± {np.std(rtfs):.6f}")
     print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(rtfs_w):.6f} ± {np.std(rtfs_w):.6f}")
