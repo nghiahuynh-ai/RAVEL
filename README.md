@@ -1,150 +1,127 @@
-<div align="center">
+# MoMoVoice
 
-# 🍵 MoMoVoice: A fast TTS architecture with conditional flow matching
+MoMoVoice is a research-oriented text-to-speech toolkit for training and running conditional flow-matching acoustic models. It combines text conditioning with optional speaker and style vectors, then renders mel spectrograms to 24 kHz audio with Vocos.
 
-### [Shivam Mehta](https://www.kth.se/profile/smehta), [Ruibo Tu](https://www.kth.se/profile/ruibo), [Jonas Beskow](https://www.kth.se/profile/beskow), [Éva Székely](https://www.kth.se/profile/szekely), and [Gustav Eje Henter](https://people.kth.se/~ghe/)
+The repository includes configurations for Vietnamese speech synthesis as well as English and multi-speaker experiments. It is intended for model development, controlled local inference, and reproducible experimentation—not as a hosted model service.
 
-[![python](https://img.shields.io/badge/-Python_3.10-blue?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3100/)
-[![pytorch](https://img.shields.io/badge/PyTorch_2.0+-ee4c2c?logo=pytorch&logoColor=white)](https://pytorch.org/get-started/locally/)
-[![lightning](https://img.shields.io/badge/-Lightning_2.0+-792ee5?logo=pytorchlightning&logoColor=white)](https://pytorchlightning.ai/)
-[![hydra](https://img.shields.io/badge/Config-Hydra_1.3-89b8cd)](https://hydra.cc/)
-[![black](https://img.shields.io/badge/Code%20Style-Black-black.svg?labelColor=gray)](https://black.readthedocs.io/en/stable/)
-[![isort](https://img.shields.io/badge/%20imports-isort-%231674b1?style=flat&labelColor=ef8336)](https://pycqa.github.io/isort/)
-[![PyPI Downloads](https://static.pepy.tech/personalized-badge/momovoice-tts?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/momovoice-tts)
-<p style="text-align: center;">
-  <img src="https://shivammehta25.github.io/MoMoVoice/images/logo.png" height="128"/>
-</p>
+## What is included
 
-</div>
+- A conditional flow-matching TTS model implemented with PyTorch and Lightning.
+- Optional speaker (256-dimensional by default) and style (512-dimensional by default) conditioning.
+- Hydra configurations for training, evaluation, data preparation, and experiment tracking.
+- A command-line interface for checkpoint-based synthesis.
+- A Vietnamese-oriented generation script with text normalization support.
+- Tools for speaker/style-vector extraction, mel-statistics calculation, duration extraction, and ONNX export.
+- A vendored Vocos implementation for waveform generation.
 
-> This is the official code implementation of 🍵 MoMoVoice [ICASSP 2024].
+## Requirements
 
-We propose 🍵 MoMoVoice, a new approach to non-autoregressive neural TTS, that uses [conditional flow matching](https://arxiv.org/abs/2210.02747) (similar to [rectified flows](https://arxiv.org/abs/2209.03003)) to speed up ODE-based speech synthesis. Our method:
+- Python 3.10 or newer
+- A C/C++ build toolchain for the Cython monotonic-alignment extension
+- PyTorch compatible with the target CPU, CUDA, or Apple Silicon environment
 
-- Is probabilistic
-- Has compact memory footprint
-- Sounds highly natural
-- Is very fast to synthesise from
-
-Check out our [demo page](https://shivammehta25.github.io/MoMoVoice) and read [our ICASSP 2024 paper](https://arxiv.org/abs/2309.03199) for more details.
-
-[Pre-trained models](https://drive.google.com/drive/folders/17C_gYgEHOxI5ZypcfE_k1piKCtyR0isJ?usp=sharing) will be automatically downloaded with the CLI or gradio interface.
-
-You can also [try 🍵 MoMoVoice in your browser on HuggingFace 🤗 spaces](https://huggingface.co/spaces/shivammehta25/MoMoVoice).
-
-## Teaser video
-
-[![Watch the video](https://img.youtube.com/vi/xmvJkz3bqw0/hqdefault.jpg)](https://youtu.be/xmvJkz3bqw0)
+The project selects CUDA when available, then Apple Metal Performance Shaders (MPS), and otherwise the CPU. For GPU installations, install the PyTorch wheel appropriate for the platform before installing this package. The pinned requirements target CUDA 12.8-compatible PyTorch wheels.
 
 ## Installation
 
-1. Create an environment (suggested but optional)
-
-```
-conda create -n momovoice-tts python=3.10 -y
-conda activate momovoice-tts
-```
-
-2. Install MoMoVoice TTS using pip or from source
+Clone the repository and install it in an isolated environment:
 
 ```bash
-pip install momovoice-tts
-```
+git clone git@gitlab.com:momo-nlp-research/momovoice.git
+cd momovoice
 
-from source
-
-```bash
-pip install git+https://github.com/shivammehta25/MoMoVoice.git
-cd MoMoVoice
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 pip install -e .
 ```
 
-3. Put Vocos weights at `momovoice/vocos/checkpoints/pytorch_model.bin` (or provide `--vocos-checkpoint <PATH>`) and run the CLI / jupyter notebook.
+On Windows, activate the virtual environment with `.venv\Scripts\activate` instead.
+
+The editable installation compiles the local monotonic-alignment extension. If that step fails, first verify that a C/C++ compiler and the Python development headers are installed.
+
+## Model artifacts
+
+Checkpoints, datasets, speaker vectors, style vectors, and Vocos weights are deliberately not stored in this repository. Before inference, obtain:
+
+1. A MoMoVoice Lightning checkpoint (`.ckpt`).
+2. Compatible Vocos weights (`pytorch_model.bin`).
+3. When the checkpoint uses conditioning, a speaker vector and/or style vector stored as one-dimensional `.npy` arrays.
+
+The default Vocos configuration is included at `momovoice/vocos/configs/vocos-mel-24khz.yaml`. Supply another configuration with `--vocos-config` when the weights require it.
+
+## Synthesis
+
+Use `momovoice-tts` to synthesize English text with a locally available checkpoint and Vocos weights:
 
 ```bash
-# This will download the required models
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+momovoice-tts \
+  --checkpoint-path checkpoints/momovoice.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --text "Hello from MoMoVoice." \
+  --output-folder outputs
 ```
 
-or open `synthesis.ipynb` on jupyter notebook
+Each request writes a WAV file, mel-spectrogram NumPy array, and spectrogram image to the output folder. Use `--file prompts.txt` to process one utterance per non-empty line.
 
-### CLI Arguments
+### Conditioned synthesis
 
-- To synthesise from given text, run:
+If the loaded checkpoint expects speaker or style conditioning, provide vectors that match its configured dimensions:
 
 ```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+momovoice-tts \
+  --checkpoint-path checkpoints/momovoice.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --speaker-vector vectors/speaker.npy \
+  --style-vector vectors/style.npy \
+  --text "A conditioned synthesis example." \
+  --output-folder outputs
 ```
 
-- To synthesise from a file, run:
+The CLI reports an actionable error when a required vector is missing or has an incompatible shape. The main synthesis controls are:
+
+| Option | Default | Description |
+| --- | ---: | --- |
+| `--steps` | `10` | Number of ODE integration steps. |
+| `--temperature` | `0.667` | Sampling temperature; must be non-negative. |
+| `--speaking-rate` | `1.0` | Length scale; larger values produce slower speech. |
+| `--cpu` | off | Disable CUDA/MPS and force CPU inference. |
+
+Run `momovoice-tts --help` for the complete interface.
+
+### Vietnamese generation
+
+`generate.py` is the repository’s configurable Vietnamese synthesis entry point:
 
 ```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --file <PATH TO FILE>
+python generate.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --output-dir outputs/vi \
+  --text "Xin chào, đây là MoMoVoice."
 ```
 
-- To batch synthesise from a file, run:
+Pass `--text-file prompts.txt` for batch synthesis. Each non-empty line may be plain text or `source_path|text`; the source path becomes the output basename. Text files are normalized through the bundled Vietnamese normalizer before synthesis. Use `--device cuda:0`, `--device mps`, or `--device cpu` to choose a device explicitly.
+
+## Training
+
+Training is configured through Hydra. The included Vietnamese experiment is `spk00_f_hcm`; it expects data paths and statistics configured in [`configs/data/spk00_f_hcm.yaml`](configs/data/spk00_f_hcm.yaml).
 
 ```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --file <PATH TO FILE>
+python momovoice/train.py experiment=spk00_f_hcm
 ```
 
-Additional arguments
+Before launching a run, update the selected data configuration with the paths to the training and validation file lists. A file list contains exactly four pipe-separated fields per row:
 
-- Speaking rate
-
-```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --speaking-rate 1.0
+```text
+/absolute/path/audio.wav|/absolute/path/speaker.npy|/absolute/path/style.npy|transcript text
 ```
 
-- Sampling temperature
+Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
-```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --temperature 0.667
-```
+### Preparing conditioning vectors
 
-- Euler ODE solver steps
-
-```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>" --steps 10
-```
-
-## Train with your own dataset
-
-Let's assume we are training with LJ Speech
-
-1. Download the dataset from [here](https://keithito.com/LJ-Speech-Dataset/), extract it to `data/LJSpeech-1.1`, and prepare the file lists to point to the extracted data like for [item 5 in the setup of the NVIDIA Tacotron 2 repo](https://github.com/NVIDIA/tacotron2#setup).
-
-2. Clone and enter the MoMoVoice repository
-
-```bash
-git clone https://github.com/shivammehta25/MoMoVoice.git
-cd MoMoVoice
-```
-
-3. Install the package from source
-
-```bash
-pip install -e .
-```
-
-4. Go to `configs/data/ljspeech.yaml` and change
-
-```yaml
-train_filelist_path: data/filelists/ljs_audio_spk_style_text_train_filelist.txt
-valid_filelist_path: data/filelists/ljs_audio_spk_style_text_val_filelist.txt
-```
-
-Each filelist row must be:
-
-```
-/path/to/audio.wav|/path/to/speaker_emb.npy|/path/to/style_emb.npy|transcript text
-```
-
-Both embeddings must be finite one-dimensional NumPy arrays. Their lengths must match `model.spk_emb_dim` and `model.style_emb_dim`, respectively (256 and 512 by default).
-
-### Extract speaker and style vectors
-
-Generate the `.npy` files named in the second and third metadata fields before training. The speaker extractor uses the matching checkpoint and training configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV); follow that project's setup instructions and download its W2V-BERT base weights, checkpoint, and matching `train.yaml` first.
+Generate the embedding files referenced by a file list before training:
 
 ```bash
 python scripts/extract_speaker_vectors.py \
@@ -153,192 +130,83 @@ python scripts/extract_speaker_vectors.py \
   --checkpoint /path/to/model_lmft_0.14.pth \
   --config /path/to/train.yaml \
   --device cuda
-```
 
-The style extractor downloads [CLSP](https://github.com/yfyeung/CLSP) on first use. Its 512-dimensional audio embedding is written to each third metadata field.
-
-```bash
 python scripts/extract_style_vectors.py \
   --filelist data/filelists/train.txt \
   --device cuda
 ```
 
-Both scripts skip target files that already exist. Add `--overwrite` to regenerate them.
+The speaker extractor requires a compatible checkout, checkpoint, and configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV). The style extractor obtains its CLSP model on first use. Both commands preserve existing target files unless `--overwrite` is supplied.
 
-5. Generate normalisation statistics with the yaml file of dataset configuration
+### Computing mel statistics
 
-```bash
-momovoice-data-stats -i ljspeech.yaml
-# Output:
-#{'mel_mean': -5.53662231756592, 'mel_std': 2.1161014277038574}
-# If you see dataloader shared memory issues, keep the default single worker or set it explicitly:
-# momovoice-data-stats -i ljspeech.yaml --num-workers 0
-# You can raise it (e.g. --num-workers 4) on machines with more memory.
-```
-
-Update these values in `configs/data/ljspeech.yaml` under `data_statistics` key.
+Calculate statistics for the selected data configuration and copy the reported values into its `data_statistics` section:
 
 ```bash
-data_statistics:  # Computed for ljspeech dataset
-  mel_mean: -5.536622
-  mel_std: 2.116101
+momovoice-data-stats --input-config spk00_f_hcm.yaml
 ```
 
-to the paths of your train and validation filelists.
+By default, the command uses one data-loader worker to avoid shared-memory pressure. Raise `--num-workers` only when the host has sufficient memory.
 
-6. Run the training script
+### Other experiments
+
+Additional configurations are available under [`configs/experiment`](configs/experiment), including `ljspeech`, `ljspeech_min_memory`, `ljspeech_from_durations`, `multispeaker`, and `spk00-spk01`. Launch any of them with the same pattern:
 
 ```bash
-make train-ljspeech
+python momovoice/train.py experiment=<experiment-name>
 ```
 
-or
+## Duration extraction
+
+For a trained model and compatible dataset configuration, extract phoneme durations for duration-conditioned training:
 
 ```bash
-python momovoice/train.py experiment=ljspeech
+momovoice-tts-get-durations \
+  --input-config ljspeech.yaml \
+  --checkpoint_path checkpoints/momovoice.ckpt
 ```
 
-- for a minimum memory run
+Set `load_durations: true` in the relevant data configuration before training with the extracted durations. See `configs/experiment/ljspeech_from_durations.yaml` for a reference setup.
+
+## ONNX export and inference
+
+Install the optional runtime dependencies:
 
 ```bash
-python momovoice/train.py experiment=ljspeech_min_memory
+pip install onnx onnxruntime
+# Use onnxruntime-gpu instead when GPU inference is required.
 ```
 
-- for multi-gpu training, run
+Export the acoustic model:
 
 ```bash
-python momovoice/train.py experiment=ljspeech trainer.devices=[0,1]
+python -m momovoice.onnx.export \
+  checkpoints/momovoice.ckpt \
+  artifacts/momovoice.onnx \
+  --n-timesteps 5
 ```
 
-7. Synthesise from the custom trained model
+The number of integration steps is fixed when the model is exported. Add `--embed-vocos --vocos-checkpoint checkpoints/pytorch_model.bin` to emit waveform audio directly from the exported graph. Otherwise, inference writes mel arrays unless an external Vocos ONNX model is supplied:
 
 ```bash
-momovoice-tts --checkpoint-path <PATH TO CHECKPOINT> --vocos-checkpoint <PATH TO VOCOS WEIGHTS> --text "<INPUT TEXT>"
+python -m momovoice.onnx.infer \
+  artifacts/momovoice.onnx \
+  --text "Hello from ONNX." \
+  --output-dir outputs/onnx
 ```
 
-## ONNX support
+Use `--gpu` only with a GPU-enabled ONNX Runtime installation.
 
-> Special thanks to [@mush42](https://github.com/mush42) for implementing ONNX export and inference support.
+## Development
 
-It is possible to export MoMoVoice checkpoints to [ONNX](https://onnx.ai/), and run inference on the exported ONNX graph.
-
-### ONNX export
-
-To export a checkpoint to ONNX, first install ONNX with
+Run the standard test suite with:
 
 ```bash
-pip install onnx
+make test
 ```
 
-then run the following:
+Useful project commands are listed by `make help`. Formatting is managed through the project’s pre-commit configuration.
 
-```bash
-python3 -m momovoice.onnx.export momovoice.ckpt model.onnx --n-timesteps 5
-```
+## License and acknowledgements
 
-Pass `--embed-vocos --vocos-checkpoint <PATH TO VOCOS WEIGHTS>` to embed locally loaded Vocos in the exported graph and generate waveforms in a single run.
-
-**Note** that `n_timesteps` is treated as a hyper-parameter rather than a model input. This means you should specify it during export (not during inference). If not specified, `n_timesteps` is set to **5**.
-
-**Important**: for now, torch>=2.1.0 is needed for export since the `scaled_product_attention` operator is not exportable in older versions. Until the final version is released, those who want to export their models must install torch>=2.1.0 manually as a pre-release.
-
-### ONNX Inference
-
-To run inference on the exported model, first install `onnxruntime` using
-
-```bash
-pip install onnxruntime
-pip install onnxruntime-gpu  # for GPU inference
-```
-
-then use the following:
-
-```bash
-python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs
-```
-
-You can also control synthesis parameters:
-
-```bash
-python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --temperature 0.4 --speaking-rate 0.9 --speaker-vector speaker_emb.npy --style-vector style_emb.npy
-```
-
-To run inference on **GPU**, make sure to install **onnxruntime-gpu** package, and then pass `--gpu` to the inference command:
-
-```bash
-python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --gpu
-```
-
-If you exported only MoMoVoice to ONNX, this will write mel-spectrogram as graphs and `numpy` arrays to the output directory.
-If you embedded the vocoder in the exported graph, this will write `.wav` audio files to the output directory.
-
-If you exported only MoMoVoice to ONNX, and you want to run a full TTS pipeline, you can pass a path to a vocoder model in `ONNX` format:
-
-```bash
-python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --vocos vocos-mel-24khz.onnx
-```
-
-This will write `.wav` audio files to the output directory.
-
-## Extract phoneme alignments from MoMoVoice
-
-If the dataset is structured as
-
-```bash
-data/
-└── LJSpeech-1.1
-    ├── metadata.csv
-    ├── README
-    ├── test.txt
-    ├── train.txt
-    ├── val.txt
-    └── wavs
-```
-Then you can extract the phoneme level alignments from a Trained MoMoVoice model using:
-```bash
-python  momovoice/utils/get_durations_from_trained_model.py -i dataset_yaml -c <checkpoint>
-```
-Example:
-```bash
-python  momovoice/utils/get_durations_from_trained_model.py -i ljspeech.yaml -c momovoice_ljspeech.ckpt
-```
-or simply:
-```bash
-momovoice-tts-get-durations -i ljspeech.yaml -c momovoice_ljspeech.ckpt
-```
----
-## Train using extracted alignments
-
-In the datasetconfig turn on load duration.
-Example: `ljspeech.yaml`
-```
-load_durations: True
-```
-or see an examples in configs/experiment/ljspeech_from_durations.yaml
-
-
-## Citation information
-
-If you use our code or otherwise find this work useful, please cite our paper:
-
-```text
-@inproceedings{mehta2024momovoice,
-  title={MoMoVoice-{TTS}: A fast {TTS} architecture with conditional flow matching},
-  author={Mehta, Shivam and Tu, Ruibo and Beskow, Jonas and Sz{\'e}kely, {\'E}va and Henter, Gustav Eje},
-  booktitle={Proc. ICASSP},
-  year={2024}
-}
-```
-
-## Acknowledgements
-
-Since this code uses [Lightning-Hydra-Template](https://github.com/ashleve/lightning-hydra-template), you have all the powers that come with it.
-
-Other source code we would like to acknowledge:
-
-- [Coqui-TTS](https://github.com/coqui-ai/TTS/tree/dev): For helping me figure out how to make cython binaries pip installable and encouragement
-- [Hugging Face Diffusers](https://huggingface.co/): For their awesome diffusers library and its components
-- [Grad-TTS](https://github.com/huawei-noah/Speech-Backbones/tree/main/Grad-TTS): For the monotonic alignment search source code
-- [torchdyn](https://github.com/DiffEqML/torchdyn): Useful for trying other ODE solvers during research and development
-- [labml.ai](https://nn.labml.ai/transformers/rope/index.html): For the RoPE implementation
-- [Vocos](https://github.com/gemelo-ai/vocos): Vendored under its MIT license for waveform synthesis
+This repository is distributed under the [MIT License](LICENSE). It builds on the MoMoVoice research architecture and incorporates Vocos under its included MIT license. The implementation also draws on established open-source work in flow-based speech synthesis, monotonic alignment, PyTorch Lightning, and Hydra.
