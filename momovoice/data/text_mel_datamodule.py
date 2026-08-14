@@ -9,15 +9,16 @@ import torchaudio.transforms as T
 from lightning import LightningDataModule
 from torch.utils.data.dataloader import DataLoader
 
+from momovoice.data.filelist import (
+    load_speaker_vector,
+    load_style_vector,
+    parse_filelist,
+    stack_speaker_vectors,
+    stack_style_vectors,
+)
 from momovoice.text import text_to_sequence
 from momovoice.utils.audio import mel_spectrogram_torchaudio
 from momovoice.utils.utils import intersperse
-
-
-def parse_filelist(filelist_path, split_char="|"):
-    with open(filelist_path, encoding="utf-8") as f:
-        filepaths_and_text = [line.strip().split(split_char) for line in f]
-    return filepaths_and_text
 
 
 class TextMelDataModule(LightningDataModule):
@@ -33,7 +34,6 @@ class TextMelDataModule(LightningDataModule):
         lang,
         add_blank,
         vocoder,
-        n_spks,
         n_fft,
         n_feats,
         sample_rate,
@@ -45,7 +45,6 @@ class TextMelDataModule(LightningDataModule):
         seed,
         load_durations,
         peak_normalize=True,
-        speaker_cleaners=None,
         persistent_workers=None,
         timeout=0,
         prefetch_factor=None,
@@ -67,7 +66,7 @@ class TextMelDataModule(LightningDataModule):
             "num_workers": num_workers,
             "pin_memory": self.hparams.pin_memory,
             "shuffle": shuffle,
-            "collate_fn": TextMelBatchCollate(self.hparams.n_spks),
+            "collate_fn": TextMelBatchCollate(),
             "timeout": self.hparams.timeout,
         }
         if num_workers > 0:
@@ -86,9 +85,7 @@ class TextMelDataModule(LightningDataModule):
 
         self.trainset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.train_filelist_path,
-            self.hparams.n_spks,
             self.hparams.cleaners,
-            self.hparams.speaker_cleaners,
             self.hparams.lang,
             self.hparams.add_blank,
             self.hparams.vocoder,
@@ -106,9 +103,7 @@ class TextMelDataModule(LightningDataModule):
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
-            self.hparams.n_spks,
             self.hparams.cleaners,
-            self.hparams.speaker_cleaners,
             self.hparams.lang,
             self.hparams.add_blank,
             self.hparams.vocoder,
@@ -151,17 +146,10 @@ class TextMelDataModule(LightningDataModule):
 
 
 class TextMelDataset(torch.utils.data.Dataset):
-    VI_MULTISPEAKER_DEFAULT_CLEANERS = {
-        0: ["vietnamese_sgn_cleaners"],
-        1: ["vietnamese_cleaners"],
-    }
-
     def __init__(
         self,
         filelist_path,
-        n_spks,
         cleaners,
-        speaker_cleaners=None,
         lang='en',
         add_blank=True,
         vocoder='vocos',
@@ -177,10 +165,8 @@ class TextMelDataset(torch.utils.data.Dataset):
         load_durations=False,
         peak_normalize=True,
     ):
-        self.filepaths_and_text = parse_filelist(filelist_path)
-        self.n_spks = n_spks
+        self.metadata = parse_filelist(filelist_path)
         self.cleaners = self._normalize_cleaners(cleaners)
-        self.speaker_cleaners = self._normalize_speaker_cleaners(speaker_cleaners)
         self.lang = lang
         self.add_blank = add_blank
         self.vocoder = vocoder
@@ -201,10 +187,8 @@ class TextMelDataset(torch.utils.data.Dataset):
             self.data_parameters = data_parameters
         else:
             self.data_parameters = {"mel_mean": 0, "mel_std": 1}
-        if self.n_spks > 1 and not self.speaker_cleaners and self.lang.lower().startswith("vi"):
-            self.speaker_cleaners = dict(self.VI_MULTISPEAKER_DEFAULT_CLEANERS)
         random.seed(seed)
-        random.shuffle(self.filepaths_and_text)
+        random.shuffle(self.metadata)
 
     @staticmethod
     def _normalize_cleaners(cleaners):
@@ -212,39 +196,32 @@ class TextMelDataset(torch.utils.data.Dataset):
             return [cleaners]
         return list(cleaners)
 
-    @classmethod
-    def _normalize_speaker_cleaners(cls, speaker_cleaners):
-        if speaker_cleaners is None:
-            return {}
-
-        normalized = {}
-        items = speaker_cleaners.items() if hasattr(speaker_cleaners, "items") else enumerate(speaker_cleaners)
-        for speaker_id, cleaners in items:
-            normalized[int(speaker_id)] = cls._normalize_cleaners(cleaners)
-        return normalized
-
-    def _get_cleaners_for_speaker(self, spk):
-        if spk is None:
-            return self.cleaners
-        return self.speaker_cleaners.get(int(spk), self.cleaners)
-
-    def get_datapoint(self, filepath_and_text):
-        if self.n_spks > 1:
-            filepath, spk, text = (
-                filepath_and_text[0],
-                int(filepath_and_text[1]),
-                filepath_and_text[2],
-            )
-        else:
-            filepath, text = filepath_and_text[0], filepath_and_text[1]
-            spk = None
-
-        text, cleaned_text = self.get_text(text, add_blank=self.add_blank, spk=spk)
+    def get_datapoint(self, metadata):
+        filepath, speaker_vector_path, style_vector_path, text = metadata
+        text, cleaned_text = self.get_text(text, add_blank=self.add_blank)
         mel = self.get_mel(filepath)
+        speaker_vector = self.get_speaker_vector(speaker_vector_path)
+        style_vector = self.get_style_vector(style_vector_path)
 
         durations = self.get_durations(filepath, text) if self.load_durations else None
 
-        return {"x": text, "y": mel, "spk": spk, "filepath": filepath, "x_text": cleaned_text, "durations": durations}
+        return {
+            "x": text,
+            "y": mel,
+            "speaker_vector": speaker_vector,
+            "style_vector": style_vector,
+            "filepath": filepath,
+            "x_text": cleaned_text,
+            "durations": durations,
+        }
+
+    @staticmethod
+    def get_speaker_vector(speaker_vector_path):
+        return load_speaker_vector(speaker_vector_path)
+
+    @staticmethod
+    def get_style_vector(style_vector_path):
+        return load_style_vector(style_vector_path)
 
     def get_durations(self, filepath, text):
         filepath = Path(filepath)
@@ -285,25 +262,22 @@ class TextMelDataset(torch.utils.data.Dataset):
             padding="center",
         ).squeeze(0)
 
-    def get_text(self, text, add_blank=True, spk=None):
-        text_norm, cleaned_text = text_to_sequence(text, self.lang, self._get_cleaners_for_speaker(spk))
+    def get_text(self, text, add_blank=True):
+        text_norm, cleaned_text = text_to_sequence(text, self.lang, self.cleaners)
         if self.add_blank:
             text_norm = intersperse(text_norm, 0)
         text_norm = torch.IntTensor(text_norm)
         return text_norm, cleaned_text
 
     def __getitem__(self, index):
-        datapoint = self.get_datapoint(self.filepaths_and_text[index])
+        datapoint = self.get_datapoint(self.metadata[index])
         return datapoint
 
     def __len__(self):
-        return len(self.filepaths_and_text)
+        return len(self.metadata)
 
 
 class TextMelBatchCollate:
-    def __init__(self, n_spks):
-        self.n_spks = n_spks
-
     def __call__(self, batch):
         B = len(batch)
         y_max_length = max([item["y"].shape[-1] for item in batch])  # pylint: disable=consider-using-generator
@@ -315,7 +289,8 @@ class TextMelBatchCollate:
         durations = torch.zeros((B, x_max_length), dtype=torch.long)
 
         y_lengths, x_lengths = [], []
-        spks = []
+        speaker_vectors = []
+        style_vectors = []
         filepaths, x_texts = [], []
         for i, item in enumerate(batch):
             y_, x_ = item["y"], item["x"]
@@ -323,7 +298,8 @@ class TextMelBatchCollate:
             x_lengths.append(x_.shape[-1])
             y[i, :, : y_.shape[-1]] = y_
             x[i, : x_.shape[-1]] = x_
-            spks.append(item["spk"])
+            speaker_vectors.append(item["speaker_vector"])
+            style_vectors.append(item["style_vector"])
             filepaths.append(item["filepath"])
             x_texts.append(item["x_text"])
             if item["durations"] is not None:
@@ -331,14 +307,16 @@ class TextMelBatchCollate:
 
         y_lengths = torch.tensor(y_lengths, dtype=torch.long)
         x_lengths = torch.tensor(x_lengths, dtype=torch.long)
-        spks = torch.tensor(spks, dtype=torch.long) if self.n_spks > 1 else None
+        speaker_vectors = stack_speaker_vectors(speaker_vectors)
+        style_vectors = stack_style_vectors(style_vectors)
 
         return {
             "x": x,
             "x_lengths": x_lengths,
             "y": y,
             "y_lengths": y_lengths,
-            "spks": spks,
+            "spk_vectors": speaker_vectors,
+            "style_vectors": style_vectors,
             "filepaths": filepaths,
             "x_texts": x_texts,
             "durations": durations if not torch.eq(durations, 0).all() else None,

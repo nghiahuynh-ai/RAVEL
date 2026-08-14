@@ -741,14 +741,20 @@ class Generator(nn.Module):
         use_conv_pos_emb=True,
         attn_backend="torch",
         checkpoint_activations=False,
+        spk_emb_dim=0,
+        style_emb_dim=0,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.model_dim = model_dim
         self.checkpoint_activations = checkpoint_activations
+        self.spk_emb_dim = spk_emb_dim
+        self.style_emb_dim = style_emb_dim
 
         self.time_embed = TimestepEmbedding(self.model_dim)
+        self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
+        self.style_projection = nn.Linear(style_emb_dim, self.model_dim) if style_emb_dim else None
         self.input_proj = nn.Conv1d(in_channels, self.model_dim, kernel_size=1)
         self.pos_embed = ConvPositionEmbedding(dim=self.model_dim) if use_conv_pos_emb else None
 
@@ -800,7 +806,7 @@ class Generator(nn.Module):
         nn.init.constant_(self.proj_out.weight, 0)
         nn.init.constant_(self.proj_out.bias, 0)
 
-    def forward(self, x, mask, t, spks=None, cond=None):
+    def forward(self, x, mask, t, spk_vectors=None, style_vectors=None, cond=None):
         batch, _, seq_len = x.shape
         if t.ndim == 0:
             t = t.expand(batch)
@@ -812,6 +818,30 @@ class Generator(nn.Module):
         t = t.to(dtype=x.dtype)
         t_emb = self.time_embed(t)
 
+        if self.spk_emb_dim:
+            if spk_vectors is None:
+                raise ValueError("Speaker vectors are required for this generator.")
+            if spk_vectors.ndim != 2 or spk_vectors.shape != (batch, self.spk_emb_dim):
+                raise ValueError(
+                    "Expected speaker vectors with shape "
+                    f"({batch}, {self.spk_emb_dim}), got {tuple(spk_vectors.shape)}."
+                )
+            t_emb = t_emb + self.speaker_projection(spk_vectors.to(dtype=t_emb.dtype))
+        elif spk_vectors is not None:
+            raise ValueError("This generator was configured without speaker-vector conditioning.")
+
+        if self.style_emb_dim:
+            if style_vectors is None:
+                raise ValueError("Style vectors are required for this generator.")
+            if style_vectors.ndim != 2 or style_vectors.shape != (batch, self.style_emb_dim):
+                raise ValueError(
+                    "Expected style vectors with shape "
+                    f"({batch}, {self.style_emb_dim}), got {tuple(style_vectors.shape)}."
+                )
+            t_emb = t_emb + self.style_projection(style_vectors.to(dtype=t_emb.dtype))
+        elif style_vectors is not None:
+            raise ValueError("This generator was configured without style-vector conditioning.")
+
         if cond is None:
             raise ValueError("DiT requires frame-aligned phoneme conditioning.")
         if cond.ndim != 3 or cond.shape[0] != batch or cond.shape[-1] != seq_len:
@@ -821,10 +851,6 @@ class Generator(nn.Module):
             )
         cond = cond.to(dtype=x.dtype)
         x = torch.cat([x, cond], dim=1)
-
-        if spks is not None:
-            spks = spks.unsqueeze(-1).expand(-1, -1, seq_len)
-            x = torch.cat([x, spks], dim=1)
 
         if mask is not None:
             x = x * mask

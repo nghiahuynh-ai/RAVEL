@@ -43,6 +43,8 @@ setup(
     entry_points={
         "console_scripts": [
             "momovoice-data-stats=momovoice.utils.generate_data_statistics:main",
+            "momovoice-extract-speaker-vectors=scripts.extract_speaker_vectors:main",
+            "momovoice-extract-style-vectors=scripts.extract_style_vectors:main",
             "momovoice-tts=momovoice.cli:cli",
             "momovoice-tts-get-durations=momovoice.utils.get_durations_from_trained_model:main",
         ]

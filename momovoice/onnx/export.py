@@ -26,8 +26,14 @@ class MoMoVoiceWithVocoder(LightningModule):
         self.momovoice = momovoice
         self.vocoder = vocoder
 
-    def forward(self, x, x_lengths, scales, spks=None):
-        mel, mel_lengths = self.momovoice(x, x_lengths, scales, spks)
+    def forward(self, x, x_lengths, scales, spk_vectors=None, style_vectors=None):
+        mel, mel_lengths = self.momovoice(
+            x,
+            x_lengths,
+            scales,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+        )
         wavs = self.vocoder.decode(mel)
         lengths = mel_lengths * 256
         return wavs.squeeze(1), lengths
@@ -39,7 +45,7 @@ def get_exportable_module(momovoice, vocoder, n_timesteps):
     based on whether the vocoder is embedded in  the final graph
     """
 
-    def onnx_forward_func(x, x_lengths, scales, spks=None):
+    def onnx_forward_func(x, x_lengths, scales, spk_vectors=None, style_vectors=None):
         """
         Custom forward function for accepting
         scaler parameters as tensors
@@ -47,7 +53,15 @@ def get_exportable_module(momovoice, vocoder, n_timesteps):
         # Extract scaler parameters from tensors
         temperature = scales[0]
         length_scale = scales[1]
-        output = momovoice.synthesise(x, x_lengths, n_timesteps, temperature, spks, length_scale)
+        output = momovoice.synthesise(
+            x,
+            x_lengths,
+            n_timesteps,
+            temperature=temperature,
+            spk_vectors=spk_vectors,
+            length_scale=length_scale,
+            style_vectors=style_vectors,
+        )
         return output["mel"], output["mel_lengths"]
 
     # Monkey-patch MoMoVoice's forward function
@@ -61,7 +75,7 @@ def get_exportable_module(momovoice, vocoder, n_timesteps):
     return model, output_names
 
 
-def get_inputs(is_multi_speaker):
+def get_inputs(speaker_vector_dim, style_vector_dim):
     """
     Create dummy inputs for tracing
     """
@@ -81,10 +95,14 @@ def get_inputs(is_multi_speaker):
         "scales",
     ]
 
-    if is_multi_speaker:
-        spks = torch.LongTensor([1])
-        model_inputs.append(spks)
-        input_names.append("spks")
+    if speaker_vector_dim:
+        spk_vectors = torch.zeros((1, speaker_vector_dim), dtype=torch.float32)
+        model_inputs.append(spk_vectors)
+        input_names.append("spk_vectors")
+    if style_vector_dim:
+        style_vectors = torch.zeros((1, style_vector_dim), dtype=torch.float32)
+        model_inputs.append(style_vectors)
+        input_names.append("style_vectors")
 
     return tuple(model_inputs), input_names
 
@@ -122,9 +140,10 @@ def main():
         parser.error("--embed-vocos requires --vocos-checkpoint.")
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, "cpu") if args.embed_vocos else None
 
-    is_multi_speaker = momovoice.n_spks > 1
+    speaker_vector_dim = momovoice.spk_emb_dim
+    style_vector_dim = momovoice.style_emb_dim
 
-    dummy_input, input_names = get_inputs(is_multi_speaker)
+    dummy_input, input_names = get_inputs(speaker_vector_dim, style_vector_dim)
     model, output_names = get_exportable_module(momovoice, vocoder, args.n_timesteps)
 
     # Set dynamic shape for inputs/outputs
@@ -149,8 +168,10 @@ def main():
             }
         )
 
-    if is_multi_speaker:
-        dynamic_axes["spks"] = {0: "batch_size"}
+    if speaker_vector_dim:
+        dynamic_axes["spk_vectors"] = {0: "batch_size"}
+    if style_vector_dim:
+        dynamic_axes["style_vectors"] = {0: "batch_size"}
 
     # Create the output directory (if not exists)
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)

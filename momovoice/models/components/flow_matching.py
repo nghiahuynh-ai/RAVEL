@@ -14,19 +14,19 @@ class BASECFM(torch.nn.Module, ABC):
         self,
         n_feats,
         cfm_params,
-        n_spks=1,
-        spk_emb_dim=128,
+        spk_emb_dim=0,
+        style_emb_dim=0,
     ):
         super().__init__()
         self.n_feats = n_feats
-        self.n_spks = n_spks
         self.spk_emb_dim = spk_emb_dim
+        self.style_emb_dim = style_emb_dim
         self.solver = cfm_params.solver
 
         self.estimator = None
 
     @torch.inference_mode()
-    def forward(self, cond, mask, n_timesteps, temperature=1.0, spks=None):
+    def forward(self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None):
         """Generate a mel-spectrogram from pure Gaussian noise.
 
         Args:
@@ -36,13 +36,17 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, 1, mel_timesteps)
             n_timesteps (int): number of diffusion steps
             temperature (float, optional): temperature for scaling noise. Defaults to 1.0.
-            spks (torch.Tensor, optional): speaker ids. Defaults to None.
+            spk_vectors (torch.Tensor, optional): speaker vectors.
                 shape: (batch_size, spk_emb_dim)
+            style_vectors (torch.Tensor, optional): style vectors.
+                shape: (batch_size, style_emb_dim)
         Returns:
             sample: generated mel-spectrogram
                 shape: (batch_size, n_feats, mel_timesteps)
         """
         self._validate_condition(cond, mask)
+        self._validate_speaker_vectors(spk_vectors, cond.shape[0])
+        self._validate_style_vectors(style_vectors, cond.shape[0])
         x0 = torch.randn(
             cond.shape[0],
             self.n_feats,
@@ -51,7 +55,14 @@ class BASECFM(torch.nn.Module, ABC):
             dtype=cond.dtype,
         ) * temperature
         t_span = torch.linspace(0, 1, n_timesteps + 1, device=cond.device, dtype=cond.dtype)
-        return self.solve_euler(x0, t_span=t_span, mask=mask, spks=spks, cond=cond)
+        return self.solve_euler(
+            x0,
+            t_span=t_span,
+            mask=mask,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+            cond=cond,
+        )
 
     @staticmethod
     def _validate_condition(cond, mask):
@@ -65,7 +76,29 @@ class BASECFM(torch.nn.Module, ABC):
                 f"got cond={tuple(cond.shape)} and mask={tuple(mask.shape)}."
             )
 
-    def solve_euler(self, x, t_span, mask, spks=None, cond=None):
+    def _validate_speaker_vectors(self, spk_vectors, batch_size):
+        self._validate_vectors(spk_vectors, self.spk_emb_dim, batch_size, "speaker")
+
+    def _validate_style_vectors(self, style_vectors, batch_size):
+        self._validate_vectors(style_vectors, self.style_emb_dim, batch_size, "style")
+
+    @staticmethod
+    def _validate_vectors(vectors, dimension, batch_size, name):
+        label = f"{name.capitalize()} vectors"
+        if dimension == 0:
+            if vectors is not None:
+                raise ValueError(f"This generator was configured without {name}-vector conditioning.")
+            return
+        if vectors is None:
+            raise ValueError(f"{label} are required for this generator.")
+        if vectors.ndim != 2 or vectors.shape != (batch_size, dimension):
+            raise ValueError(
+                f"Expected {name} vectors with shape ({batch_size}, {dimension}), got {tuple(vectors.shape)}."
+            )
+        if not torch.is_floating_point(vectors):
+            raise ValueError(f"{label} must use a floating-point dtype.")
+
+    def solve_euler(self, x, t_span, mask, spk_vectors=None, style_vectors=None, cond=None):
         """
         Fixed euler solver for ODEs.
         Args:
@@ -74,15 +107,24 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (n_timesteps + 1,)
             mask (torch.Tensor): output_mask
                 shape: (batch_size, 1, mel_timesteps)
-            spks (torch.Tensor, optional): speaker ids. Defaults to None.
+            spk_vectors (torch.Tensor, optional): speaker vectors.
                 shape: (batch_size, spk_emb_dim)
+            style_vectors (torch.Tensor, optional): style vectors.
+                shape: (batch_size, style_emb_dim)
             cond (torch.Tensor): frame-aligned phoneme condition.
                 shape: (batch_size, condition_channels, mel_timesteps)
         """
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
 
         for step in range(1, len(t_span)):
-            dphi_dt = self.estimator(x, mask, t, spks, cond)
+            dphi_dt = self.estimator(
+                x,
+                mask,
+                t,
+                spk_vectors=spk_vectors,
+                style_vectors=style_vectors,
+                cond=cond,
+            )
 
             x = x + dt * dphi_dt
             t = t + dt
@@ -91,7 +133,7 @@ class BASECFM(torch.nn.Module, ABC):
 
         return x
 
-    def compute_loss(self, x1, mask, cond, spks=None):
+    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None):
         """Computes diffusion loss
 
         Args:
@@ -101,8 +143,10 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, 1, mel_timesteps)
             cond (torch.Tensor): frame-aligned phoneme condition.
                 shape: (batch_size, condition_channels, mel_timesteps)
-            spks (torch.Tensor, optional): speaker embedding. Defaults to None.
+            spk_vectors (torch.Tensor, optional): speaker vectors.
                 shape: (batch_size, spk_emb_dim)
+            style_vectors (torch.Tensor, optional): style vectors.
+                shape: (batch_size, style_emb_dim)
 
         Returns:
             loss: conditional flow matching loss
@@ -110,6 +154,8 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, n_feats, mel_timesteps)
         """
         self._validate_condition(cond, mask)
+        self._validate_speaker_vectors(spk_vectors, x1.shape[0])
+        self._validate_style_vectors(style_vectors, x1.shape[0])
         if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
             raise ValueError(
                 "Target mel and condition must have the same batch size and frame length: "
@@ -123,7 +169,18 @@ class BASECFM(torch.nn.Module, ABC):
         xt = t * x1 + (1 - t) * x0
         u = x1 - x0
 
-        loss = F.mse_loss(self.estimator(xt, mask, t.squeeze(), spks, cond), u, reduction="sum") / (
+        loss = F.mse_loss(
+            self.estimator(
+                xt,
+                mask,
+                t.squeeze(),
+                spk_vectors=spk_vectors,
+                style_vectors=style_vectors,
+                cond=cond,
+            ),
+            u,
+            reduction="sum",
+        ) / (
             torch.sum(mask) * u.shape[1]
         )
         return loss, xt
@@ -137,15 +194,21 @@ class FlowMatchingGenerator(BASECFM):
         condition_channels,
         cfm_params,
         generator_params,
-        n_spks=1,
-        spk_emb_dim=64,
+        spk_emb_dim=0,
+        style_emb_dim=0,
     ):
         super().__init__(
             n_feats=in_channels,
             cfm_params=cfm_params,
-            n_spks=n_spks,
             spk_emb_dim=spk_emb_dim,
+            style_emb_dim=style_emb_dim,
         )
 
-        estimator_in_channels = in_channels + condition_channels + (spk_emb_dim if n_spks > 1 else 0)
-        self.estimator = Generator(in_channels=estimator_in_channels, out_channels=out_channel, **generator_params)
+        estimator_in_channels = in_channels + condition_channels
+        self.estimator = Generator(
+            in_channels=estimator_in_channels,
+            out_channels=out_channel,
+            spk_emb_dim=spk_emb_dim,
+            style_emb_dim=style_emb_dim,
+            **generator_params,
+        )

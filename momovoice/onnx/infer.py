@@ -10,6 +10,7 @@ import soundfile as sf
 import torch
 
 from momovoice.cli import plot_spectrogram_to_numpy, process_text
+from momovoice.data.filelist import load_speaker_vector, load_style_vector
 
 
 def validate_args(args):
@@ -94,7 +95,8 @@ def main():
     parser.add_argument("--vocos", type=str, default=None, help="Path to an external Vocos ONNX model.")
     parser.add_argument("--text", type=str, default=None, help="Text to synthesize")
     parser.add_argument("--file", type=str, default=None, help="Text file to synthesize")
-    parser.add_argument("--spk", type=int, default=None, help="Speaker ID")
+    parser.add_argument("--speaker-vector", type=str, default=None, help="Path to a .npy speaker vector.")
+    parser.add_argument("--style-vector", type=str, default=None, help="Path to a .npy style vector.")
     parser.add_argument(
         "--temperature",
         type=float,
@@ -144,13 +146,22 @@ def main():
         "x_lengths": x_lengths,
         "scales": np.array([args.temperature, args.speaking_rate], dtype=np.float32),
     }
-    is_multi_speaker = len(model_inputs) == 4
-    if is_multi_speaker:
-        if args.spk is None:
-            args.spk = 0
-            warn = "[!] Speaker ID not provided! Using speaker ID 0"
-            warnings.warn(warn, UserWarning)
-        inputs["spks"] = np.repeat(args.spk, x.shape[0]).astype(np.int64)
+    def add_condition_vector(input_name, path, name, loader):
+        condition_input = next((model_input for model_input in model_inputs if model_input.name == input_name), None)
+        if condition_input is None:
+            if path is not None:
+                parser.error(f"This model does not accept {name} vectors.")
+            return
+        if path is None:
+            parser.error(f"--{name}-vector is required by this model.")
+        vector = loader(path).numpy()
+        expected_dim = condition_input.shape[1]
+        if isinstance(expected_dim, int) and vector.shape[0] != expected_dim:
+            raise ValueError(f"Expected a {name} vector with shape ({expected_dim},), got {vector.shape}.")
+        inputs[input_name] = np.repeat(vector[None].astype(np.float32), x.shape[0], axis=0)
+
+    add_condition_vector("spk_vectors", args.speaker_vector, "speaker", load_speaker_vector)
+    add_condition_vector("style_vectors", args.style_vector, "style", load_style_vector)
 
     has_vocoder_embedded = model_outputs[0].name == "wav"
     if has_vocoder_embedded:

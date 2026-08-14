@@ -81,12 +81,12 @@ class DurationPredictor(nn.Module):
 class TextFrontend(nn.Module):
     """Build phoneme features and durations."""
 
-    def __init__(self, frontend_params, duration_predictor_params, n_vocab, n_spks=1, spk_emb_dim=128):
+    def __init__(self, frontend_params, duration_predictor_params, n_vocab, spk_emb_dim=0, style_emb_dim=0):
         super().__init__()
         self.n_feats = frontend_params.n_feats
         self.n_channels = frontend_params.n_channels
-        self.n_spks = n_spks
         self.spk_emb_dim = spk_emb_dim
+        self.style_emb_dim = style_emb_dim
 
         self.embedding = torch.nn.Embedding(n_vocab, self.n_channels)
         torch.nn.init.normal_(self.embedding.weight, 0.0, self.n_channels**-0.5)
@@ -109,7 +109,7 @@ class TextFrontend(nn.Module):
             duration_predictor_params.kernel_size,
             duration_predictor_params.p_dropout,
         )
-        prior_channels = self.n_channels + (spk_emb_dim if n_spks > 1 else 0)
+        prior_channels = self.n_channels + spk_emb_dim + style_emb_dim
         self.alignment_projection = torch.nn.Conv1d(prior_channels, self.n_feats, 1)
 
     def forward(self, x, x_lengths):
@@ -121,11 +121,25 @@ class TextFrontend(nn.Module):
         logw = self.duration_predictor(phoneme_features.detach(), x_mask)
         return phoneme_features, logw, x_mask
 
-    def alignment_prior(self, phoneme_features, x_mask, spks=None):
+    def alignment_prior(self, phoneme_features, x_mask, spk_vectors=None, style_vectors=None):
         """Build the acoustic prior for MAS."""
-        x = phoneme_features
-        if self.n_spks > 1:
-            if spks is None:
-                raise ValueError("Speaker embeddings are required for a multi-speaker alignment prior.")
-            x = torch.cat([x, spks.unsqueeze(-1).expand(-1, -1, x.shape[-1])], dim=1)
-        return self.alignment_projection(x) * x_mask
+        prior_features = [phoneme_features]
+        for vectors, dimension, name in (
+            (spk_vectors, self.spk_emb_dim, "speaker"),
+            (style_vectors, self.style_emb_dim, "style"),
+        ):
+            if dimension == 0:
+                if vectors is not None:
+                    raise ValueError(f"This frontend was configured without {name}-vector conditioning.")
+                continue
+            if vectors is None:
+                raise ValueError(f"{name.capitalize()} vectors are required for the alignment prior.")
+            if vectors.ndim != 2 or vectors.shape != (phoneme_features.shape[0], dimension):
+                raise ValueError(
+                    f"Expected {name} vectors with shape ({phoneme_features.shape[0]}, {dimension}), "
+                    f"got {tuple(vectors.shape)}."
+                )
+            condition_features = vectors.to(dtype=phoneme_features.dtype).unsqueeze(-1)
+            prior_features.append(condition_features.expand(-1, -1, phoneme_features.shape[-1]))
+        prior_features = torch.cat(prior_features, dim=1)
+        return self.alignment_projection(prior_features) * x_mask

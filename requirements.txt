@@ -38,6 +38,7 @@ matplotlib
 pandas
 conformer==0.3.2
 diffusers # developed using version ==0.25.0
+transformers
 notebook
 ipywidgets
 gradio==3.43.2

@@ -12,9 +12,3 @@ defaults:
 tags: ["multispeaker"]
 
 run_name: multispeaker
-
-# To override cleaners by speaker ID, uncomment:
-# data:
-#   speaker_cleaners:
-#     0: [vietnamese_sgn_cleaners]
-#     1: [vietnamese_cleaners]

@@ -9,6 +9,8 @@ import numpy as np
 import soundfile as sf
 import torch
 
+from momovoice.data.filelist import load_speaker_vector as load_speaker_vector_file
+from momovoice.data.filelist import load_style_vector as load_style_vector_file
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
@@ -64,6 +66,30 @@ def load_momovoice(model_name, checkpoint_path, device):
     return model.eval()
 
 
+def load_condition_vector(path, device, expected_dim, name, loader):
+    if expected_dim == 0:
+        if path is not None:
+            raise ValueError(f"This checkpoint was configured without {name}-vector conditioning.")
+        return None
+    if path is None:
+        raise ValueError(f"--{name}-vector is required for this checkpoint.")
+
+    vector = loader(path)
+    if vector.shape[0] != expected_dim:
+        raise ValueError(
+            f"Expected a {name} vector with shape ({expected_dim},), got {tuple(vector.shape)} in {path}."
+        )
+    return vector.unsqueeze(0).to(device)
+
+
+def load_speaker_vector(path, device, expected_dim):
+    return load_condition_vector(path, device, expected_dim, "speaker", load_speaker_vector_file)
+
+
+def load_style_vector(path, device, expected_dim):
+    return load_condition_vector(path, device, expected_dim, "style", load_style_vector_file)
+
+
 def to_waveform(mel, vocoder):
     return decode(mel, vocoder).cpu().squeeze()
 
@@ -95,7 +121,8 @@ def cli():
     parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
     parser.add_argument("--text", help="Text to synthesize.")
     parser.add_argument("--file", help="Text file to synthesize, one utterance per line.")
-    parser.add_argument("--spk", type=int, help="Speaker ID for multi-speaker checkpoints.")
+    parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
+    parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
     parser.add_argument("--speaking-rate", type=float, default=1.0, help="Length scale; larger values speak slower.")
     parser.add_argument("--steps", type=int, default=10, help="ODE steps.")
@@ -109,7 +136,8 @@ def cli():
     device = get_device(args)
     model = load_momovoice("checkpoint", args.checkpoint_path, device)
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device)
-    speaker = torch.tensor([args.spk], device=device) if args.spk is not None else None
+    speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
+    style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
 
     for index, text in enumerate(_texts(args)):
         processed = process_text(index, text, device)
@@ -119,7 +147,8 @@ def cli():
             processed["x_lengths"],
             n_timesteps=args.steps,
             temperature=args.temperature,
-            spks=speaker,
+            spk_vectors=speaker_vector,
+            style_vectors=style_vector,
             length_scale=args.speaking_rate,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)

@@ -53,19 +53,22 @@ def compute_durations(data_loader: torch.utils.data.DataLoader, model: nn.Module
     for batch in tqdm(data_loader, desc="🍵 Computing durations 🍵:"):
         x, x_lengths = batch["x"], batch["x_lengths"]
         y, y_lengths = batch["y"], batch["y_lengths"]
-        spks = batch["spks"]
+        spk_vectors = batch["spk_vectors"]
+        style_vectors = batch["style_vectors"]
         x = x.to(device)
         y = y.to(device)
         x_lengths = x_lengths.to(device)
         y_lengths = y_lengths.to(device)
-        spks = spks.to(device) if spks is not None else None
+        spk_vectors = spk_vectors.to(device)
+        style_vectors = style_vectors.to(device)
 
         _, _, _, attn = model(
             x=x,
             x_lengths=x_lengths,
             y=y,
             y_lengths=y_lengths,
-            spks=spks,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
         )
         attn = attn.cpu()
         for i in range(attn.shape[0]):

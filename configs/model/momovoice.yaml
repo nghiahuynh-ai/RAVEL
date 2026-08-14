@@ -10,8 +10,8 @@ _target_: momovoice.models.momovoice.MoMoVoice
 vocoder: ${data.vocoder}
 sample_rate: ${data.sample_rate}
 n_vocab: 189
-n_spks: ${data.n_spks}
-spk_emb_dim: 64
+spk_emb_dim: 256
+style_emb_dim: 512
 n_feats: 100
 generator_type: dit
 data_statistics: ${data.data_statistics}

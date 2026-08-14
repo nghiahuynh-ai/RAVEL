@@ -12,7 +12,6 @@ timeout: 0
 cleaners: [vietnamese_cleaners]
 lang: vi
 add_blank: True
-n_spks: 2
 vocoder: vocos
 n_fft: 1024
 n_feats: 100
@@ -21,13 +20,6 @@ hop_length: 256
 win_length: 1024
 f_min: 0
 f_max: 12000
-# Optional per-speaker text cleaners for multispeaker training/inference.
-# Example:
-speaker_cleaners:
-  0: [vietnamese_sgn_cleaners]
-  1: [vietnamese_cleaners]
-# Any speaker ID not listed here falls back to `cleaners`.
-# speaker_cleaners: null
 data_statistics:  # Computed for vctk dataset
   mel_mean: -6.630575
   mel_std: 2.482914

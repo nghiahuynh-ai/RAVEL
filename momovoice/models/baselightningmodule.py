@@ -56,14 +56,16 @@ class BaseLightningClass(LightningModule, ABC):
     def get_losses(self, batch):
         x, x_lengths = batch["x"], batch["x_lengths"]
         y, y_lengths = batch["y"], batch["y_lengths"]
-        spks = batch["spks"]
+        spk_vectors = batch["spk_vectors"]
+        style_vectors = batch["style_vectors"]
 
         dur_loss, prior_loss, diff_loss, *_ = self(
             x=x,
             x_lengths=x_lengths,
             y=y,
             y_lengths=y_lengths,
-            spks=spks,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
             out_size=self.out_size,
             durations=batch["durations"],
         )
@@ -202,8 +204,15 @@ class BaseLightningClass(LightningModule, ABC):
             for i in range(2):
                 x = one_batch["x"][i].unsqueeze(0).to(self.device)
                 x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
-                spks = one_batch["spks"][i].unsqueeze(0).to(self.device) if one_batch["spks"] is not None else None
-                output = self.synthesise(x[:, :x_lengths], x_lengths, n_timesteps=10, spks=spks)
+                spk_vectors = one_batch["spk_vectors"][i].unsqueeze(0).to(self.device)
+                style_vectors = one_batch["style_vectors"][i].unsqueeze(0).to(self.device)
+                output = self.synthesise(
+                    x[:, :x_lengths],
+                    x_lengths,
+                    n_timesteps=10,
+                    spk_vectors=spk_vectors,
+                    style_vectors=style_vectors,
+                )
                 phoneme_condition = output["phoneme_condition"]
                 generator_output = output["generator_outputs"]
                 attn = output["attn"]

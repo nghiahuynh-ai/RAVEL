@@ -8,7 +8,6 @@ num_workers: 3
 pin_memory: True
 cleaners: [vietnamese_sgn_cleaners]
 add_blank: True
-n_spks: 1
 vocoder: vocos
 n_fft: 1024
 n_feats: 100

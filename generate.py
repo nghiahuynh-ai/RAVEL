@@ -10,6 +10,7 @@ import torch
 from tqdm.auto import tqdm
 
 # MoMoVoice imports
+from momovoice.cli import load_speaker_vector, load_style_vector
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
@@ -46,6 +47,8 @@ def parse_args():
     parser.add_argument("--n-timesteps", type=int, default=32, help="ODE steps.")
     parser.add_argument("--length-scale", type=float, default=0.9, help="Length scale for synthesis.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
+    parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
+    parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument("--text-file", default=None, help="Path to a text file (one sentence per line).")
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
@@ -149,7 +152,7 @@ def process_text(text: str, device: str):
 
 
 @torch.inference_mode()
-def synthesise(text, model, device, n_timesteps, temperature, length_scale, spks=None):
+def synthesise(text, model, device, n_timesteps, temperature, length_scale, spk_vectors=None, style_vectors=None):
     text_processed = process_text(text, device=device)
     start_t = dt.datetime.now()
     output = model.synthesise(
@@ -157,7 +160,8 @@ def synthesise(text, model, device, n_timesteps, temperature, length_scale, spks
         text_processed["x_lengths"],
         n_timesteps=n_timesteps,
         temperature=temperature,
-        spks=spks,
+        spk_vectors=spk_vectors,
+        style_vectors=style_vectors,
         length_scale=length_scale,
     )
     output.update({"start_t": start_t, **text_processed})
@@ -193,6 +197,8 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
+    style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
 
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device=device)
 
@@ -207,6 +213,8 @@ def main():
             n_timesteps=args.n_timesteps,
             temperature=args.temperature,
             length_scale=args.length_scale,
+            spk_vectors=speaker_vector,
+            style_vectors=style_vector,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
 

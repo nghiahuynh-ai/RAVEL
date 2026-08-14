@@ -130,9 +130,40 @@ pip install -e .
 4. Go to `configs/data/ljspeech.yaml` and change
 
 ```yaml
-train_filelist_path: data/filelists/ljs_audio_text_train_filelist.txt
-valid_filelist_path: data/filelists/ljs_audio_text_val_filelist.txt
+train_filelist_path: data/filelists/ljs_audio_spk_style_text_train_filelist.txt
+valid_filelist_path: data/filelists/ljs_audio_spk_style_text_val_filelist.txt
 ```
+
+Each filelist row must be:
+
+```
+/path/to/audio.wav|/path/to/speaker_emb.npy|/path/to/style_emb.npy|transcript text
+```
+
+Both embeddings must be finite one-dimensional NumPy arrays. Their lengths must match `model.spk_emb_dim` and `model.style_emb_dim`, respectively (256 and 512 by default).
+
+### Extract speaker and style vectors
+
+Generate the `.npy` files named in the second and third metadata fields before training. The speaker extractor uses the matching checkpoint and training configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV); follow that project's setup instructions and download its W2V-BERT base weights, checkpoint, and matching `train.yaml` first.
+
+```bash
+python scripts/extract_speaker_vectors.py \
+  --filelist data/filelists/train.txt \
+  --repository-path /path/to/w2v-BERT-2.0_SV \
+  --checkpoint /path/to/model_lmft_0.14.pth \
+  --config /path/to/train.yaml \
+  --device cuda
+```
+
+The style extractor downloads [CLSP](https://github.com/yfyeung/CLSP) on first use. Its 512-dimensional audio embedding is written to each third metadata field.
+
+```bash
+python scripts/extract_style_vectors.py \
+  --filelist data/filelists/train.txt \
+  --device cuda
+```
+
+Both scripts skip target files that already exist. Add `--overwrite` to regenerate them.
 
 5. Generate normalisation statistics with the yaml file of dataset configuration
 
@@ -229,7 +260,7 @@ python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs
 You can also control synthesis parameters:
 
 ```bash
-python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --temperature 0.4 --speaking_rate 0.9 --spk 0
+python3 -m momovoice.onnx.infer model.onnx --text "hey" --output-dir ./outputs --temperature 0.4 --speaking-rate 0.9 --speaker-vector speaker_emb.npy --style-vector style_emb.npy
 ```
 
 To run inference on **GPU**, make sure to install **onnxruntime-gpu** package, and then pass `--gpu` to the inference command:

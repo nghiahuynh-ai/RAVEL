@@ -1,7 +1,7 @@
 _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
 name: ljspeech
-train_filelist_path: ../data/LJSpeech-1.1/filelists/ljs_audio_text_train_filelist.txt
-valid_filelist_path: ../data/LJSpeech-1.1/filelists/ljs_audio_text_val_filelist.txt
+train_filelist_path: ../data/LJSpeech-1.1/filelists/ljs_audio_spk_style_text_train_filelist.txt
+valid_filelist_path: ../data/LJSpeech-1.1/filelists/ljs_audio_spk_style_text_val_filelist.txt
 batch_size: 32
 num_workers: 2
 pin_memory: True
@@ -11,7 +11,6 @@ prefetch_factor: null
 cleaners: [english_cleaners2]
 lang: en
 add_blank: True
-n_spks: 1
 vocoder: vocos
 n_fft: 1024
 n_feats: 100

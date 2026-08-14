@@ -67,20 +67,24 @@ def print_model_size(cfg: DictConfig, config_name: str) -> None:
     generator_estimator = getattr(generator, "estimator", None)
     generator_input_proj = getattr(generator_estimator, "input_proj", None)
     generator_input_channels = getattr(generator_input_proj, "in_channels", None)
-    generator_n_spks = getattr(generator, "n_spks", None)
+    speaker_vector_dim = getattr(model, "spk_emb_dim", 0)
+    style_vector_dim = getattr(model, "style_emb_dim", 0)
 
     print(f"Model: {cfg.model._target_}")
-    print(f"Config: {config_name} (n_spks={getattr(model, 'n_spks', 'n/a')})")
+    print(
+        f"Config: {config_name} (speaker vector dim={speaker_vector_dim}, "
+        f"style vector dim={style_vector_dim})"
+    )
     print(f"Parameters: {parameter_count:,} total | {trainable_count:,} trainable")
     print(f"Weight storage: {format_bytes(parameter_bytes)}")
     print(f"Buffers: {format_bytes(buffer_bytes)}")
     print(f"Model state storage: {format_bytes(parameter_bytes + buffer_bytes)}")
 
     if generator is not None:
-        generator_conditioning = "disabled" if generator_n_spks == 1 else "enabled"
+        generator_conditioning = "enabled" if speaker_vector_dim or style_vector_dim else "disabled"
         print(
-            "Generator speaker conditioning: "
-            f"{generator_conditioning} (generator n_spks={generator_n_spks}, "
+            "Generator global conditioning: "
+            f"{generator_conditioning} (speaker vector dim={speaker_vector_dim}, style vector dim={style_vector_dim}, "
             f"input channels={generator_input_channels})"
         )
 

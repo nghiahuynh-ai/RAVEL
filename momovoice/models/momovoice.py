@@ -25,8 +25,8 @@ class MoMoVoice(BaseLightningClass):
     def __init__(
         self,
         n_vocab,
-        n_spks,
         spk_emb_dim,
+        style_emb_dim,
         n_feats,
         frontend,
         generator,
@@ -57,8 +57,8 @@ class MoMoVoice(BaseLightningClass):
         self.vocoder = vocoder
         self.sample_rate = sample_rate
         self.n_vocab = n_vocab
-        self.n_spks = n_spks
         self.spk_emb_dim = spk_emb_dim
+        self.style_emb_dim = style_emb_dim
         self.n_feats = n_feats
         self.out_size = out_size
         self.generator_pretrained_checkpoint = generator_pretrained_checkpoint
@@ -75,6 +75,11 @@ class MoMoVoice(BaseLightningClass):
 
         if generator_type != "dit":
             raise ValueError("Only the DiT generator is supported.")
+
+        if self.spk_emb_dim < 0:
+            raise ValueError(f"spk_emb_dim must be non-negative, got {self.spk_emb_dim}.")
+        if self.style_emb_dim < 0:
+            raise ValueError(f"style_emb_dim must be non-negative, got {self.style_emb_dim}.")
 
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
@@ -98,15 +103,12 @@ class MoMoVoice(BaseLightningClass):
                 f"prior_loss_weight_t_max must be > 0, got {self.prior_loss_weight_t_max}."
             )
 
-        if n_spks > 1:
-            self.spk_emb = torch.nn.Embedding(n_spks, spk_emb_dim)
-
         self.frontend = TextFrontend(
             frontend.frontend_params,
             frontend.duration_predictor_params,
             n_vocab,
-            n_spks,
             spk_emb_dim,
+            style_emb_dim,
         )
 
         self.generator = FlowMatchingGenerator(
@@ -115,9 +117,8 @@ class MoMoVoice(BaseLightningClass):
             condition_channels=frontend.frontend_params.n_channels,
             cfm_params=cfm,
             generator_params=generator,
-            # Speaker conditioning
-            n_spks=n_spks,
             spk_emb_dim=spk_emb_dim,
+            style_emb_dim=style_emb_dim,
         )
 
         self.update_data_statistics(data_statistics)
@@ -214,10 +215,27 @@ class MoMoVoice(BaseLightningClass):
             phoneme_features.transpose(1, 2),
         ).transpose(1, 2)
 
-    def _get_speaker_embeddings(self, spks):
-        if self.n_spks > 1:
-            return self.spk_emb(spks.long())
-        return spks
+    @staticmethod
+    def _prepare_vectors(vectors, dimension, name, batch_size, device):
+        if dimension == 0:
+            if vectors is not None:
+                raise ValueError(f"This model was configured without {name}-vector conditioning.")
+            return None
+        if vectors is None:
+            raise ValueError(f"{name.capitalize()} vectors are required for this model.")
+        if vectors.ndim != 2 or vectors.shape != (batch_size, dimension):
+            raise ValueError(
+                f"Expected {name} vectors with shape ({batch_size}, {dimension}), got {tuple(vectors.shape)}."
+            )
+        if not torch.is_floating_point(vectors):
+            raise ValueError(f"{name.capitalize()} vectors must use a floating-point dtype.")
+        return vectors.to(device=device)
+
+    def _prepare_speaker_vectors(self, spk_vectors, batch_size, device):
+        return self._prepare_vectors(spk_vectors, self.spk_emb_dim, "speaker", batch_size, device)
+
+    def _prepare_style_vectors(self, style_vectors, batch_size, device):
+        return self._prepare_vectors(style_vectors, self.style_emb_dim, "style", batch_size, device)
 
     def _get_inference_alignment(self, logw, x_mask, length_scale):
         durations = torch.ceil(torch.exp(logw) * x_mask) * length_scale
@@ -281,8 +299,9 @@ class MoMoVoice(BaseLightningClass):
         x_lengths, 
         n_timesteps, 
         temperature=1.0, 
-        spks=None, 
+        spk_vectors=None,
         length_scale=1.0, 
+        style_vectors=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -297,8 +316,10 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size,)
             n_timesteps (int): number of steps to use for reverse diffusion in generator.
             temperature (float, optional): controls variance of terminal distribution.
-            spks (bool, optional): speaker ids.
-                shape: (batch_size,)
+            spk_vectors (torch.Tensor, optional): speaker vectors.
+                shape: (batch_size, spk_emb_dim)
+            style_vectors (torch.Tensor, optional): style vectors.
+                shape: (batch_size, style_emb_dim)
             length_scale (float, optional): controls speech pace.
                 Increase value to slow down generated speech and vice versa.
 
@@ -321,13 +342,21 @@ class MoMoVoice(BaseLightningClass):
         # For RTF computation
         t = dt.datetime.now()
 
-        spks = self._get_speaker_embeddings(spks)
+        spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
+        style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         phoneme_features, logw, x_mask = self.frontend(x, x_lengths)
         attn, y_mask, y_lengths = self._get_inference_alignment(logw, x_mask, length_scale)
         y_max_length = y_lengths.max()
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
         phoneme_condition = frame_condition[:, :, :y_max_length]
-        generator_outputs = self.generator(frame_condition, y_mask, n_timesteps, temperature, spks)
+        generator_outputs = self.generator(
+            frame_condition,
+            y_mask,
+            n_timesteps,
+            temperature,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+        )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 
         t = (dt.datetime.now() - t).total_seconds()
@@ -342,7 +371,17 @@ class MoMoVoice(BaseLightningClass):
             "rtf": rtf,
         }
 
-    def forward(self, x, x_lengths, y, y_lengths, spks=None, out_size=None, durations=None):
+    def forward(
+        self,
+        x,
+        x_lengths,
+        y,
+        y_lengths,
+        spk_vectors=None,
+        style_vectors=None,
+        out_size=None,
+        durations=None,
+    ):
         """
         Computes 3 losses:
             1. duration loss: loss between predicted token durations and those
@@ -362,12 +401,15 @@ class MoMoVoice(BaseLightningClass):
             out_size (int, optional): length (in mel's sampling rate) of a
                 segment on which the generator is trained.
                 Used to increase batch size.
-            spks (torch.Tensor, optional): speaker ids.
-                shape: (batch_size,)
+            spk_vectors (torch.Tensor, optional): speaker vectors.
+                shape: (batch_size, spk_emb_dim)
+            style_vectors (torch.Tensor, optional): style vectors.
+                shape: (batch_size, style_emb_dim)
         """
-        spks = self._get_speaker_embeddings(spks)
+        spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
+        style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         phoneme_features, logw, x_mask = self.frontend(x, x_lengths)
-        mu_x = self.frontend.alignment_prior(phoneme_features, x_mask, spks)
+        mu_x = self.frontend.alignment_prior(phoneme_features, x_mask, spk_vectors, style_vectors)
         attn, y_mask = self._get_training_alignment(mu_x, x_mask, y, y_lengths, durations)
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
         dur_loss = duration_loss(logw, logw_, x_lengths)
@@ -375,7 +417,13 @@ class MoMoVoice(BaseLightningClass):
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
         mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
-        diff_loss, _ = self.generator.compute_loss(x1=y, mask=y_mask, cond=frame_condition, spks=spks)
+        diff_loss, _ = self.generator.compute_loss(
+            x1=y,
+            mask=y_mask,
+            cond=frame_condition,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+        )
         diff_loss = diff_loss * self.diff_loss_weight
 
         if self.prior_loss:

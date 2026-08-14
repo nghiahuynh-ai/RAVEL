@@ -131,7 +131,16 @@ def process_text(text: str, device: str):
 
 
 @torch.inference_mode()
-def synthesise(text: str, model, device: str, n_timesteps: int, temperature: float, length_scale: float):
+def synthesise(
+    text: str,
+    model,
+    device: str,
+    n_timesteps: int,
+    temperature: float,
+    length_scale: float,
+    spk_vectors=None,
+    style_vectors=None,
+):
     text_processed = process_text(text, device=device)
     start_t = dt.datetime.now()
     output = model.synthesise(
@@ -139,7 +148,8 @@ def synthesise(text: str, model, device: str, n_timesteps: int, temperature: flo
         text_processed["x_lengths"],
         n_timesteps=n_timesteps,
         temperature=temperature,
-        spks=None,
+        spk_vectors=spk_vectors,
+        style_vectors=style_vectors,
         length_scale=length_scale,
     )
     output.update({"start_t": start_t, **text_processed})
@@ -246,6 +256,8 @@ def render_playground():
     with col_right:
         section_header("Model setup", "Select checkpoints and device before synthesizing.")
         checkpoint_path = st.text_input("MoMoVoice checkpoint", value=str(DEFAULT_CHECKPOINT))
+        speaker_vector_path = st.text_input("Speaker vector (.npy)")
+        style_vector_path = st.text_input("Style vector (.npy)")
         device_choice = st.selectbox("Device", ["auto", "cpu", "cuda:0", "mps"])
         vocos_checkpoint = st.text_input("Vocos checkpoint", value=str(VOCOS_CHECKPOINT))
         vocos_config = st.text_input("Vocos config", value=str(VOCOS_CONFIG))
@@ -327,6 +339,18 @@ def render_playground():
                         sample_rate=sample_rate,
                     )
                     vocoder = load_vocos_model(vocos_checkpoint, vocos_config, device=device)
+                    from momovoice.cli import load_speaker_vector, load_style_vector
+
+                    speaker_vector = load_speaker_vector(
+                        speaker_vector_path or None,
+                        device,
+                        model.spk_emb_dim,
+                    )
+                    style_vector = load_style_vector(
+                        style_vector_path or None,
+                        device,
+                        model.style_emb_dim,
+                    )
 
                     output = synthesise(
                         final_text,
@@ -335,6 +359,8 @@ def render_playground():
                         n_timesteps=n_timesteps,
                         temperature=temperature,
                         length_scale=length_scale,
+                        spk_vectors=speaker_vector,
+                        style_vectors=style_vector,
                     )
                     waveform = to_waveform(output["mel"], vocoder)
 

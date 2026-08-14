@@ -7,7 +7,7 @@ import torchaudio.transforms as T
 from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
-from momovoice.data.text_mel_datamodule import parse_filelist
+from momovoice.data.filelist import parse_filelist
 from momovoice.utils.audio import mel_spectrogram_torchaudio
 
 
@@ -116,7 +116,7 @@ class MelDataset(torch.utils.data.Dataset):
         seed=None,
         peak_normalize=True,
     ):
-        self.filepaths_and_text = parse_filelist(filelist_path)
+        self.metadata = parse_filelist(filelist_path)
         self.vocoder = vocoder
         self.n_fft = n_fft
         self.n_mels = n_mels
@@ -135,7 +135,7 @@ class MelDataset(torch.utils.data.Dataset):
         else:
             self.data_parameters = {"mel_mean": 0, "mel_std": 1}
         random.seed(seed)
-        random.shuffle(self.filepaths_and_text)
+        random.shuffle(self.metadata)
 
     def get_datapoint(self, filepath_and_text):
         filepath = filepath_and_text[0]
@@ -164,11 +164,11 @@ class MelDataset(torch.utils.data.Dataset):
         ).squeeze(0)
 
     def __getitem__(self, index):
-        datapoint = self.get_datapoint(self.filepaths_and_text[index])
+        datapoint = self.get_datapoint(self.metadata[index])
         return datapoint
 
     def __len__(self):
-        return len(self.filepaths_and_text)
+        return len(self.metadata)
 
 
 class MelBatchCollate:
