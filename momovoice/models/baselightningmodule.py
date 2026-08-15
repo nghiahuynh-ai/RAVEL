@@ -4,6 +4,7 @@ The benefit of this abstraction is that all the logic outside of model definitio
 """
 import inspect
 from abc import ABC
+from pathlib import Path
 from typing import Any, Dict
 
 import torch
@@ -184,41 +185,125 @@ class BaseLightningClass(LightningModule, ABC):
                 continue
 
             if hasattr(logger, "log_image"):
-                logger.log_image(key=tag, images=[image], step=self.current_epoch)
+                logger.log_image(key=tag, images=[image], step=self.global_step)
                 continue
 
             experiment = getattr(logger, "experiment", None)
             if hasattr(experiment, "add_image"):
-                experiment.add_image(tag, image, self.current_epoch, dataformats="HWC")
+                experiment.add_image(tag, image, self.global_step, dataformats="HWC")
+
+    def _log_audio(self, tag: str, waveform: torch.Tensor) -> None:
+        """Log one generated waveform with every logger that supports audio."""
+        loggers = getattr(self.trainer, "loggers", None) or [self.logger]
+        waveform = waveform.detach().float().cpu()
+        if waveform.ndim == 2 and waveform.shape[0] == 1:
+            waveform = waveform[0]
+        if waveform.ndim != 1:
+            raise ValueError(f"Expected a mono waveform, got shape {tuple(waveform.shape)}.")
+
+        for logger in loggers:
+            if logger is None:
+                continue
+
+            if hasattr(logger, "log_audio"):
+                logger.log_audio(
+                    key=tag,
+                    audios=[waveform.numpy()],
+                    sample_rate=[self.sample_rate],
+                    step=self.global_step,
+                )
+                continue
+
+            experiment = getattr(logger, "experiment", None)
+            if hasattr(experiment, "add_audio"):
+                experiment.add_audio(tag, waveform, self.global_step, sample_rate=self.sample_rate)
+
+    def _get_validation_vocoder(self):
+        """Load Vocos once for validation-sample audio logging, when local weights exist."""
+        if getattr(self, "_validation_vocoder_initialized", False):
+            return getattr(self, "_validation_vocoder", None)
+
+        object.__setattr__(self, "_validation_vocoder_initialized", True)
+        from momovoice.vocos import DEFAULT_VOCOS_CHECKPOINT, DEFAULT_VOCOS_CONFIG, load_vocos
+
+        checkpoint_path = Path(getattr(self, "vocoder_checkpoint", None) or DEFAULT_VOCOS_CHECKPOINT)
+        config_path = Path(getattr(self, "vocoder_config", None) or DEFAULT_VOCOS_CONFIG)
+        if not checkpoint_path.is_file():
+            log.warning(
+                "Skipping validation audio logging because Vocos weights were not found at %s. "
+                "Set model.vocoder_checkpoint to a local pytorch_model.bin file.",
+                checkpoint_path,
+            )
+            object.__setattr__(self, "_validation_vocoder", None)
+            return None
+
+        try:
+            vocoder = load_vocos(checkpoint_path, config_path, self.device)
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("Skipping validation audio logging because Vocos could not be loaded: %s", exc)
+            object.__setattr__(self, "_validation_vocoder", None)
+            return None
+
+        object.__setattr__(self, "_validation_vocoder", vocoder)
+        return vocoder
+
+    def _validation_generation_modes(self):
+        """Return every supported evaluation generation schedule."""
+        modes = ("parallel", "causal")
+        supported_modes = getattr(self.generator, "_VALID_MODES", ())
+        if "causal" in supported_modes:
+            return modes
+
+        if not getattr(self, "_causal_validation_generation_warning_logged", False):
+            log.warning(
+                "Skipping causal validation generation: it requires "
+                "model.cfm.mode=meanflow_forcing and an MFF-trained checkpoint."
+            )
+            object.__setattr__(self, "_causal_validation_generation_warning_logged", True)
+        return ("parallel",)
+
+    def _log_validation_generation(self, mode: str, sample_index: int, output: Dict[str, Any], vocoder) -> None:
+        """Log a generated mel image and, when Vocos is available, its waveform."""
+        mel = output["mel"]
+        tag_prefix = f"generation/{mode}/{sample_index}"
+        self._log_image(f"{tag_prefix}/mel", plot_tensor(mel.squeeze(0).cpu()))
+        self._log_image(f"{tag_prefix}/phoneme_condition", plot_tensor(output["phoneme_condition"].squeeze(0).cpu()))
+        self._log_image(f"{tag_prefix}/alignment", plot_tensor(output["attn"].squeeze(0).cpu()))
+
+        if vocoder is not None:
+            waveform = vocoder.decode(mel)
+            self._log_audio(f"{tag_prefix}/audio", waveform)
 
     def on_validation_end(self) -> None:
         if self.trainer.is_global_zero:
             one_batch = next(iter(self.trainer.val_dataloaders))
+            sample_count = min(getattr(self, "validation_generation_samples", 2), one_batch["x"].shape[0])
             if self.current_epoch == 0:
                 log.debug("Plotting original samples")
-                for i in range(2):
+                for i in range(sample_count):
                     y = one_batch["y"][i].unsqueeze(0).to(self.device)
                     self._log_image(f"original/{i}", plot_tensor(y.squeeze().cpu()))
 
-            log.debug("Synthesising...")
-            for i in range(2):
-                x = one_batch["x"][i].unsqueeze(0).to(self.device)
-                x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
-                spk_vectors = one_batch["spk_vectors"][i].unsqueeze(0).to(self.device)
-                style_vectors = one_batch["style_vectors"][i].unsqueeze(0).to(self.device)
-                output = self.synthesise(
-                    x[:, :x_lengths],
-                    x_lengths,
-                    n_timesteps=10,
-                    spk_vectors=spk_vectors,
-                    style_vectors=style_vectors,
-                )
-                phoneme_condition = output["phoneme_condition"]
-                generator_output = output["generator_outputs"]
-                attn = output["attn"]
-                self._log_image(f"phoneme_condition/{i}", plot_tensor(phoneme_condition.squeeze().cpu()))
-                self._log_image(f"generated/{i}", plot_tensor(generator_output.squeeze().cpu()))
-                self._log_image(f"alignment/{i}", plot_tensor(attn.squeeze().cpu()))
+            if sample_count == 0:
+                return
+
+            log.debug("Synthesising validation samples in every supported generation mode...")
+            vocoder = self._get_validation_vocoder()
+            for mode in self._validation_generation_modes():
+                for i in range(sample_count):
+                    x = one_batch["x"][i].unsqueeze(0).to(self.device)
+                    x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
+                    spk_vectors = one_batch["spk_vectors"][i].unsqueeze(0).to(self.device)
+                    style_vectors = one_batch["style_vectors"][i].unsqueeze(0).to(self.device)
+                    output = self.synthesise(
+                        x[:, : x_lengths.item()],
+                        x_lengths,
+                        n_timesteps=getattr(self, "validation_generation_steps", 10),
+                        spk_vectors=spk_vectors,
+                        style_vectors=style_vectors,
+                        generation_mode=mode,
+                    )
+                    self._log_validation_generation(mode, i, output, vocoder)
 
     def on_before_optimizer_step(self, optimizer):
         self.log_dict({f"grad_norm/{k}": v for k, v in grad_norm(self, norm_type=2).items()})

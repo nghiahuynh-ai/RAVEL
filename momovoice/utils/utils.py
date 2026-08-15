@@ -138,7 +138,7 @@ def intersperse(lst, item):
 def save_figure_to_numpy(fig):
     fig.canvas.draw()
     buffer = np.frombuffer(fig.canvas.buffer_rgba(), dtype=np.uint8)
-    width, height = fig.canvas.get_width_height()
+    width, height = fig.canvas.get_width_height(physical=True)
     return buffer.reshape((height, width, 4))[..., :3]
 
 

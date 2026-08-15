@@ -40,6 +40,10 @@ class MoMoVoice(BaseLightningClass):
         scheduler=None,
         generator_pretrained_checkpoint=None,
         generator_pretrained_strict=True,
+        vocoder_checkpoint=None,
+        vocoder_config=None,
+        validation_generation_samples=2,
+        validation_generation_steps=10,
         diff_loss_weight=1.0,
         prior_loss_weight=1.0,
         prior_loss_weight_min=0.0,
@@ -63,6 +67,10 @@ class MoMoVoice(BaseLightningClass):
         self.out_size = out_size
         self.generator_pretrained_checkpoint = generator_pretrained_checkpoint
         self.generator_pretrained_strict = generator_pretrained_strict
+        self.vocoder_checkpoint = vocoder_checkpoint
+        self.vocoder_config = vocoder_config
+        self.validation_generation_samples = validation_generation_samples
+        self.validation_generation_steps = validation_generation_steps
         self.diff_loss_weight = diff_loss_weight
         self.prior_loss_weight = prior_loss_weight
         self.prior_loss_weight_min = prior_loss_weight_min
@@ -80,6 +88,16 @@ class MoMoVoice(BaseLightningClass):
             raise ValueError(f"spk_emb_dim must be non-negative, got {self.spk_emb_dim}.")
         if self.style_emb_dim < 0:
             raise ValueError(f"style_emb_dim must be non-negative, got {self.style_emb_dim}.")
+        if self.validation_generation_samples < 0:
+            raise ValueError(
+                "validation_generation_samples must be non-negative, got "
+                f"{self.validation_generation_samples}."
+            )
+        if self.validation_generation_steps <= 0:
+            raise ValueError(
+                "validation_generation_steps must be positive, got "
+                f"{self.validation_generation_steps}."
+            )
 
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
