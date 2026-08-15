@@ -5,7 +5,10 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import soundfile as sf
+import soxr
 import torch
+from torch.nn.utils.rnn import pad_sequence
 from tqdm.auto import tqdm
 
 
@@ -64,15 +67,31 @@ def load_speaker_model(repository_path, checkpoint_path, config_path, device):
 
 
 def load_audio(audio_path, sample_rate, max_samples):
-    from deeplab.utils.fileio import load_audio as load_w2v_audio
-
-    signal, _ = load_w2v_audio(audio_path, sample_rate)
-    signal = np.asarray(signal, dtype=np.float32)
+    signal, source_rate = sf.read(audio_path, dtype="float32", always_2d=True)
+    signal = signal[:, 0]
+    if source_rate != sample_rate:
+        # Stands in for the w2v-BERT recipe's sox chain (remix 1 + lowpass + rate); soxr
+        # anti-aliases internally, and torchaudio no longer ships the sox extension.
+        signal = soxr.resample(signal, source_rate, sample_rate, quality="HQ")
+    signal = np.ascontiguousarray(signal, dtype=np.float32)
     if max_samples is not None:
         signal = signal[:max_samples]
     if signal.size == 0:
         raise ValueError(f"Audio is empty: {audio_path}")
-    return torch.from_numpy(signal).unsqueeze(0)
+    return torch.from_numpy(signal)
+
+
+def batches(items, batch_size):
+    """Yield consecutive batches without materialising a second copy of ``items``."""
+    for start in range(0, len(items), batch_size):
+        yield items[start : start + batch_size]
+
+
+def positive_int(value):
+    value = int(value)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
 
 
 def main():
@@ -89,6 +108,12 @@ def main():
         help="Matching training YAML. Defaults to train.yaml next to --checkpoint.",
     )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--batch-size",
+        type=positive_int,
+        default=1,
+        help="Number of audio files to embed per model call (default: 1).",
+    )
     parser.add_argument("--overwrite", action="store_true", help="Replace existing speaker-vector files.")
     args = parser.parse_args()
 
@@ -115,10 +140,24 @@ def main():
         device,
     )
     with torch.inference_mode():
-        for audio_path, speaker_vector_path, _, _ in tqdm(entries, desc="Extracting speaker vectors"):
-            audio = load_audio(audio_path, sample_rate, max_samples)
-            vector = model(audio).squeeze(0).float().cpu().numpy()
-            save_vector(vector, speaker_vector_path)
+        for batch in tqdm(
+            batches(entries, args.batch_size),
+            total=(len(entries) + args.batch_size - 1) // args.batch_size,
+            desc="Extracting speaker vectors",
+            unit="batch",
+        ):
+            audio = pad_sequence(
+                [load_audio(audio_path, sample_rate, max_samples) for audio_path, *_ in batch],
+                batch_first=True,
+            )
+            vectors = model(audio)
+            if vectors.ndim != 2 or vectors.shape[0] != len(batch):
+                raise ValueError(
+                    "Speaker model must return one two-dimensional embedding tensor per input batch; "
+                    f"got {tuple(vectors.shape)} for a batch of {len(batch)} files."
+                )
+            for vector, (_, speaker_vector_path, _, _) in zip(vectors, batch):
+                save_vector(vector.float().cpu().numpy(), speaker_vector_path)
 
 
 if __name__ == "__main__":

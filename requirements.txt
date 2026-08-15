@@ -27,6 +27,8 @@ pytest          # tests
 phonemizer      # phonemization of text
 tensorboard
 librosa
+soundfile
+soxr            # sox-quality resampling; torchaudio 2.8 no longer ships the sox extension
 Cython
 numpy
 einops

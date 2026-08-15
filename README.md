@@ -129,14 +129,17 @@ python scripts/extract_speaker_vectors.py \
   --repository-path /path/to/w2v-BERT-2.0_SV \
   --checkpoint /path/to/model_lmft_0.14.pth \
   --config /path/to/train.yaml \
+  --batch-size 8 \
   --device cuda
 
 python scripts/extract_style_vectors.py \
   --filelist data/filelists/train.txt \
+  --batch-size 8 \
   --device cuda
 ```
 
 The speaker extractor requires a compatible checkout, checkpoint, and configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV). The style extractor obtains its CLSP model on first use. Both commands preserve existing target files unless `--overwrite` is supplied.
+Both support `--batch-size` (default `1`); lower it if the selected device runs out of memory.
 
 ### Computing mel statistics
 

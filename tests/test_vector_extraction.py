@@ -60,3 +60,122 @@ def test_extraction_scripts_skip_existing_targets_without_loading_models(tmp_pat
     monkeypatch.setattr(sys, "argv", ["extract_style_vectors.py", "--filelist", str(filelist)])
     extract_style_vectors()
     assert "All style-vector files already exist." in capsys.readouterr().out
+
+
+def test_speaker_extraction_processes_filelist_in_batches(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from scripts import extract_speaker_vectors
+
+    filelist = tmp_path / "train.txt"
+    output_paths = [tmp_path / f"speaker-{index}.npy" for index in range(3)]
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|{output_path}|style-{index}.npy|text\n"
+            for index, output_path in enumerate(output_paths)
+        ),
+        encoding="utf-8",
+    )
+    checkpoint = tmp_path / "checkpoint.pth"
+    config = tmp_path / "train.yaml"
+    checkpoint.touch()
+    config.touch()
+
+    class SpeakerModel:
+        def __init__(self):
+            self.batch_shapes = []
+
+        def __call__(self, audio):
+            self.batch_shapes.append(tuple(audio.shape))
+            return torch.stack((audio.sum(dim=1), audio[:, 0]), dim=1)
+
+    model = SpeakerModel()
+    samples = {
+        "audio-0.wav": torch.tensor([1.0, 2.0]),
+        "audio-1.wav": torch.tensor([3.0, 4.0, 5.0]),
+        "audio-2.wav": torch.tensor([6.0]),
+    }
+    monkeypatch.setattr(
+        extract_speaker_vectors,
+        "load_speaker_model",
+        lambda *args: (model, 16000, None),
+    )
+    monkeypatch.setattr(extract_speaker_vectors, "load_audio", lambda path, *_: samples[path])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_speaker_vectors.py",
+            "--filelist",
+            str(filelist),
+            "--repository-path",
+            str(tmp_path),
+            "--checkpoint",
+            str(checkpoint),
+            "--config",
+            str(config),
+            "--device",
+            "cpu",
+            "--batch-size",
+            "2",
+        ],
+    )
+
+    extract_speaker_vectors.main()
+
+    assert model.batch_shapes == [(2, 3), (1, 1)]
+    assert np.allclose(np.load(output_paths[0]), [3.0, 1.0])
+    assert np.allclose(np.load(output_paths[1]), [12.0, 3.0])
+    assert np.allclose(np.load(output_paths[2]), [6.0, 6.0])
+
+
+def test_style_extraction_processes_filelist_in_batches(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchaudio")
+    from scripts import extract_style_vectors
+
+    filelist = tmp_path / "train.txt"
+    output_paths = [tmp_path / f"style-{index}.npy" for index in range(3)]
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|speaker-{index}.npy|{output_path}|text\n"
+            for index, output_path in enumerate(output_paths)
+        ),
+        encoding="utf-8",
+    )
+
+    class StyleModel:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, *, audio, audio_lens, freeze_audio_encoder):
+            self.calls.append((tuple(audio.shape), audio_lens.cpu().tolist(), freeze_audio_encoder))
+            return torch.stack((audio_lens.float(), audio[:, 0]), dim=1), None, None
+
+    model = StyleModel()
+    samples = {
+        "audio-0.wav": torch.tensor([1.0, 2.0]),
+        "audio-1.wav": torch.tensor([3.0, 4.0, 5.0]),
+        "audio-2.wav": torch.tensor([6.0]),
+    }
+    monkeypatch.setattr(extract_style_vectors, "load_clsp_model", lambda *args: model)
+    monkeypatch.setattr(extract_style_vectors, "load_audio", lambda path, *_: samples[path])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_style_vectors.py",
+            "--filelist",
+            str(filelist),
+            "--device",
+            "cpu",
+            "--batch-size",
+            "2",
+        ],
+    )
+
+    extract_style_vectors.main()
+
+    assert model.calls == [((2, 3), [2, 3], True), ((1, 1), [1], True)]
+    assert np.allclose(np.load(output_paths[0]), [2.0, 1.0])
+    assert np.allclose(np.load(output_paths[1]), [3.0, 3.0])
+    assert np.allclose(np.load(output_paths[2]), [1.0, 6.0])
