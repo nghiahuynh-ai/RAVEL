@@ -258,7 +258,10 @@ class BaseLightningClass(LightningModule, ABC):
         tag_prefix = f"generation/{mode}/{sample_index}"
         self._log_image(f"{tag_prefix}/mel", plot_tensor(mel.squeeze(0).cpu()))
         self._log_image(f"{tag_prefix}/phoneme_condition", plot_tensor(output["phoneme_condition"].squeeze(0).cpu()))
-        self._log_image(f"{tag_prefix}/alignment", plot_tensor(output["attn"].squeeze(0).cpu()))
+        # ``synthesise`` returns alignments as (batch, channel, text, mel).
+        # Validation generates one sample at a time, so select its sole batch and
+        # channel dimensions before sending the 2-D alignment map to Matplotlib.
+        self._log_image(f"{tag_prefix}/alignment", plot_tensor(output["attn"][0, 0].cpu()))
 
         if vocoder is not None:
             waveform = vocoder.decode(mel)
