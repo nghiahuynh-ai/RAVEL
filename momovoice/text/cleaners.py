@@ -161,6 +161,8 @@ def vietnamese_cleaners(text):
     """Pipeline for Vietnamese text, normalization has been done, so this func do not executes it again"""
     text = lowercase(text)
     phonemes = vi_phonemizer.phonemize([text], strip=True, njobs=1)[0]
+    # Brackets are outside the symbol vocabulary and survive the phonemizer's punctuation preservation
+    phonemes = remove_brackets(phonemes)
     phonemes = collapse_whitespace(phonemes)
     return phonemes
 
@@ -235,6 +237,7 @@ def vietnamese_sgn_cleaners(text):
         return " ".join(fixed_words)
     
     phonemes = phonemize_hcm_but_v_hn(text)
+    phonemes = remove_brackets(phonemes)
     phonemes = collapse_whitespace(phonemes)
     return phonemes
 

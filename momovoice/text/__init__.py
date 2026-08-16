@@ -1,10 +1,17 @@
 """ from https://github.com/keithito/tacotron """
+import logging
+
 from momovoice.text import cleaners
 from momovoice.text.symbols import symbols
+
+log = logging.getLogger(__name__)
 
 # Mappings from symbol to numeric ID and vice versa:
 _symbol_to_id = {s: i for i, s in enumerate(symbols)}
 _id_to_symbol = {i: s for i, s in enumerate(symbols)}  # pylint: disable=unnecessary-comprehension
+
+# Symbols already reported as out-of-vocabulary, so each one is only warned about once
+_warned_oov_symbols = set()
 
 
 LANGUAGE_SUPPORTED = ['en', 'vi', 'vi-vn-x-south', 'vi-vn-x-central']
@@ -39,10 +46,19 @@ def text_to_sequence(text, lang='en', cleaner_names=['english_cleaners2']):
     sequence = []
 
     clean_text = _clean_text(text, cleaner_names)
+    kept_text = []
     for symbol in clean_text:
-        symbol_id = _symbol_to_id[symbol]
+        symbol_id = _symbol_to_id.get(symbol)
+        if symbol_id is None:
+            # Drop rather than crash: a single stray character in a large corpus
+            # would otherwise kill a dataloader worker mid-epoch.
+            if symbol not in _warned_oov_symbols:
+                _warned_oov_symbols.add(symbol)
+                log.warning("Dropping out-of-vocabulary symbol %r (cleaned from %r)", symbol, text)
+            continue
+        kept_text.append(symbol)
         sequence += [symbol_id]
-    return sequence, clean_text
+    return sequence, "".join(kept_text)
 
 
 def cleaned_text_to_sequence(cleaned_text):
