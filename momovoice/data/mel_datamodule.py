@@ -33,7 +33,6 @@ class MelDataModule(LightningDataModule):
         win_length,
         f_min,
         f_max,
-        data_statistics,
         seed,
         peak_normalize=True,
     ):
@@ -51,7 +50,6 @@ class MelDataModule(LightningDataModule):
             self.hparams.win_length,
             self.hparams.f_min,
             self.hparams.f_max,
-            self.hparams.data_statistics,
             self.hparams.seed,
             self.hparams.peak_normalize,
         )
@@ -65,7 +63,6 @@ class MelDataModule(LightningDataModule):
             self.hparams.win_length,
             self.hparams.f_min,
             self.hparams.f_max,
-            self.hparams.data_statistics,
             self.hparams.seed,
             self.hparams.peak_normalize,
         )
@@ -112,7 +109,6 @@ class MelDataset(torch.utils.data.Dataset):
         win_length=1024,
         f_min=0.0,
         f_max=12000,
-        data_parameters=None,
         seed=None,
         peak_normalize=True,
     ):
@@ -130,10 +126,6 @@ class MelDataset(torch.utils.data.Dataset):
         if vocoder != "vocos":
             raise ValueError("MelDataset supports only the Vocos vocoder.")
 
-        if data_parameters is not None:
-            self.data_parameters = data_parameters
-        else:
-            self.data_parameters = {"mel_mean": 0, "mel_std": 1}
         random.seed(seed)
         random.shuffle(self.metadata)
 

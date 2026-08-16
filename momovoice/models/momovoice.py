@@ -33,7 +33,6 @@ class MoMoVoice(BaseLightningClass):
         cfm,
         vocoder,
         sample_rate,
-        data_statistics,
         out_size,
         generator_type="dit",
         optimizer=None,
@@ -146,8 +145,6 @@ class MoMoVoice(BaseLightningClass):
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
         )
-
-        self.update_data_statistics(data_statistics)
 
     def on_fit_start(self):
         self._resolve_prior_loss_weight_t_max()

@@ -14,7 +14,6 @@ spk_emb_dim: 256
 style_emb_dim: 512
 n_feats: 100
 generator_type: dit
-data_statistics: ${data.data_statistics}
 out_size: null
 prior_loss: true
 use_precomputed_durations: ${data.load_durations}

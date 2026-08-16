@@ -9,6 +9,3 @@ train_filelist_path: data/hi-fi_en-US_female/train.txt
 valid_filelist_path: data/hi-fi_en-US_female/val.txt
 batch_size: 32
 cleaners: [english_cleaners_piper]
-data_statistics:  # Computed for this dataset
-  mel_mean: -6.38385
-  mel_std: 2.541796

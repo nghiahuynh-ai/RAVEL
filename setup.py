@@ -42,7 +42,6 @@ setup(
     # use this to customize global commands available in the terminal after installing the package
     entry_points={
         "console_scripts": [
-            "momovoice-data-stats=momovoice.utils.generate_data_statistics:main",
             "momovoice-extract-speaker-vectors=scripts.extract_speaker_vectors:main",
             "momovoice-extract-style-vectors=scripts.extract_style_vectors:main",
             "momovoice-tts=momovoice.cli:cli",

@@ -18,16 +18,6 @@ log = utils.get_pylogger(__name__)
 
 
 class BaseLightningClass(LightningModule, ABC):
-    def update_data_statistics(self, data_statistics):
-        if data_statistics is None:
-            data_statistics = {
-                "mel_mean": 0.0,
-                "mel_std": 1.0,
-            }
-
-        self.register_buffer("mel_mean", torch.tensor(data_statistics["mel_mean"]))
-        self.register_buffer("mel_std", torch.tensor(data_statistics["mel_std"]))
-
     def configure_optimizers(self) -> Any:
         optimizer = self.hparams.optimizer(params=self.parameters())
         if self.hparams.scheduler not in (None, {}):

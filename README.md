@@ -141,16 +141,6 @@ python scripts/extract_style_vectors.py \
 The speaker extractor requires a compatible checkout, checkpoint, and configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV). The style extractor obtains its CLSP model on first use. Both commands preserve existing target files unless `--overwrite` is supplied.
 Both support `--batch-size` (default `1`); lower it if the selected device runs out of memory.
 
-### Computing mel statistics
-
-Calculate statistics for the selected data configuration and copy the reported values into its `data_statistics` section:
-
-```bash
-momovoice-data-stats --input-config spk00_f_hcm.yaml
-```
-
-By default, the command uses one data-loader worker to avoid shared-memory pressure. Raise `--num-workers` only when the host has sufficient memory.
-
 ### Other experiments
 
 Additional configurations are available under [`configs/experiment`](configs/experiment), including `ljspeech`, `ljspeech_min_memory`, `ljspeech_from_durations`, `multispeaker`, and `spk00-spk01`. Launch any of them with the same pattern:
