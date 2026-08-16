@@ -50,7 +50,7 @@ class BaseLightningClass(LightningModule, ABC):
         spk_vectors = batch["spk_vectors"]
         style_vectors = batch["style_vectors"]
 
-        dur_loss, prior_loss, diff_loss, *_ = self(
+        dur_loss, diff_loss, *_ = self(
             x=x,
             x_lengths=x_lengths,
             y=y,
@@ -62,7 +62,6 @@ class BaseLightningClass(LightningModule, ABC):
         )
         return {
             "dur_loss": dur_loss,
-            "prior_loss": prior_loss,
             "diff_loss": diff_loss,
         }
 
@@ -79,27 +78,9 @@ class BaseLightningClass(LightningModule, ABC):
             logger=True,
             sync_dist=True,
         )
-        if hasattr(self, "get_prior_loss_weight"):
-            self.log(
-                "weight/train_prior_loss",
-                float(self.get_prior_loss_weight()),
-                on_step=True,
-                on_epoch=False,
-                logger=True,
-                sync_dist=True,
-            )
-
         self.log(
             "sub_loss/train_dur_loss",
             loss_dict["dur_loss"],
-            on_step=True,
-            on_epoch=True,
-            logger=True,
-            sync_dist=True,
-        )
-        self.log(
-            "sub_loss/train_prior_loss",
-            loss_dict["prior_loss"],
             on_step=True,
             on_epoch=True,
             logger=True,
@@ -132,14 +113,6 @@ class BaseLightningClass(LightningModule, ABC):
         self.log(
             "sub_loss/val_dur_loss",
             loss_dict["dur_loss"],
-            on_step=True,
-            on_epoch=True,
-            logger=True,
-            sync_dist=True,
-        )
-        self.log(
-            "sub_loss/val_prior_loss",
-            loss_dict["prior_loss"],
             on_step=True,
             on_epoch=True,
             logger=True,

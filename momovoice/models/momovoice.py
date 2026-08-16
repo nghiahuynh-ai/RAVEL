@@ -43,11 +43,8 @@ class MoMoVoice(BaseLightningClass):
         vocoder_config=None,
         validation_generation_samples=2,
         validation_generation_steps=10,
+        dur_loss_weight=1.0,
         diff_loss_weight=1.0,
-        prior_loss_weight=1.0,
-        prior_loss_weight_min=0.0,
-        prior_loss_weight_t_max=None,
-        prior_loss=True,
         use_precomputed_durations=False,
     ):
         super().__init__()
@@ -70,11 +67,8 @@ class MoMoVoice(BaseLightningClass):
         self.vocoder_config = vocoder_config
         self.validation_generation_samples = validation_generation_samples
         self.validation_generation_steps = validation_generation_steps
+        self.dur_loss_weight = dur_loss_weight
         self.diff_loss_weight = diff_loss_weight
-        self.prior_loss_weight = prior_loss_weight
-        self.prior_loss_weight_min = prior_loss_weight_min
-        self.prior_loss_weight_t_max = prior_loss_weight_t_max
-        self.prior_loss = prior_loss
         self.use_precomputed_durations = use_precomputed_durations
 
         if vocoder != "vocos":
@@ -98,26 +92,13 @@ class MoMoVoice(BaseLightningClass):
                 f"{self.validation_generation_steps}."
             )
 
+        if not 0.0 <= self.dur_loss_weight <= 1.0:
+            raise ValueError(
+                f"dur_loss_weight must be in [0, 1], got {self.dur_loss_weight}."
+            )
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
                 f"diff_loss_weight must be in [0, 1], got {self.diff_loss_weight}."
-            )
-        if not 0.0 <= self.prior_loss_weight <= 1.0:
-            raise ValueError(
-                f"prior_loss_weight must be in [0, 1], got {self.prior_loss_weight}."
-            )
-        if not 0.0 <= self.prior_loss_weight_min <= 1.0:
-            raise ValueError(
-                f"prior_loss_weight_min must be in [0, 1], got {self.prior_loss_weight_min}."
-            )
-        if self.prior_loss_weight_min > self.prior_loss_weight:
-            raise ValueError(
-                "prior_loss_weight_min must be <= prior_loss_weight, got "
-                f"{self.prior_loss_weight_min} > {self.prior_loss_weight}."
-            )
-        if self.prior_loss_weight_t_max is not None and self.prior_loss_weight_t_max <= 0:
-            raise ValueError(
-                f"prior_loss_weight_t_max must be > 0, got {self.prior_loss_weight_t_max}."
             )
 
         self.frontend = TextFrontend(
@@ -145,52 +126,6 @@ class MoMoVoice(BaseLightningClass):
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
         )
-
-    def on_fit_start(self):
-        self._resolve_prior_loss_weight_t_max()
-        return super().on_fit_start()
-
-    def _resolve_prior_loss_weight_t_max(self):
-        if not self.prior_loss or self.prior_loss_weight == self.prior_loss_weight_min:
-            return
-
-        if self.prior_loss_weight_t_max is not None:
-            return
-
-        trainer = getattr(self, "trainer", None)
-        if trainer is None:
-            return
-
-        inferred_t_max = trainer.max_steps if trainer.max_steps is not None and trainer.max_steps > 0 else None
-        if inferred_t_max is None:
-            estimated_steps = trainer.estimated_stepping_batches
-            if estimated_steps is not None and math.isfinite(float(estimated_steps)) and estimated_steps > 0:
-                inferred_t_max = int(estimated_steps)
-
-        if inferred_t_max is None:
-            if not getattr(self, "_prior_loss_weight_schedule_warned", False):
-                log.warning(
-                    "Unable to infer prior_loss_weight_t_max from trainer. "
-                    "Falling back to constant prior_loss_weight=%.6f. "
-                    "Set model.prior_loss_weight_t_max explicitly to enable cosine scheduling.",
-                    self.prior_loss_weight,
-                )
-                self._prior_loss_weight_schedule_warned = True
-            return
-
-        self.prior_loss_weight_t_max = int(inferred_t_max)
-
-    def get_prior_loss_weight(self):
-        if not self.prior_loss or self.prior_loss_weight == self.prior_loss_weight_min:
-            return self.prior_loss_weight
-
-        self._resolve_prior_loss_weight_t_max()
-        if self.prior_loss_weight_t_max is None:
-            return self.prior_loss_weight
-
-        current_step = min(max(int(self.global_step), 0), self.prior_loss_weight_t_max)
-        cosine = 0.5 * (1.0 + math.cos(math.pi * current_step / self.prior_loss_weight_t_max))
-        return self.prior_loss_weight_min + (self.prior_loss_weight - self.prior_loss_weight_min) * cosine
 
     def load_pretrained_generator(self, checkpoint_path=None, strict=None):
         """Load pretrained generator weights from a MoMoVoice checkpoint."""
@@ -411,11 +346,10 @@ class MoMoVoice(BaseLightningClass):
         durations=None,
     ):
         """
-        Computes 3 losses:
+        Computes 2 losses:
             1. duration loss: loss between predicted token durations and those
                extracted by Monotonic Alignment Search (MAS).
-            2. prior loss: loss between mel-spectrogram and the MAS acoustic prior.
-            3. flow matching loss: loss between mel-spectrogram and generator outputs.
+            2. flow matching loss: loss between mel-spectrogram and generator outputs.
 
         Args:
             x (torch.Tensor): batch of texts, converted to a tensor with phoneme embedding ids.
@@ -441,9 +375,9 @@ class MoMoVoice(BaseLightningClass):
         attn, y_mask = self._get_training_alignment(mu_x, x_mask, y, y_lengths, durations)
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
         dur_loss = duration_loss(logw, logw_, x_lengths)
+        dur_loss = dur_loss * self.dur_loss_weight
         
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
-        mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
@@ -454,11 +388,4 @@ class MoMoVoice(BaseLightningClass):
         )
         diff_loss = diff_loss * self.diff_loss_weight
 
-        if self.prior_loss:
-            prior_loss = torch.sum(0.5 * ((y - mu_y) ** 2 + math.log(2 * math.pi)) * y_mask)
-            prior_loss = prior_loss / (torch.sum(y_mask) * self.n_feats)
-            prior_loss = prior_loss * self.get_prior_loss_weight()
-        else:
-            prior_loss = 0
-
-        return dur_loss, prior_loss, diff_loss, attn
+        return dur_loss, diff_loss, attn
