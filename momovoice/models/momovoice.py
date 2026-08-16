@@ -44,6 +44,7 @@ class MoMoVoice(BaseLightningClass):
         validation_generation_samples=2,
         validation_generation_steps=10,
         dur_loss_weight=1.0,
+        align_loss_weight=1.0,
         diff_loss_weight=1.0,
         use_precomputed_durations=False,
     ):
@@ -68,6 +69,7 @@ class MoMoVoice(BaseLightningClass):
         self.validation_generation_samples = validation_generation_samples
         self.validation_generation_steps = validation_generation_steps
         self.dur_loss_weight = dur_loss_weight
+        self.align_loss_weight = align_loss_weight
         self.diff_loss_weight = diff_loss_weight
         self.use_precomputed_durations = use_precomputed_durations
 
@@ -95,6 +97,10 @@ class MoMoVoice(BaseLightningClass):
         if not 0.0 <= self.dur_loss_weight <= 1.0:
             raise ValueError(
                 f"dur_loss_weight must be in [0, 1], got {self.dur_loss_weight}."
+            )
+        if not 0.0 <= self.align_loss_weight <= 1.0:
+            raise ValueError(
+                f"align_loss_weight must be in [0, 1], got {self.align_loss_weight}."
             )
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
@@ -346,10 +352,11 @@ class MoMoVoice(BaseLightningClass):
         durations=None,
     ):
         """
-        Computes 2 losses:
+        Computes 3 losses:
             1. duration loss: loss between predicted token durations and those
                extracted by Monotonic Alignment Search (MAS).
-            2. flow matching loss: loss between mel-spectrogram and generator outputs.
+            2. alignment loss: loss between mel-spectrogram and the MAS acoustic prior.
+            3. flow matching loss: loss between mel-spectrogram and generator outputs.
 
         Args:
             x (torch.Tensor): batch of texts, converted to a tensor with phoneme embedding ids.
@@ -378,6 +385,7 @@ class MoMoVoice(BaseLightningClass):
         dur_loss = dur_loss * self.dur_loss_weight
         
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
+        mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
@@ -388,4 +396,8 @@ class MoMoVoice(BaseLightningClass):
         )
         diff_loss = diff_loss * self.diff_loss_weight
 
-        return dur_loss, diff_loss, attn
+        align_loss = torch.sum(0.5 * ((y - mu_y) ** 2 + math.log(2 * math.pi)) * y_mask)
+        align_loss = align_loss / (torch.sum(y_mask) * self.n_feats)
+        align_loss = align_loss * self.align_loss_weight
+
+        return dur_loss, align_loss, diff_loss, attn

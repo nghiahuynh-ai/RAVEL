@@ -26,4 +26,5 @@ vocoder_config: null
 validation_generation_samples: 2
 validation_generation_steps: 64
 dur_loss_weight: 0.1
+align_loss_weight: 0.1
 diff_loss_weight: 1.0
