@@ -48,13 +48,13 @@ def parse_args():
         "--n-timesteps",
         type=int,
         default=32,
-        help="Generator schedule steps; for MeanFlow-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
     )
     parser.add_argument(
         "--generation-mode",
         choices=("parallel", "causal"),
         default=None,
-        help="MeanFlow-Forcing schedule; defaults to the checkpoint configuration.",
+        help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
     parser.add_argument("--length-scale", type=float, default=0.9, help="Length scale for synthesis.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")

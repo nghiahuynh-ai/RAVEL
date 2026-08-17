@@ -10,7 +10,7 @@ import torch
 import momovoice.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from momovoice import utils
 from momovoice.models.baselightningmodule import BaseLightningClass
-from momovoice.models.components.flow_matching import FlowMatchingGenerator, MeanFlowForcingGenerator
+from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.model import (
     duration_loss,
@@ -118,10 +118,10 @@ class MoMoVoice(BaseLightningClass):
         generator_mode = getattr(cfm, "mode", "cfm")
         generator_class = {
             "cfm": FlowMatchingGenerator,
-            "meanflow_forcing": MeanFlowForcingGenerator,
+            "cfm_forcing": CFMForcingGenerator,
         }.get(generator_mode)
         if generator_class is None:
-            raise ValueError("cfm.mode must be either 'cfm' or 'meanflow_forcing', got " f"{generator_mode!r}.")
+            raise ValueError("cfm.mode must be either 'cfm' or 'cfm_forcing', got " f"{generator_mode!r}.")
 
         self.generator = generator_class(
             in_channels=frontend.frontend_params.n_feats,
@@ -289,7 +289,7 @@ class MoMoVoice(BaseLightningClass):
                 Increase value to slow down generated speech and vice versa.
             generation_mode (str, optional): ``parallel`` uses the full mel
                 sequence at each schedule step. ``causal`` uses a left-to-right
-                MeanFlow-Forcing schedule and requires an MFF-trained model.
+                CFM-Forcing schedule and requires a CFM-Forcing-trained model.
 
         Returns:
             dict: {

@@ -55,7 +55,7 @@ class BASECFM(torch.nn.Module, ABC):
         """
         if generation_mode not in (None, "parallel"):
             raise ValueError(
-                "Causal generation requires cfm.mode=meanflow_forcing and a checkpoint trained with that mode."
+                "Causal generation requires cfm.mode=cfm_forcing and a checkpoint trained with that mode."
             )
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, cond.shape[0])
@@ -227,14 +227,14 @@ class FlowMatchingGenerator(BASECFM):
         )
 
 
-class MeanFlowForcingGenerator(BASECFM):
-    """Schedule-aware MeanFlow model with parallel and causal generation.
+class CFMForcingGenerator(BASECFM):
+    """Schedule-aware CFM model with parallel and causal generation.
 
-    A training sample carries one flow time per mel frame.  Parallel mode uses
-    the same interval for every frame; causal mode uses independent intervals
-    and a lower-triangular acoustic attention mask.  ``U`` predicts the whole
-    displacement from the current schedule time ``t`` to the target ``r`` so a
-    schedule row requires exactly one function evaluation at inference.
+    Each mel frame is conditioned on its own flow time.  CFM interpolates from
+    Gaussian noise at time zero to the target mel at time one.  In causal mode,
+    completed chunks are clean context, the active chunk advances through the
+    flow, and future chunks remain noisy.  The lower-triangular acoustic mask
+    ensures a frame never reads noisy future frames.
     """
 
     _VALID_MODES = {"parallel", "causal"}
@@ -261,21 +261,15 @@ class MeanFlowForcingGenerator(BASECFM):
         self.train_schedule = getattr(cfm_params, "train_schedule", "mixed")
         self.causal_training_probability = float(getattr(cfm_params, "causal_training_probability", 0.5))
         self.causal_chunk_size = int(getattr(cfm_params, "causal_chunk_size", 16))
-        self.min_interval = float(getattr(cfm_params, "min_interval", 1e-3))
-        self.full_interval_probability = float(getattr(cfm_params, "full_interval_probability", 0.25))
 
         if self.inference_mode not in self._VALID_MODES:
-            raise ValueError(f"Unknown MeanFlow-Forcing inference mode: {self.inference_mode}.")
+            raise ValueError(f"Unknown CFM-Forcing inference mode: {self.inference_mode}.")
         if self.train_schedule not in self._VALID_TRAIN_SCHEDULES:
-            raise ValueError(f"Unknown MeanFlow-Forcing training schedule: {self.train_schedule}.")
+            raise ValueError(f"Unknown CFM-Forcing training schedule: {self.train_schedule}.")
         if not 0.0 <= self.causal_training_probability <= 1.0:
             raise ValueError("causal_training_probability must be in [0, 1].")
         if self.causal_chunk_size <= 0:
             raise ValueError("causal_chunk_size must be positive.")
-        if not 0.0 < self.min_interval <= 1.0:
-            raise ValueError("min_interval must be in (0, 1].")
-        if not 0.0 <= self.full_interval_probability <= 1.0:
-            raise ValueError("full_interval_probability must be in [0, 1].")
 
         generator_kwargs = dict(generator_params)
         generator_kwargs["local_time_conditioning"] = True
@@ -287,40 +281,23 @@ class MeanFlowForcingGenerator(BASECFM):
             **generator_kwargs,
         )
 
-    def _sample_time_pairs(self, batch_size, length, device, dtype, causal):
-        """Sample valid per-frame intervals r <= t for MeanFlow training."""
-        shape = (batch_size, length) if causal else (batch_size, 1)
-        r = torch.rand(shape, device=device, dtype=dtype) * (1.0 - self.min_interval)
-        max_interval = 1.0 - r
-        delta = self.min_interval + torch.rand(shape, device=device, dtype=dtype) * (max_interval - self.min_interval)
-        t = r + delta
+    def _sample_times(self, batch_size, length, device, dtype, causal):
+        """Sample local CFM times, matching parallel or causal generation rows."""
+        if not causal:
+            return torch.rand((batch_size, 1), device=device, dtype=dtype).expand(batch_size, length).clone()
 
-        if causal:
-            # Match an actual causal sampling row: completed chunks are clean
-            # context, the frontier chunk is traversed, and later chunks stay
-            # fully uncertain. The frontier is randomized across the batch.
-            n_chunks = (length + self.causal_chunk_size - 1) // self.causal_chunk_size
-            frontier = torch.randint(n_chunks, (batch_size, 1), device=device)
-            chunk_index = (torch.arange(length, device=device) // self.causal_chunk_size).unsqueeze(0)
-            completed = chunk_index < frontier
-            future = chunk_index > frontier
-            r = torch.where(completed, torch.zeros_like(r), r)
-            t = torch.where(completed, torch.zeros_like(t), t)
-            r = torch.where(future, torch.ones_like(r), r)
-            t = torch.where(future, torch.ones_like(t), t)
-            if self.full_interval_probability and torch.rand((), device=device) < self.full_interval_probability:
-                active = ~(completed | future)
-                r = torch.where(active, torch.zeros_like(r), r)
-                t = torch.where(active, torch.ones_like(t), t)
-        else:
-            # JVP dual tensors require non-overlapping storage; ``expand``
-            # alone leaves every frame sharing one scalar time value.
-            r = r.expand(batch_size, length).clone()
-            t = t.expand(batch_size, length).clone()
-            if self.full_interval_probability and torch.rand((), device=device) < self.full_interval_probability:
-                r = torch.zeros_like(r)
-                t = torch.ones_like(t)
-        return r, t
+        # Completed chunks are clean CFM context (t=1), the active chunk has
+        # independently sampled noise levels, and future chunks remain pure
+        # noise (t=0).  This gives causal training the same information shape
+        # used during left-to-right sampling.
+        times = torch.rand((batch_size, length), device=device, dtype=dtype)
+        n_chunks = (length + self.causal_chunk_size - 1) // self.causal_chunk_size
+        frontier = torch.randint(n_chunks, (batch_size, 1), device=device)
+        chunk_index = (torch.arange(length, device=device) // self.causal_chunk_size).unsqueeze(0)
+        completed = chunk_index < frontier
+        future = chunk_index > frontier
+        times = torch.where(completed, torch.ones_like(times), times)
+        return torch.where(future, torch.zeros_like(times), times)
 
     def _sample_training_schedule(self, batch_size, length, device, dtype):
         if self.train_schedule == "parallel":
@@ -329,13 +306,13 @@ class MeanFlowForcingGenerator(BASECFM):
             causal = True
         else:
             causal = bool(torch.rand((), device=device) < self.causal_training_probability)
-        r, t = self._sample_time_pairs(batch_size, length, device, dtype, causal=causal)
-        return r, t, causal
+        times = self._sample_times(batch_size, length, device, dtype, causal=causal)
+        return times, causal
 
     def _parallel_schedule(self, batch_size, length, n_timesteps, device, dtype):
         schedule = []
         for step in range(1, n_timesteps + 1):
-            target_time = 1.0 - step / n_timesteps
+            target_time = step / n_timesteps
             schedule.append(torch.full((batch_size, length), target_time, device=device, dtype=dtype))
         return schedule
 
@@ -348,9 +325,9 @@ class MeanFlowForcingGenerator(BASECFM):
             completed = chunk_index < chunk
             active = chunk_index == chunk
             for step in range(1, n_timesteps + 1):
-                active_time = 1.0 - step / n_timesteps
-                target = torch.ones(length, device=device, dtype=dtype)
-                target = torch.where(completed, torch.zeros_like(target), target)
+                active_time = step / n_timesteps
+                target = torch.zeros(length, device=device, dtype=dtype)
+                target = torch.where(completed, torch.ones_like(target), target)
                 target = torch.where(active, torch.full_like(target, active_time), target)
                 schedule.append(target.unsqueeze(0).expand(batch_size, -1))
         return schedule
@@ -372,7 +349,7 @@ class MeanFlowForcingGenerator(BASECFM):
         style_vectors=None,
         generation_mode=None,
     ):
-        """Generate a mel spectrogram with a parallel or causal MFF schedule."""
+        """Generate a mel spectrogram with a parallel or causal CFM schedule."""
         if n_timesteps <= 0:
             raise ValueError(f"n_timesteps must be positive, got {n_timesteps}.")
         self._validate_condition(cond, mask)
@@ -388,31 +365,30 @@ class MeanFlowForcingGenerator(BASECFM):
             device=cond.device,
             dtype=cond.dtype,
         ) * temperature
-        current_time = torch.ones((batch_size, length), device=cond.device, dtype=cond.dtype)
+        current_time = torch.zeros((batch_size, length), device=cond.device, dtype=cond.dtype)
         if mode == "parallel":
             schedule = self._parallel_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype)
         else:
             schedule = self._causal_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype)
 
         for target_time in schedule:
-            displacement = self.estimator(
+            velocity = self.estimator(
                 x,
                 mask,
                 current_time,
                 spk_vectors=spk_vectors,
                 style_vectors=style_vectors,
                 cond=cond,
-                r=target_time,
                 causal=mode == "causal",
             )
-            active = (current_time - target_time).unsqueeze(1) > 0
-            x = torch.where(active, x - displacement, x)
+            dt = (target_time - current_time).unsqueeze(1)
+            x = x + dt * velocity
             current_time = target_time
 
         return x * mask
 
     def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None):
-        """MeanFlow identity loss over independently scheduled mel frames."""
+        """Conditional flow-matching loss over independently scheduled frames."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
@@ -421,36 +397,20 @@ class MeanFlowForcingGenerator(BASECFM):
                 "Target mel and condition must have the same batch size and frame length: "
                 f"got mel={tuple(x1.shape)} and cond={tuple(cond.shape)}."
             )
-        if self.estimator.checkpoint_activations:
-            raise ValueError("MeanFlow-Forcing requires checkpoint_activations=false because its loss uses torch.func.jvp.")
-
         batch_size, length = x1.shape[0], x1.shape[-1]
-        r, t, causal = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
+        times, causal = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
         noise = torch.randn_like(x1)
-        z = (1.0 - t.unsqueeze(1)) * x1 + t.unsqueeze(1) * noise
-        interval = t - r
-        conditional_schedule_velocity = interval.unsqueeze(1) * (noise - x1)
-
-        def meanflow_fn(z_value, r_value, t_value):
-            return self.estimator(
-                z_value,
-                mask,
-                t_value,
-                spk_vectors=spk_vectors,
-                style_vectors=style_vectors,
-                cond=cond,
-                r=r_value,
-                causal=causal,
-                jvp_compatible=True,
-            )
-
-        displacement, derivative = torch.func.jvp(
-            meanflow_fn,
-            (z, r, t),
-            (conditional_schedule_velocity, torch.zeros_like(r), interval),
+        xt = times.unsqueeze(1) * x1 + (1.0 - times.unsqueeze(1)) * noise
+        velocity = self.estimator(
+            xt,
+            mask,
+            times,
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+            cond=cond,
+            causal=causal,
         )
-        target = (conditional_schedule_velocity - derivative).detach()
-        active_mask = (interval > 0).unsqueeze(1).to(dtype=x1.dtype) * mask
-        error = (displacement - target).pow(2) * active_mask
-        loss = error.sum() / (active_mask.sum() * x1.shape[1]).clamp_min(1.0)
-        return loss, z
+        target = noise.neg().add(x1)
+        error = (velocity - target).pow(2) * mask
+        loss = error.sum() / (mask.sum() * x1.shape[1]).clamp_min(1.0)
+        return loss, xt

@@ -253,7 +253,7 @@ def render_playground():
             "Generation mode",
             options=["parallel", "causal"],
             help=(
-                "Causal mode requires a checkpoint trained with cfm.mode=meanflow_forcing; "
+                "Causal mode requires a checkpoint trained with cfm.mode=cfm_forcing; "
                 "it emits one configured mel chunk at a time, using the selected number of schedule steps per chunk."
             ),
         )

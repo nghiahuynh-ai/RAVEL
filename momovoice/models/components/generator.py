@@ -156,8 +156,8 @@ class SinusPositionEmbedding(nn.Module):
         emb = math.log(10000) / (half_dim - 1)
         emb = torch.exp(torch.arange(half_dim, device=device).float() * -emb)
         # Preserve every leading dimension of ``x``. Global flow time [B]
-        # still produces [B, D], while MeanFlow-Forcing can embed local
-        # per-frame schedule times [B, T] as [B, T, D].
+        # produces [B, D], while CFM-Forcing embeds local per-frame flow times
+        # [B, T] as [B, T, D].
         emb = scale * x.unsqueeze(-1) * emb
         emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
         return emb
@@ -188,7 +188,7 @@ class ConvPositionEmbedding(nn.Module):
         for i, block in enumerate(self.conv1d):
             if causal and isinstance(block, nn.Conv1d):
                 # The standard module uses symmetric padding, which would let
-                # a causal MeanFlow-Forcing pass see future noisy mel frames.
+                # a causal CFM-Forcing pass see future noisy mel frames.
                 left_padding = block.dilation[0] * (block.kernel_size[0] - 1)
                 x = F.conv1d(
                     F.pad(x, (left_padding, 0)),
@@ -444,14 +444,11 @@ class Attention(nn.Module):
         rope=None,  # rotary position embedding for x
         c_rope=None,  # rotary position embedding for c
         causal: bool = False,
-        jvp_compatible: bool = False,
     ) -> torch.Tensor:
         if c is not None:
-            return self.processor(
-                self, x, c=c, mask=mask, rope=rope, c_rope=c_rope, causal=causal, jvp_compatible=jvp_compatible
-            )
+            return self.processor(self, x, c=c, mask=mask, rope=rope, c_rope=c_rope, causal=causal)
         else:
-            return self.processor(self, x, mask=mask, rope=rope, causal=causal, jvp_compatible=jvp_compatible)
+            return self.processor(self, x, mask=mask, rope=rope, causal=causal)
 
 
 class AttnProcessor:
@@ -475,7 +472,6 @@ class AttnProcessor:
         mask: bool["b n"] | None = None,
         rope=None,  # rotary position embedding
         causal: bool = False,
-        jvp_compatible: bool = False,
     ) -> torch.FloatTensor:
         batch_size = x.shape[0]
 
@@ -521,18 +517,9 @@ class AttnProcessor:
             ).tril()
             causal_mask = causal_mask.unsqueeze(0).unsqueeze(0)
             attn_mask = causal_mask if attn_mask is None else attn_mask & causal_mask
-        if jvp_compatible:
-            # Fused SDPA kernels do not consistently implement forward-mode
-            # AD. MeanFlow's loss needs a JVP, so use the equivalent math
-            # path for that training pass only.
-            scores = torch.matmul(query * (head_dim**-0.5), key.transpose(-2, -1))
-            if attn_mask is not None:
-                scores = scores.masked_fill(~attn_mask, float("-inf"))
-            x = torch.softmax(scores, dim=-1) @ value
-        else:
-            x = F.scaled_dot_product_attention(
-                query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
-            )
+        x = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+        )
         x = x.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
 
         x = x.to(query.dtype)
@@ -562,7 +549,6 @@ class JointAttnProcessor:
         rope=None,  # rotary position embedding for x
         c_rope=None,  # rotary position embedding for c
         causal: bool = False,
-        jvp_compatible: bool = False,
     ) -> torch.FloatTensor:
         residual = x
 
@@ -637,15 +623,9 @@ class JointAttnProcessor:
             causal_mask = torch.cat([acoustic_queries, context_queries], dim=0).unsqueeze(0).unsqueeze(0)
             attn_mask = causal_mask if attn_mask is None else attn_mask & causal_mask
 
-        if jvp_compatible:
-            scores = torch.matmul(query * (head_dim**-0.5), key.transpose(-2, -1))
-            if attn_mask is not None:
-                scores = scores.masked_fill(~attn_mask, float("-inf"))
-            x = torch.softmax(scores, dim=-1) @ value
-        else:
-            x = F.scaled_dot_product_attention(
-                query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
-            )
+        x = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
+        )
         x = x.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
         x = x.to(query.dtype)
 
@@ -705,14 +685,12 @@ class DiTBlock(nn.Module):
         self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.ff = FeedForward(dim=dim, mult=ff_mult, dropout=dropout, approximate="tanh")
 
-    def forward(self, x, t, mask=None, rope=None, causal=False, jvp_compatible=False):  # x: noised input, t: time embedding
+    def forward(self, x, t, mask=None, rope=None, causal=False):  # x: noised input, t: time embedding
         # pre-norm & modulation for attention input
         norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, emb=t)
 
         # attention
-        attn_output = self.attn(
-            x=norm, mask=mask, rope=rope, causal=causal, jvp_compatible=jvp_compatible
-        )
+        attn_output = self.attn(x=norm, mask=mask, rope=rope, causal=causal)
 
         # process attention output for input x
         x = x + gate_msa * attn_output
@@ -758,7 +736,7 @@ class MMDiTBlock(nn.Module):
         self.ff_x = FeedForward(dim=dim, mult=ff_mult, dropout=dropout, approximate="tanh")
 
     def forward(
-        self, x, c, t, mask=None, rope=None, c_rope=None, causal=False, jvp_compatible=False
+        self, x, c, t, mask=None, rope=None, c_rope=None, causal=False
     ):  # x: noised input, c: context, t: time embedding
         # pre-norm & modulation for attention input
         if self.context_pre_only:
@@ -775,7 +753,6 @@ class MMDiTBlock(nn.Module):
             rope=rope,
             c_rope=c_rope,
             causal=causal,
-            jvp_compatible=jvp_compatible,
         )
 
         # process attention output for context c
@@ -845,7 +822,6 @@ class Generator(nn.Module):
         self.local_time_conditioning = local_time_conditioning
 
         self.time_embed = TimestepEmbedding(self.model_dim)
-        self.interval_embed = TimestepEmbedding(self.model_dim) if local_time_conditioning else None
         self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
         self.style_projection = nn.Linear(style_emb_dim, self.model_dim) if style_emb_dim else None
         self.input_proj = nn.Conv1d(in_channels, self.model_dim, kernel_size=1)
@@ -883,9 +859,6 @@ class Generator(nn.Module):
 
         nn.init.normal_(self.time_embed.time_mlp[0].weight, std=0.02)
         nn.init.normal_(self.time_embed.time_mlp[2].weight, std=0.02)
-        if self.interval_embed is not None:
-            nn.init.normal_(self.interval_embed.time_mlp[0].weight, std=0.02)
-            nn.init.normal_(self.interval_embed.time_mlp[2].weight, std=0.02)
 
         for block in self.transformer_blocks:
             if isinstance(block, DiTBlock):
@@ -910,25 +883,18 @@ class Generator(nn.Module):
         spk_vectors=None,
         style_vectors=None,
         cond=None,
-        r=None,
         causal=False,
-        jvp_compatible=False,
     ):
         batch, _, seq_len = x.shape
         if self.local_time_conditioning:
-            if r is None:
-                raise ValueError("MeanFlow-Forcing requires both current and target schedule times.")
-            if t.ndim != 2 or r.ndim != 2 or t.shape != (batch, seq_len) or r.shape != (batch, seq_len):
+            if t.ndim != 2 or t.shape != (batch, seq_len):
                 raise ValueError(
-                    "Expected local schedule times r and t with shape "
-                    f"({batch}, {seq_len}), got r={tuple(r.shape)} and t={tuple(t.shape)}."
+                    "Expected local per-frame flow times with shape "
+                    f"({batch}, {seq_len}), got {tuple(t.shape)}."
                 )
             t = t.to(dtype=x.dtype)
-            r = r.to(dtype=x.dtype)
-            t_emb = self.time_embed(t) + self.interval_embed(t - r)
+            t_emb = self.time_embed(t)
         else:
-            if r is not None:
-                raise ValueError("This generator was not configured for local schedule-time conditioning.")
             if t.ndim == 0:
                 t = t.expand(batch)
             elif t.ndim == 1 and t.shape[0] == 1 and batch > 1:
@@ -992,14 +958,13 @@ class Generator(nn.Module):
                         time_condition,
                         mask=mask_bool,
                         causal=causal,
-                        jvp_compatible=jvp_compatible,
                     ),
                     x,
                     t_emb,
                     use_reentrant=False,
                 )
             else:
-                x = block(x, t_emb, mask=mask_bool, causal=causal, jvp_compatible=jvp_compatible)
+                x = block(x, t_emb, mask=mask_bool, causal=causal)
 
         x = self.norm_out(x, t_emb)
         x = x.transpose(1, 2)

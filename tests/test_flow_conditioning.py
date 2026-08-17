@@ -12,7 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 pytest.importorskip("x_transformers")
 
-from momovoice.models.components.flow_matching import FlowMatchingGenerator, MeanFlowForcingGenerator
+from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.generator import ConvPositionEmbedding, Generator
 
 
@@ -79,7 +79,7 @@ class _RecordingBlock(torch.nn.Module):
         super().__init__()
         self.condition = None
 
-    def forward(self, x, t, mask=None, causal=False, jvp_compatible=False):
+    def forward(self, x, t, mask=None, causal=False):
         self.condition = t.detach().clone()
         return x
 
@@ -117,7 +117,7 @@ def test_generator_adds_projected_speaker_and_style_vectors_to_time_condition():
     assert torch.allclose(recorder.condition, expected_condition)
 
 
-class _MeanFlowRecordingEstimator(torch.nn.Module):
+class _CFMForcingRecordingEstimator(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.calls = []
@@ -131,16 +131,14 @@ class _MeanFlowRecordingEstimator(torch.nn.Module):
         spk_vectors=None,
         style_vectors=None,
         cond=None,
-        r=None,
         causal=False,
-        jvp_compatible=False,
     ):
-        self.calls.append((r.detach().clone(), t.detach().clone(), causal))
+        self.calls.append((t.detach().clone(), causal))
         return torch.zeros_like(x)
 
 
-def _meanflow_generator(chunk_size=2):
-    return MeanFlowForcingGenerator(
+def _cfm_forcing_generator(chunk_size=2):
+    return CFMForcingGenerator(
         in_channels=3,
         out_channel=3,
         condition_channels=4,
@@ -150,8 +148,6 @@ def _meanflow_generator(chunk_size=2):
             train_schedule="parallel",
             causal_training_probability=0.5,
             causal_chunk_size=chunk_size,
-            min_interval=0.01,
-            full_interval_probability=0.0,
         ),
         generator_params={
             "model_dim": 8,
@@ -165,9 +161,9 @@ def _meanflow_generator(chunk_size=2):
     )
 
 
-def test_meanflow_forcing_parallel_schedule_uses_uniform_time_rows():
-    generator = _meanflow_generator()
-    estimator = _MeanFlowRecordingEstimator()
+def test_cfm_forcing_parallel_schedule_uses_uniform_time_rows():
+    generator = _cfm_forcing_generator()
+    estimator = _CFMForcingRecordingEstimator()
     generator.estimator = estimator
     cond = torch.randn(1, 4, 5)
     mask = torch.ones(1, 1, 5)
@@ -176,44 +172,38 @@ def test_meanflow_forcing_parallel_schedule_uses_uniform_time_rows():
 
     assert output.shape == (1, 3, 5)
     assert len(estimator.calls) == 2
-    first_r, first_t, first_causal = estimator.calls[0]
-    second_r, second_t, second_causal = estimator.calls[1]
+    first_t, first_causal = estimator.calls[0]
+    second_t, second_causal = estimator.calls[1]
     assert not first_causal and not second_causal
-    assert torch.allclose(first_t, torch.ones_like(first_t))
-    assert torch.allclose(first_r, torch.full_like(first_r, 0.5))
-    assert torch.allclose(second_t, first_r)
-    assert torch.allclose(second_r, torch.zeros_like(second_r))
+    assert torch.allclose(first_t, torch.zeros_like(first_t))
+    assert torch.allclose(second_t, torch.full_like(second_t, 0.5))
 
 
-def test_meanflow_forcing_causal_schedule_cleans_left_to_right_chunks():
-    generator = _meanflow_generator(chunk_size=2)
-    estimator = _MeanFlowRecordingEstimator()
+def test_cfm_forcing_causal_schedule_advances_chunks_left_to_right():
+    generator = _cfm_forcing_generator(chunk_size=2)
+    estimator = _CFMForcingRecordingEstimator()
     generator.estimator = estimator
     cond = torch.randn(1, 4, 5)
     mask = torch.ones(1, 1, 5)
 
     generator(cond, mask, n_timesteps=3, generation_mode="causal")
 
-    assert len(estimator.calls) == 9  # 3 chunks × 3 MeanFlow steps per chunk
-    first_r, first_t, first_causal = estimator.calls[0]
-    second_r, second_t, second_causal = estimator.calls[1]
-    third_r, third_t, third_causal = estimator.calls[2]
-    fourth_r, fourth_t, fourth_causal = estimator.calls[3]
+    assert len(estimator.calls) == 9  # 3 chunks × 3 CFM integration steps per chunk
+    first_t, first_causal = estimator.calls[0]
+    second_t, second_causal = estimator.calls[1]
+    third_t, third_causal = estimator.calls[2]
+    fourth_t, fourth_causal = estimator.calls[3]
     assert first_causal and second_causal
     assert third_causal and fourth_causal
-    assert torch.allclose(first_t, torch.ones_like(first_t))
-    assert torch.allclose(first_r, torch.tensor([[2 / 3, 2 / 3, 1.0, 1.0, 1.0]]))
-    assert torch.equal(second_t, first_r)
-    assert torch.allclose(second_r, torch.tensor([[1 / 3, 1 / 3, 1.0, 1.0, 1.0]]))
-    assert torch.equal(third_t, second_r)
-    assert torch.equal(third_r, torch.tensor([[0.0, 0.0, 1.0, 1.0, 1.0]]))
-    assert torch.equal(fourth_t, third_r)
-    assert torch.allclose(fourth_r, torch.tensor([[0.0, 0.0, 2 / 3, 2 / 3, 1.0]]))
+    assert torch.allclose(first_t, torch.zeros_like(first_t))
+    assert torch.allclose(second_t, torch.tensor([[1 / 3, 1 / 3, 0.0, 0.0, 0.0]]))
+    assert torch.allclose(third_t, torch.tensor([[2 / 3, 2 / 3, 0.0, 0.0, 0.0]]))
+    assert torch.allclose(fourth_t, torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0]]))
 
 
-def test_meanflow_forcing_loss_is_finite_for_local_time_intervals():
-    generator = _meanflow_generator()
-    generator.estimator = _MeanFlowRecordingEstimator()
+def test_cfm_forcing_loss_is_finite_for_local_frame_times():
+    generator = _cfm_forcing_generator()
+    generator.estimator = _CFMForcingRecordingEstimator()
     x1 = torch.randn(2, 3, 4)
     cond = torch.randn(2, 4, 4)
     mask = torch.ones(2, 1, 4)
@@ -222,6 +212,38 @@ def test_meanflow_forcing_loss_is_finite_for_local_time_intervals():
 
     assert torch.isfinite(loss)
     assert z.shape == x1.shape
+
+
+def test_cfm_forcing_loss_uses_the_standard_cfm_interpolation_and_velocity():
+    generator = _cfm_forcing_generator()
+    estimator = _CFMForcingRecordingEstimator()
+    generator.estimator = estimator
+    x1 = torch.randn(2, 3, 4)
+    cond = torch.randn(2, 4, 4)
+    mask = torch.ones(2, 1, 4)
+
+    torch.manual_seed(123)
+    times, _ = generator._sample_training_schedule(2, 4, x1.device, x1.dtype)
+    noise = torch.randn_like(x1)
+    expected_xt = times.unsqueeze(1) * x1 + (1.0 - times.unsqueeze(1)) * noise
+    expected_loss = (x1 - noise).pow(2).sum() / (mask.sum() * x1.shape[1])
+
+    torch.manual_seed(123)
+    loss, xt = generator.compute_loss(x1, mask, cond)
+
+    assert torch.allclose(xt, expected_xt)
+    assert torch.allclose(loss, expected_loss)
+    assert torch.allclose(estimator.calls[-1][0], times)
+
+
+def test_cfm_forcing_causal_training_samples_independent_frame_times():
+    generator = _cfm_forcing_generator(chunk_size=4)
+
+    torch.manual_seed(123)
+    times = generator._sample_times(batch_size=1, length=4, device=torch.device("cpu"), dtype=torch.float32, causal=True)
+
+    assert times.shape == (1, 4)
+    assert not torch.allclose(times, times[:, :1].expand_as(times))
 
 
 def test_causal_position_embedding_does_not_read_future_frames():

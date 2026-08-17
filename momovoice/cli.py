@@ -129,13 +129,13 @@ def cli():
         "--steps",
         type=int,
         default=10,
-        help="Generator schedule steps; for MeanFlow-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
     )
     parser.add_argument(
         "--generation-mode",
         choices=("parallel", "causal"),
         default=None,
-        help="MeanFlow-Forcing schedule; defaults to the checkpoint configuration.",
+        help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU inference.")
     parser.add_argument("--output-folder", default=".", help="Directory for WAV and mel outputs.")

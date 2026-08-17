@@ -1,14 +1,12 @@
-name: FlowMatchingGenerator
+name: CFMForcingGenerator
 solver: euler
 # ``cfm`` preserves compatibility with existing checkpoints. Set to
-# ``meanflow_forcing`` when training a new schedule-aware MeanFlow model.
-mode: meanflow_forcing
-# MeanFlow-Forcing settings. They are ignored by the legacy CFM generator.
+# ``cfm_forcing`` when training a new schedule-aware causal CFM model.
+mode: cfm_forcing
+# CFM-Forcing settings. They are ignored by the legacy CFM generator.
 inference_mode: parallel # parallel | causal
 train_schedule: mixed # parallel | causal | mixed
 causal_training_probability: 0.5
 # In parallel mode n_timesteps is the number of global schedule rows. In
-# causal mode it is the number of MeanFlow denoising updates per chunk.
+# causal mode it is the number of CFM integration updates per chunk.
 causal_chunk_size: 16
-min_interval: 0.001
-full_interval_probability: 0.25

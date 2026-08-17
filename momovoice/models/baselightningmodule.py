@@ -243,7 +243,7 @@ class BaseLightningClass(LightningModule, ABC):
         if not getattr(self, "_causal_validation_generation_warning_logged", False):
             log.warning(
                 "Skipping causal validation generation: it requires "
-                "model.cfm.mode=meanflow_forcing and an MFF-trained checkpoint."
+                "model.cfm.mode=cfm_forcing and a CFM-Forcing-trained checkpoint."
             )
             object.__setattr__(self, "_causal_validation_generation_warning_logged", True)
         return ("parallel",)
