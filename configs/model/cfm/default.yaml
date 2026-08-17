@@ -2,7 +2,7 @@ name: FlowMatchingGenerator
 solver: euler
 # ``cfm`` preserves compatibility with existing checkpoints. Set to
 # ``meanflow_forcing`` when training a new schedule-aware MeanFlow model.
-mode: cfm
+mode: meanflow_forcing
 # MeanFlow-Forcing settings. They are ignored by the legacy CFM generator.
 inference_mode: parallel # parallel | causal
 train_schedule: mixed # parallel | causal | mixed

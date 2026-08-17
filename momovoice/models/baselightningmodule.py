@@ -118,6 +118,12 @@ class BaseLightningClass(LightningModule, ABC):
         return {"loss": total_loss, "log": loss_dict}
 
     def validation_step(self, batch: Any, batch_idx: int):
+        if batch_idx == 0:
+            # Keep one batch for ``on_validation_end`` sample generation. Building a fresh
+            # iterator over ``trainer.val_dataloaders`` there would fork another set of
+            # DataLoader workers, on rank zero only, every single validation.
+            object.__setattr__(self, "_validation_sample_batch", batch)
+
         loss_dict = self.get_losses(batch)
         self.log(
             "sub_loss/val_dur_loss",
@@ -258,35 +264,40 @@ class BaseLightningClass(LightningModule, ABC):
             self._log_audio(f"{tag_prefix}/audio", waveform)
 
     def on_validation_end(self) -> None:
-        if self.trainer.is_global_zero:
-            one_batch = next(iter(self.trainer.val_dataloaders))
-            sample_count = min(getattr(self, "validation_generation_samples", 2), one_batch["x"].shape[0])
-            if self.current_epoch == 0:
-                log.debug("Plotting original samples")
-                for i in range(sample_count):
-                    y = one_batch["y"][i].unsqueeze(0).to(self.device)
-                    self._log_image(f"original/{i}", plot_tensor(y.squeeze().cpu()))
+        # Released on every rank, so the cached batch never outlives the validation run.
+        one_batch = getattr(self, "_validation_sample_batch", None)
+        object.__setattr__(self, "_validation_sample_batch", None)
 
-            if sample_count == 0:
-                return
+        if one_batch is None or not self.trainer.is_global_zero:
+            return
 
-            log.debug("Synthesising validation samples in every supported generation mode...")
-            vocoder = self._get_validation_vocoder()
-            for mode in self._validation_generation_modes():
-                for i in range(sample_count):
-                    x = one_batch["x"][i].unsqueeze(0).to(self.device)
-                    x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
-                    spk_vectors = one_batch["spk_vectors"][i].unsqueeze(0).to(self.device)
-                    style_vectors = one_batch["style_vectors"][i].unsqueeze(0).to(self.device)
-                    output = self.synthesise(
-                        x[:, : x_lengths.item()],
-                        x_lengths,
-                        n_timesteps=getattr(self, "validation_generation_steps", 10),
-                        spk_vectors=spk_vectors,
-                        style_vectors=style_vectors,
-                        generation_mode=mode,
-                    )
-                    self._log_validation_generation(mode, i, output, vocoder)
+        sample_count = min(getattr(self, "validation_generation_samples", 2), one_batch["x"].shape[0])
+        if self.current_epoch == 0:
+            log.debug("Plotting original samples")
+            for i in range(sample_count):
+                y = one_batch["y"][i].unsqueeze(0).to(self.device)
+                self._log_image(f"original/{i}", plot_tensor(y.squeeze().cpu()))
+
+        if sample_count == 0:
+            return
+
+        log.debug("Synthesising validation samples in every supported generation mode...")
+        vocoder = self._get_validation_vocoder()
+        for mode in self._validation_generation_modes():
+            for i in range(sample_count):
+                x = one_batch["x"][i].unsqueeze(0).to(self.device)
+                x_lengths = one_batch["x_lengths"][i].unsqueeze(0).to(self.device)
+                spk_vectors = one_batch["spk_vectors"][i].unsqueeze(0).to(self.device)
+                style_vectors = one_batch["style_vectors"][i].unsqueeze(0).to(self.device)
+                output = self.synthesise(
+                    x[:, : x_lengths.item()],
+                    x_lengths,
+                    n_timesteps=getattr(self, "validation_generation_steps", 10),
+                    spk_vectors=spk_vectors,
+                    style_vectors=style_vectors,
+                    generation_mode=mode,
+                )
+                self._log_validation_generation(mode, i, output, vocoder)
 
     def on_before_optimizer_step(self, optimizer):
         self.log_dict({f"grad_norm/{k}": v for k, v in grad_norm(self, norm_type=2).items()})

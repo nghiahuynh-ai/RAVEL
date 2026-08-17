@@ -2,11 +2,16 @@ _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
 name: vivoice-dolly
 train_filelist_path: /astro/nghiahuynh/data/vivoice-dolly-filelists/train.txt
 valid_filelist_path: /astro/nghiahuynh/data/vivoice-dolly-filelists/test.txt
-batch_size: 16
+batch_size: 12
 num_workers: 2
 pin_memory: True
-persistent_workers: False
-timeout: 0
+# Keep workers alive across epochs. With persistent_workers=False the val loader
+# re-forks its workers at every validation; forking a CUDA-initialised, multi-threaded
+# process can wedge a worker on an inherited lock, which then hangs the rank forever.
+persistent_workers: True
+# Never block indefinitely on a wedged worker: surface it as an error instead of
+# stalling the rank until the other rank's NCCL watchdog aborts the whole job.
+timeout: 120
 prefetch_factor: null
 cleaners: [vietnamese_cleaners]
 lang: vi
