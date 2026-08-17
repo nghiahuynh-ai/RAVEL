@@ -2,7 +2,7 @@ _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
 name: vivoice-dolly
 train_filelist_path: /astro/nghiahuynh/data/vivoice-dolly-filelists/train.txt
 valid_filelist_path: /astro/nghiahuynh/data/vivoice-dolly-filelists/test.txt
-batch_size: 12
+batch_size: 4
 num_workers: 2
 pin_memory: True
 # Keep workers alive across epochs. With persistent_workers=False the val loader
