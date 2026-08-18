@@ -17,4 +17,4 @@ win_length: 1024
 f_min: 0
 f_max: 12000
 seed: ${seed}
-load_durations: false
+load_durations: true

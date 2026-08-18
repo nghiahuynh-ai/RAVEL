@@ -28,32 +28,77 @@ class LayerNorm(nn.Module):
         return x * self.gamma.view(*shape) + self.beta.view(*shape)
 
 
-class ConvReluNorm(nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels, kernel_size, n_layers, p_dropout):
-        super().__init__()
-        self.n_layers = n_layers
+class FFTBlock(nn.Module):
+    """FastSpeech feed-forward transformer block."""
 
-        self.conv_layers = torch.nn.ModuleList()
-        self.norm_layers = torch.nn.ModuleList()
-        self.conv_layers.append(torch.nn.Conv1d(in_channels, hidden_channels, kernel_size, padding=kernel_size // 2))
-        self.norm_layers.append(LayerNorm(hidden_channels))
-        self.relu_drop = torch.nn.Sequential(torch.nn.ReLU(), torch.nn.Dropout(p_dropout))
-        for _ in range(n_layers - 1):
-            self.conv_layers.append(
-                torch.nn.Conv1d(hidden_channels, hidden_channels, kernel_size, padding=kernel_size // 2)
-            )
-            self.norm_layers.append(LayerNorm(hidden_channels))
-        self.proj = torch.nn.Conv1d(hidden_channels, out_channels, 1)
-        self.proj.weight.data.zero_()
-        self.proj.bias.data.zero_()
+    def __init__(self, channels, n_heads, filter_channels, kernel_size, p_dropout):
+        super().__init__()
+        self.self_attn_norm = nn.LayerNorm(channels)
+        self.self_attn = nn.MultiheadAttention(channels, n_heads, dropout=p_dropout, batch_first=True)
+        self.self_attn_dropout = nn.Dropout(p_dropout)
+        self.ffn_norm = nn.LayerNorm(channels)
+        self.ffn = nn.Sequential(
+            nn.Conv1d(channels, filter_channels, kernel_size, padding=kernel_size // 2),
+            nn.ReLU(),
+            nn.Dropout(p_dropout),
+            nn.Conv1d(filter_channels, channels, kernel_size, padding=kernel_size // 2),
+            nn.Dropout(p_dropout),
+        )
+
+    def forward(self, x, padding_mask):
+        attn_input = self.self_attn_norm(x)
+        attn_output, _ = self.self_attn(
+            attn_input,
+            attn_input,
+            attn_input,
+            key_padding_mask=padding_mask,
+            need_weights=False,
+        )
+        x = x + self.self_attn_dropout(attn_output)
+        x = x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
+        ffn_input = self.ffn_norm(x).transpose(1, 2)
+        x = x + self.ffn(ffn_input).transpose(1, 2)
+        return x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+
+
+class FFTPrenet(nn.Module):
+    """A compact FFT encoder that produces contextual phoneme features."""
+
+    def __init__(self, in_channels, channels, n_layers, n_heads, filter_channels, kernel_size, p_dropout):
+        super().__init__()
+        if channels % n_heads:
+            raise ValueError(f"FFT prenet channels ({channels}) must be divisible by n_heads ({n_heads}).")
+        if kernel_size % 2 == 0:
+            raise ValueError(f"FFT prenet kernel_size must be odd, got {kernel_size}.")
+
+        self.input_projection = nn.Conv1d(in_channels, channels, 1)
+        self.blocks = nn.ModuleList(
+            [
+                FFTBlock(channels, n_heads, filter_channels, kernel_size, p_dropout)
+                for _ in range(n_layers)
+            ]
+        )
+
+    @staticmethod
+    def _positional_encoding(length, channels, device, dtype):
+        position = torch.arange(length, device=device, dtype=dtype).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, channels, 2, device=device, dtype=dtype) * (-math.log(10000.0) / channels)
+        )
+        encoding = torch.zeros(length, channels, device=device, dtype=dtype)
+        encoding[:, 0::2] = torch.sin(position * div_term)
+        encoding[:, 1::2] = torch.cos(position * div_term[: encoding[:, 1::2].shape[1]])
+        return encoding.unsqueeze(0)
 
     def forward(self, x, x_mask):
-        x_org = x
-        for i in range(self.n_layers):
-            x = self.conv_layers[i](x * x_mask)
-            x = self.norm_layers[i](x)
-            x = self.relu_drop(x)
-        return (x_org + self.proj(x)) * x_mask
+        x = self.input_projection(x * x_mask).transpose(1, 2)
+        padding_mask = ~x_mask.squeeze(1).bool()
+        x = x + self._positional_encoding(x.shape[1], x.shape[2], x.device, x.dtype)
+        x = x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
+        for block in self.blocks:
+            x = block(x, padding_mask)
+        return x.transpose(1, 2) * x_mask
 
 
 class DurationPredictor(nn.Module):
@@ -83,7 +128,6 @@ class TextFrontend(nn.Module):
 
     def __init__(self, frontend_params, duration_predictor_params, n_vocab, spk_emb_dim=0, style_emb_dim=0):
         super().__init__()
-        self.n_feats = frontend_params.n_feats
         self.n_channels = frontend_params.n_channels
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
@@ -91,17 +135,19 @@ class TextFrontend(nn.Module):
         self.embedding = torch.nn.Embedding(n_vocab, self.n_channels)
         torch.nn.init.normal_(self.embedding.weight, 0.0, self.n_channels**-0.5)
 
+        prenet_input_channels = self.n_channels + spk_emb_dim + style_emb_dim
         if frontend_params.prenet:
-            self.prenet = ConvReluNorm(
+            self.prenet = FFTPrenet(
+                prenet_input_channels,
                 self.n_channels,
-                self.n_channels,
-                self.n_channels,
-                kernel_size=5,
-                n_layers=3,
-                p_dropout=0.5,
+                n_layers=getattr(frontend_params, "prenet_n_layers", 2),
+                n_heads=getattr(frontend_params, "prenet_n_heads", 2),
+                filter_channels=getattr(frontend_params, "prenet_filter_channels", self.n_channels * 2),
+                kernel_size=getattr(frontend_params, "prenet_kernel_size", 9),
+                p_dropout=getattr(frontend_params, "prenet_p_dropout", 0.1),
             )
         else:
-            self.prenet = lambda x, x_mask: x
+            self.prenet = nn.Conv1d(prenet_input_channels, self.n_channels, 1)
 
         self.duration_predictor = DurationPredictor(
             self.n_channels,
@@ -109,21 +155,19 @@ class TextFrontend(nn.Module):
             duration_predictor_params.kernel_size,
             duration_predictor_params.p_dropout,
         )
-        prior_channels = self.n_channels + spk_emb_dim + style_emb_dim
-        self.alignment_projection = torch.nn.Conv1d(prior_channels, self.n_feats, 1)
-
-    def forward(self, x, x_lengths):
-        """Return prenet phoneme features, predicted log durations, and mask."""
+    def forward(self, x, x_lengths, spk_vectors=None, style_vectors=None):
+        """Return conditioned prenet phoneme features, predicted log durations, and mask."""
         x = self.embedding(x) * math.sqrt(self.n_channels)
         x = torch.transpose(x, 1, -1)
         x_mask = torch.unsqueeze(sequence_mask(x_lengths, x.size(2)), 1).to(x.dtype)
-        phoneme_features = self.prenet(x, x_mask)
+        phoneme_features = self._mix_condition_vectors(x, spk_vectors, style_vectors)
+        phoneme_features = self.prenet(phoneme_features, x_mask) * x_mask
         logw = self.duration_predictor(phoneme_features.detach(), x_mask)
         return phoneme_features, logw, x_mask
 
-    def alignment_prior(self, phoneme_features, x_mask, spk_vectors=None, style_vectors=None):
-        """Build the acoustic prior for MAS."""
-        prior_features = [phoneme_features]
+    def _mix_condition_vectors(self, phoneme_features, spk_vectors, style_vectors):
+        """Append utterance-level conditions to every phoneme before the prenet."""
+        condition_features = [phoneme_features]
         for vectors, dimension, name in (
             (spk_vectors, self.spk_emb_dim, "speaker"),
             (style_vectors, self.style_emb_dim, "style"),
@@ -133,13 +177,12 @@ class TextFrontend(nn.Module):
                     raise ValueError(f"This frontend was configured without {name}-vector conditioning.")
                 continue
             if vectors is None:
-                raise ValueError(f"{name.capitalize()} vectors are required for the alignment prior.")
+                raise ValueError(f"{name.capitalize()} vectors are required for the frontend.")
             if vectors.ndim != 2 or vectors.shape != (phoneme_features.shape[0], dimension):
                 raise ValueError(
                     f"Expected {name} vectors with shape ({phoneme_features.shape[0]}, {dimension}), "
                     f"got {tuple(vectors.shape)}."
                 )
-            condition_features = vectors.to(dtype=phoneme_features.dtype).unsqueeze(-1)
-            prior_features.append(condition_features.expand(-1, -1, phoneme_features.shape[-1]))
-        prior_features = torch.cat(prior_features, dim=1)
-        return self.alignment_projection(prior_features) * x_mask
+            vectors = vectors.to(device=phoneme_features.device, dtype=phoneme_features.dtype).unsqueeze(-1)
+            condition_features.append(vectors.expand(-1, -1, phoneme_features.shape[-1]))
+        return torch.cat(condition_features, dim=1)

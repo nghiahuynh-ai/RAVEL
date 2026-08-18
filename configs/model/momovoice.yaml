@@ -15,7 +15,6 @@ style_emb_dim: 512
 n_feats: 100
 generator_type: dit
 out_size: null
-use_precomputed_durations: ${data.load_durations}
 # generator_pretrained_checkpoint: /workspace/MoMoVoice-MoMo/logs/train/spk00_f_hcm_pretrain/runs/2026-02-02_03-19-16/checkpoints/checkpoint_epoch=010.ckpt
 generator_pretrained_checkpoint: null
 generator_pretrained_strict: true
@@ -26,5 +25,4 @@ vocoder_config: null
 validation_generation_samples: 2
 validation_generation_steps: 64
 dur_loss_weight: 0.1
-align_loss_weight: 0.1
 diff_loss_weight: 1.0

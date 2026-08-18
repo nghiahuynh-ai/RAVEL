@@ -149,17 +149,14 @@ Additional configurations are available under [`configs/experiment`](configs/exp
 python momovoice/train.py experiment=<experiment-name>
 ```
 
-## Duration extraction
+## Precomputed durations
 
-For a trained model and compatible dataset configuration, extract phoneme durations for duration-conditioned training:
+Training requires precomputed phoneme durations. Store each utterance's durations as
+`durations/<audio-stem>.npy` under the audio dataset root, then enable
+`load_durations: true` in the data configuration. The durations must have one value per
+input phoneme and sum to the mel-spectrogram length.
 
-```bash
-momovoice-tts-get-durations \
-  --input-config ljspeech.yaml \
-  --checkpoint_path checkpoints/momovoice.ckpt
-```
-
-Set `load_durations: true` in the relevant data configuration before training with the extracted durations. See `configs/experiment/ljspeech_from_durations.yaml` for a reference setup.
+The supplied data configurations enable duration loading by default.
 
 ## ONNX export and inference
 

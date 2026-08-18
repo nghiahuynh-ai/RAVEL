@@ -1,13 +1,11 @@
 """MoMoVoice model."""
 
 import datetime as dt
-import math
 import random
 from pathlib import Path
 
 import torch
 
-import momovoice.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from momovoice import utils
 from momovoice.models.baselightningmodule import BaseLightningClass
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
@@ -44,9 +42,7 @@ class MoMoVoice(BaseLightningClass):
         validation_generation_samples=2,
         validation_generation_steps=10,
         dur_loss_weight=1.0,
-        align_loss_weight=1.0,
         diff_loss_weight=1.0,
-        use_precomputed_durations=False,
     ):
         super().__init__()
 
@@ -69,9 +65,7 @@ class MoMoVoice(BaseLightningClass):
         self.validation_generation_samples = validation_generation_samples
         self.validation_generation_steps = validation_generation_steps
         self.dur_loss_weight = dur_loss_weight
-        self.align_loss_weight = align_loss_weight
         self.diff_loss_weight = diff_loss_weight
-        self.use_precomputed_durations = use_precomputed_durations
 
         if vocoder != "vocos":
             raise ValueError("MoMoVoice supports only the Vocos vocoder.")
@@ -97,10 +91,6 @@ class MoMoVoice(BaseLightningClass):
         if not 0.0 <= self.dur_loss_weight <= 1.0:
             raise ValueError(
                 f"dur_loss_weight must be in [0, 1], got {self.dur_loss_weight}."
-            )
-        if not 0.0 <= self.align_loss_weight <= 1.0:
-            raise ValueError(
-                f"align_loss_weight must be in [0, 1], got {self.align_loss_weight}."
             )
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
@@ -210,26 +200,27 @@ class MoMoVoice(BaseLightningClass):
         attn = generate_path(durations.squeeze(1), attn_mask.squeeze(1)).unsqueeze(1)
         return attn, mel_mask, mel_lengths
 
-    def _get_mas_alignment(self, mu_x, y, attn_mask):
-        """Find the monotonic phoneme-to-mel alignment."""
-        with torch.no_grad():
-            const = -0.5 * math.log(2 * math.pi) * self.n_feats
-            factor = -0.5 * torch.ones(mu_x.shape, dtype=mu_x.dtype, device=mu_x.device)
-            y_square = torch.matmul(factor.transpose(1, 2), y**2)
-            y_mu_double = torch.matmul(2.0 * (factor * mu_x).transpose(1, 2), y)
-            mu_square = torch.sum(factor * (mu_x**2), 1).unsqueeze(-1)
-            log_prior = y_square - y_mu_double + mu_square + const
-            return monotonic_align.maximum_path(log_prior, attn_mask.squeeze(1)).detach()
+    @staticmethod
+    def _get_training_alignment(x_mask, y, y_lengths, durations):
+        """Build the training alignment from precomputed phoneme durations."""
+        if durations is None:
+            raise ValueError("Precomputed durations are required for training.")
+        if durations.ndim == 3 and durations.shape[1] == 1:
+            durations = durations[:, 0]
+        if durations.ndim != 2 or durations.shape != (x_mask.shape[0], x_mask.shape[-1]):
+            raise ValueError(
+                "Expected durations with shape "
+                f"({x_mask.shape[0]}, {x_mask.shape[-1]}), got {tuple(durations.shape)}."
+            )
+        durations = durations.to(device=x_mask.device)
+        if torch.any(durations < 0):
+            raise ValueError("Precomputed durations must be non-negative.")
+        if not torch.equal(durations.sum(dim=1).to(y_lengths), y_lengths):
+            raise ValueError("Precomputed durations must sum to each mel-spectrogram length.")
 
-    def _get_training_alignment(self, mu_x, x_mask, y, y_lengths, durations):
         mel_mask = sequence_mask(y_lengths, y.shape[-1]).unsqueeze(1).to(x_mask)
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
-        if self.use_precomputed_durations:
-            if durations is None:
-                raise ValueError("Precomputed durations are enabled but no durations were provided.")
-            attn = generate_path(durations.squeeze(1), attn_mask.squeeze(1))
-        else:
-            attn = self._get_mas_alignment(mu_x, y, attn_mask)
+        attn = generate_path(durations.long(), attn_mask.squeeze(1))
         return attn, mel_mask
 
     def _crop_training_segment(self, y, y_lengths, y_mask, attn, out_size):
@@ -312,7 +303,7 @@ class MoMoVoice(BaseLightningClass):
 
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
-        phoneme_features, logw, x_mask = self.frontend(x, x_lengths)
+        phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
         attn, y_mask, y_lengths = self._get_inference_alignment(logw, x_mask, length_scale)
         y_max_length = y_lengths.max()
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
@@ -352,11 +343,10 @@ class MoMoVoice(BaseLightningClass):
         durations=None,
     ):
         """
-        Computes 3 losses:
+        Computes 2 losses:
             1. duration loss: loss between predicted token durations and those
-               extracted by Monotonic Alignment Search (MAS).
-            2. alignment loss: loss between mel-spectrogram and the MAS acoustic prior.
-            3. flow matching loss: loss between mel-spectrogram and generator outputs.
+               supplied as precomputed durations.
+            2. flow matching loss: loss between mel-spectrogram and generator outputs.
 
         Args:
             x (torch.Tensor): batch of texts, converted to a tensor with phoneme embedding ids.
@@ -374,18 +364,18 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, spk_emb_dim)
             style_vectors (torch.Tensor, optional): style vectors.
                 shape: (batch_size, style_emb_dim)
+            durations (torch.Tensor): precomputed phoneme durations.
+                shape: (batch_size, max_text_length)
         """
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
-        phoneme_features, logw, x_mask = self.frontend(x, x_lengths)
-        mu_x = self.frontend.alignment_prior(phoneme_features, x_mask, spk_vectors, style_vectors)
-        attn, y_mask = self._get_training_alignment(mu_x, x_mask, y, y_lengths, durations)
+        phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
+        attn, y_mask = self._get_training_alignment(x_mask, y, y_lengths, durations)
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
         dur_loss = duration_loss(logw, logw_, x_lengths)
         dur_loss = dur_loss * self.dur_loss_weight
         
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
-        mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
@@ -396,8 +386,4 @@ class MoMoVoice(BaseLightningClass):
         )
         diff_loss = diff_loss * self.diff_loss_weight
 
-        align_loss = torch.sum(0.5 * ((y - mu_y) ** 2 + math.log(2 * math.pi)) * y_mask)
-        align_loss = align_loss / (torch.sum(y_mask) * self.n_feats)
-        align_loss = align_loss * self.align_loss_weight
-
-        return dur_loss, align_loss, diff_loss, attn
+        return dur_loss, diff_loss, attn

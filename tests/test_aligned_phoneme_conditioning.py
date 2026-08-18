@@ -48,10 +48,11 @@ def test_duration_predictor_receives_prenet_features():
 
     assert torch.allclose(captured["input"], prenet_features)
     assert logw.shape == (2, 1, 3)
-    assert frontend.alignment_prior(prenet_features, mask).shape == (2, 5, 3)
+    assert prenet_features.shape == (2, 8, 3)
+    assert torch.all(prenet_features[1, :, 2] == 0)
 
 
-def test_alignment_prior_conditions_mas_on_speaker_and_style_vectors():
+def test_conditions_are_mixed_into_phonemes_before_the_prenet():
     frontend = TextFrontend(
         frontend_params=_frontend_params(),
         duration_predictor_params=_duration_params(),
@@ -59,30 +60,28 @@ def test_alignment_prior_conditions_mas_on_speaker_and_style_vectors():
         spk_emb_dim=3,
         style_emb_dim=2,
     ).eval()
-    phoneme_features, _, mask = frontend(
-        torch.tensor([[1, 2, 3], [4, 5, 0]]),
-        torch.tensor([3, 2]),
-    )
+    spk_vectors = torch.randn(2, 3)
+    style_vectors = torch.randn(2, 2)
     captured = {}
 
-    def capture_prior_input(_, args):
-        captured["input"] = args[0].detach().clone()
+    def capture_prenet_input(_, args):
+        captured["prenet_input"] = args[0].detach().clone()
 
-    handle = frontend.alignment_projection.register_forward_pre_hook(capture_prior_input)
+    prenet_handle = frontend.prenet.register_forward_pre_hook(capture_prenet_input)
     try:
-        prior = frontend.alignment_prior(
-            phoneme_features,
-            mask,
-            torch.randn(2, 3),
-            torch.randn(2, 2),
+        frontend(
+            torch.tensor([[1, 2, 3], [4, 5, 0]]),
+            torch.tensor([3, 2]),
+            spk_vectors,
+            style_vectors,
         )
     finally:
-        handle.remove()
+        prenet_handle.remove()
 
-    assert prior.shape == (2, 5, 3)
-    assert captured["input"].shape == (2, 13, 3)
-    assert torch.allclose(captured["input"][:, :8], phoneme_features)
+    assert captured["prenet_input"].shape == (2, 13, 3)
+    assert torch.allclose(captured["prenet_input"][:, 8:11], spk_vectors.unsqueeze(-1).expand(-1, -1, 3))
+    assert torch.allclose(captured["prenet_input"][:, 11:], style_vectors.unsqueeze(-1).expand(-1, -1, 3))
     with pytest.raises(ValueError, match="Speaker vectors are required"):
-        frontend.alignment_prior(phoneme_features, mask, style_vectors=torch.randn(2, 2))
+        frontend(torch.tensor([[1, 2, 3]]), torch.tensor([3]), style_vectors=torch.randn(1, 2))
     with pytest.raises(ValueError, match="Style vectors are required"):
-        frontend.alignment_prior(phoneme_features, mask, spk_vectors=torch.randn(2, 3))
+        frontend(torch.tensor([[1, 2, 3]]), torch.tensor([3]), spk_vectors=torch.randn(1, 3))

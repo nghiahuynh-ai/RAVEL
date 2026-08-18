@@ -29,7 +29,7 @@ log = pylogger.get_pylogger(__name__)
 
 
 def save_durations_to_folder(
-    attn: torch.Tensor, x_length: int, y_length: int, filepath: str, output_folder: Path, text: str
+    attn: torch.Tensor, x_length: int, filepath: str, output_folder: Path, text: str
 ):
     durations = attn.squeeze().sum(1)[:x_length].numpy()
     durations_json = get_phoneme_durations(durations, text)
@@ -42,7 +42,7 @@ def save_durations_to_folder(
 
 @torch.inference_mode()
 def compute_durations(data_loader: torch.utils.data.DataLoader, model: nn.Module, device: torch.device, output_folder):
-    """Generate durations from the model for each datapoint and save it in a folder
+    """Export durations predicted by a trained model for each datapoint.
 
     Args:
         data_loader (torch.utils.data.DataLoader): Dataloader
@@ -52,30 +52,20 @@ def compute_durations(data_loader: torch.utils.data.DataLoader, model: nn.Module
 
     for batch in tqdm(data_loader, desc="🍵 Computing durations 🍵:"):
         x, x_lengths = batch["x"], batch["x_lengths"]
-        y, y_lengths = batch["y"], batch["y_lengths"]
         spk_vectors = batch["spk_vectors"]
         style_vectors = batch["style_vectors"]
         x = x.to(device)
-        y = y.to(device)
         x_lengths = x_lengths.to(device)
-        y_lengths = y_lengths.to(device)
         spk_vectors = spk_vectors.to(device)
         style_vectors = style_vectors.to(device)
 
-        _, _, _, attn = model(
-            x=x,
-            x_lengths=x_lengths,
-            y=y,
-            y_lengths=y_lengths,
-            spk_vectors=spk_vectors,
-            style_vectors=style_vectors,
-        )
+        _, logw, x_mask = model.frontend(x, x_lengths, spk_vectors, style_vectors)
+        attn, _, _ = model._get_inference_alignment(logw, x_mask, length_scale=1.0)
         attn = attn.cpu()
         for i in range(attn.shape[0]):
             save_durations_to_folder(
                 attn[i],
                 x_lengths[i].item(),
-                y_lengths[i].item(),
                 batch["filepaths"][i],
                 output_folder,
                 batch["x_texts"][i],

@@ -158,7 +158,7 @@ class TextMelDataset(torch.utils.data.Dataset):
         f_min=0.0,
         f_max=12000,
         seed=None,
-        load_durations=False,
+        load_durations=True,
         peak_normalize=True,
     ):
         self.metadata = parse_filelist(filelist_path)
@@ -225,7 +225,8 @@ class TextMelDataset(torch.utils.data.Dataset):
 
         except FileNotFoundError as e:
             raise FileNotFoundError(
-                f"Tried loading the durations but durations didn't exist at {dur_loc}, make sure you've generate the durations first using: python momovoice/utils/get_durations_from_trained_model.py \n"
+                f"Precomputed durations are required but were not found at {dur_loc}. "
+                "Generate them with an external alignment pipeline before training."
             ) from e
 
         assert len(durs) == len(text), f"Length of durations {len(durs)} and text {len(text)} do not match"
