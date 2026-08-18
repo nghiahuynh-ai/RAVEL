@@ -52,12 +52,17 @@ def test_extraction_scripts_skip_existing_targets_without_loading_models(tmp_pat
             str(tmp_path / "missing_w2v_repository"),
             "--checkpoint",
             str(tmp_path / "missing_checkpoint.pth"),
+            "--skip-existing",
         ],
     )
     extract_speaker_vectors()
     assert "All speaker-vector files already exist." in capsys.readouterr().out
 
-    monkeypatch.setattr(sys, "argv", ["extract_style_vectors.py", "--filelist", str(filelist)])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["extract_style_vectors.py", "--filelist", str(filelist), "--skip-existing"],
+    )
     extract_style_vectors()
     assert "All style-vector files already exist." in capsys.readouterr().out
 

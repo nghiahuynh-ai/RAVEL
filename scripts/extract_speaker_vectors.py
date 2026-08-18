@@ -114,7 +114,20 @@ def main():
         default=1,
         help="Number of audio files to embed per model call (default: 1).",
     )
-    parser.add_argument("--overwrite", action="store_true", help="Replace existing speaker-vector files.")
+    output_policy = parser.add_mutually_exclusive_group()
+    output_policy.add_argument(
+        "--skip-existing",
+        dest="overwrite",
+        action="store_false",
+        help="Skip existing speaker-vector files (default).",
+    )
+    output_policy.add_argument(
+        "--overwrite",
+        dest="overwrite",
+        action="store_true",
+        help="Replace existing speaker-vector files.",
+    )
+    parser.set_defaults(overwrite=False)
     args = parser.parse_args()
 
     entries = pending_entries(args.filelist, vector_field=1, overwrite=args.overwrite)
