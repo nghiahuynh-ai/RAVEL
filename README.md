@@ -151,12 +151,12 @@ python momovoice/train.py experiment=<experiment-name>
 
 ## Precomputed durations
 
-Training requires precomputed phoneme durations. Store each utterance's durations as
-`durations/<audio-stem>.npy` under the audio dataset root, then enable
-`load_durations: true` in the data configuration. The durations must have one value per
-input phoneme and sum to the mel-spectrogram length.
+Training uses MAS by default. To train with precomputed phoneme durations instead, store
+each utterance's durations as `durations/<audio-stem>.npy` under the audio dataset root
+and enable `load_durations: true` in the data configuration. The durations must have one
+value per input phoneme and sum to the mel-spectrogram length.
 
-The supplied data configurations enable duration loading by default.
+Use `momovoice-tts-get-durations` with a trained model to extract MAS durations.
 
 ## ONNX export and inference
 

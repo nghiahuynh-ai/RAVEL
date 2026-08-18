@@ -39,7 +39,7 @@ def test_duration_predictor_receives_prenet_features():
     handle = frontend.duration_predictor.register_forward_pre_hook(capture_duration_input)
 
     try:
-        prenet_features, logw, mask = frontend(
+        prenet_features, logw, _ = frontend(
             torch.tensor([[1, 2, 3], [4, 5, 0]]),
             torch.tensor([3, 2]),
         )
@@ -48,7 +48,7 @@ def test_duration_predictor_receives_prenet_features():
 
     assert torch.allclose(captured["input"], prenet_features)
     assert logw.shape == (2, 1, 3)
-    assert prenet_features.shape == (2, 8, 3)
+    assert prenet_features.shape == (2, 5, 3)
     assert torch.all(prenet_features[1, :, 2] == 0)
 
 

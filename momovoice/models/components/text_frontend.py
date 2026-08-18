@@ -128,6 +128,7 @@ class TextFrontend(nn.Module):
 
     def __init__(self, frontend_params, duration_predictor_params, n_vocab, spk_emb_dim=0, style_emb_dim=0):
         super().__init__()
+        self.n_feats = frontend_params.n_feats
         self.n_channels = frontend_params.n_channels
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
@@ -139,22 +140,24 @@ class TextFrontend(nn.Module):
         if frontend_params.prenet:
             self.prenet = FFTPrenet(
                 prenet_input_channels,
-                self.n_channels,
-                n_layers=getattr(frontend_params, "prenet_n_layers", 2),
-                n_heads=getattr(frontend_params, "prenet_n_heads", 2),
-                filter_channels=getattr(frontend_params, "prenet_filter_channels", self.n_channels * 2),
+                self.n_feats,
+                n_layers=getattr(frontend_params, "prenet_n_layers", 4),
+                n_heads=getattr(frontend_params, "prenet_n_heads", 1),
+                filter_channels=getattr(frontend_params, "prenet_filter_channels", self.n_feats * 2),
                 kernel_size=getattr(frontend_params, "prenet_kernel_size", 9),
                 p_dropout=getattr(frontend_params, "prenet_p_dropout", 0.1),
             )
         else:
-            self.prenet = nn.Conv1d(prenet_input_channels, self.n_channels, 1)
+            self.prenet = nn.Conv1d(prenet_input_channels, self.n_feats, 1)
 
         self.duration_predictor = DurationPredictor(
-            self.n_channels,
+            self.n_feats,
             duration_predictor_params.filter_channels_dp,
             duration_predictor_params.kernel_size,
             duration_predictor_params.p_dropout,
         )
+        self.output_channels = self.n_feats
+
     def forward(self, x, x_lengths, spk_vectors=None, style_vectors=None):
         """Return conditioned prenet phoneme features, predicted log durations, and mask."""
         x = self.embedding(x) * math.sqrt(self.n_channels)

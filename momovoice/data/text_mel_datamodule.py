@@ -158,7 +158,7 @@ class TextMelDataset(torch.utils.data.Dataset):
         f_min=0.0,
         f_max=12000,
         seed=None,
-        load_durations=True,
+        load_durations=False,
         peak_normalize=True,
     ):
         self.metadata = parse_filelist(filelist_path)
@@ -225,8 +225,8 @@ class TextMelDataset(torch.utils.data.Dataset):
 
         except FileNotFoundError as e:
             raise FileNotFoundError(
-                f"Precomputed durations are required but were not found at {dur_loc}. "
-                "Generate them with an external alignment pipeline before training."
+                f"Duration loading is enabled but no file was found at {dur_loc}. "
+                "Generate durations first or set load_durations to false to use MAS."
             ) from e
 
         assert len(durs) == len(text), f"Length of durations {len(durs)} and text {len(text)} do not match"
