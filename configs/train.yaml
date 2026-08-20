@@ -47,5 +47,11 @@ test: True
 # simply provide checkpoint path to resume training
 ckpt_path: null
 
+# Load matching model tensors but start a fresh optimizer/scheduler. Use this
+# after a model migration that adds parameters; unlike ckpt_path it is safe for
+# the post-c244 checkpoint plus the restored alignment-prior projection.
+pretrained_ckpt: null
+pretrained_ckpt_strict: false
+
 # seed for random number generators in pytorch, numpy and python.random
 seed: null

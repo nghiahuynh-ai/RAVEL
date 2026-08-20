@@ -62,11 +62,22 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     log.info(f"Instantiating model <{cfg.model._target_}>")  # pylint: disable=protected-access
     model: LightningModule = hydra.utils.instantiate(cfg.model)
 
+    pretrained_ckpt = cfg.get("pretrained_ckpt")
     generator_ckpt = cfg.model.get("generator_pretrained_checkpoint")
-    if generator_ckpt:
-        if cfg.get("ckpt_path"):
-            log.info("Skipping pretrained generator load because ckpt_path is set.")
-        elif hasattr(model, "load_pretrained_generator"):
+    if pretrained_ckpt and generator_ckpt:
+        raise ValueError("Set either pretrained_ckpt or generator_pretrained_checkpoint, not both.")
+    if cfg.get("ckpt_path"):
+        if pretrained_ckpt or generator_ckpt:
+            log.info("Skipping pretrained weight load because ckpt_path is set.")
+    elif pretrained_ckpt:
+        if hasattr(model, "load_pretrained_weights"):
+            pretrained_strict = cfg.get("pretrained_ckpt_strict", False)
+            log.info("Warm-starting compatible model weights from %s", pretrained_ckpt)
+            model.load_pretrained_weights(pretrained_ckpt, strict=pretrained_strict)
+        else:
+            raise ValueError("Configured pretrained_ckpt, but model does not support weights-only warm starts.")
+    elif generator_ckpt:
+        if hasattr(model, "load_pretrained_generator"):
             generator_strict = cfg.model.get("generator_pretrained_strict", True)
             log.info("Loading pretrained generator weights from %s", generator_ckpt)
             model.load_pretrained_generator(generator_ckpt, strict=generator_strict)

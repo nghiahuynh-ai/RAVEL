@@ -50,7 +50,7 @@ class BaseLightningClass(LightningModule, ABC):
         spk_vectors = batch["spk_vectors"]
         style_vectors = batch["style_vectors"]
 
-        dur_loss, diff_loss, *_ = self(
+        dur_loss, align_loss, diff_loss, *_ = self(
             x=x,
             x_lengths=x_lengths,
             y=y,
@@ -62,6 +62,7 @@ class BaseLightningClass(LightningModule, ABC):
         )
         return {
             "dur_loss": dur_loss,
+            "align_loss": align_loss,
             "diff_loss": diff_loss,
         }
 
@@ -81,6 +82,14 @@ class BaseLightningClass(LightningModule, ABC):
         self.log(
             "sub_loss/train_dur_loss",
             loss_dict["dur_loss"],
+            on_step=True,
+            on_epoch=True,
+            logger=True,
+            sync_dist=True,
+        )
+        self.log(
+            "sub_loss/train_align_loss",
+            loss_dict["align_loss"],
             on_step=True,
             on_epoch=True,
             logger=True,
@@ -119,6 +128,14 @@ class BaseLightningClass(LightningModule, ABC):
         self.log(
             "sub_loss/val_dur_loss",
             loss_dict["dur_loss"],
+            on_step=True,
+            on_epoch=True,
+            logger=True,
+            sync_dist=True,
+        )
+        self.log(
+            "sub_loss/val_align_loss",
+            loss_dict["align_loss"],
             on_step=True,
             on_epoch=True,
             logger=True,

@@ -44,7 +44,10 @@ class MoMoVoice(BaseLightningClass):
         validation_generation_samples=2,
         validation_generation_steps=10,
         dur_loss_weight=1.0,
+        align_loss_weight=1.0,
         diff_loss_weight=1.0,
+        alignment_bootstrap_steps=0,
+        blank_token_id=0,
     ):
         super().__init__()
 
@@ -67,7 +70,10 @@ class MoMoVoice(BaseLightningClass):
         self.validation_generation_samples = validation_generation_samples
         self.validation_generation_steps = validation_generation_steps
         self.dur_loss_weight = dur_loss_weight
+        self.align_loss_weight = align_loss_weight
         self.diff_loss_weight = diff_loss_weight
+        self.alignment_bootstrap_steps = alignment_bootstrap_steps
+        self.blank_token_id = blank_token_id
 
         if vocoder != "vocos":
             raise ValueError("MoMoVoice supports only the Vocos vocoder.")
@@ -94,9 +100,18 @@ class MoMoVoice(BaseLightningClass):
             raise ValueError(
                 f"dur_loss_weight must be in [0, 1], got {self.dur_loss_weight}."
             )
+        if not 0.0 <= self.align_loss_weight <= 1.0:
+            raise ValueError(
+                f"align_loss_weight must be in [0, 1], got {self.align_loss_weight}."
+            )
         if not 0.0 <= self.diff_loss_weight <= 1.0:
             raise ValueError(
                 f"diff_loss_weight must be in [0, 1], got {self.diff_loss_weight}."
+            )
+        if self.alignment_bootstrap_steps < 0:
+            raise ValueError(
+                "alignment_bootstrap_steps must be non-negative, got "
+                f"{self.alignment_bootstrap_steps}."
             )
 
         self.frontend = TextFrontend(
@@ -156,6 +171,62 @@ class MoMoVoice(BaseLightningClass):
                 log.warning("Unexpected %d generator keys when loading pretrained weights.", len(unexpected))
 
         log.info("Loaded pretrained generator weights from %s", ckpt_path)
+
+    def load_pretrained_weights(self, checkpoint_path, strict=False):
+        """Warm-start compatible model weights without restoring optimizer state.
+
+        This is intended for architecture migrations that add parameters, such
+        as the supervised MAS alignment projection.  Incompatible tensors are
+        reported and skipped when ``strict`` is false.
+        """
+        ckpt_path = Path(checkpoint_path)
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"Pretrained checkpoint not found: {ckpt_path}")
+
+        checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        state_dict = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
+        if not isinstance(state_dict, dict):
+            raise ValueError(f"Checkpoint {ckpt_path} does not contain a model state dictionary.")
+
+        target_state = self.state_dict()
+        compatible_state = {}
+        unexpected_keys = []
+        shape_mismatches = []
+        for key, value in state_dict.items():
+            target_value = target_state.get(key)
+            if target_value is None:
+                unexpected_keys.append(key)
+            elif not torch.is_tensor(value) or value.shape != target_value.shape:
+                source_shape = tuple(value.shape) if torch.is_tensor(value) else type(value).__name__
+                shape_mismatches.append(f"{key}: checkpoint {source_shape}, model {tuple(target_value.shape)}")
+            else:
+                compatible_state[key] = value
+
+        if not compatible_state:
+            raise ValueError(f"No compatible model tensors found in pretrained checkpoint: {ckpt_path}")
+
+        missing_keys, ignored_keys = self.load_state_dict(compatible_state, strict=False)
+        if strict and (missing_keys or unexpected_keys or shape_mismatches or ignored_keys):
+            details = []
+            if missing_keys:
+                details.append(f"missing={missing_keys}")
+            if unexpected_keys:
+                details.append(f"unexpected={unexpected_keys}")
+            if shape_mismatches:
+                details.append(f"shape_mismatches={shape_mismatches}")
+            if ignored_keys:
+                details.append(f"ignored={ignored_keys}")
+            raise RuntimeError("Pretrained checkpoint is not strictly compatible: " + "; ".join(details))
+
+        log.info(
+            "Warm-started %d/%d model tensors from %s; missing=%d, unexpected=%d, shape_mismatches=%d.",
+            len(compatible_state),
+            len(target_state),
+            ckpt_path,
+            len(missing_keys),
+            len(unexpected_keys),
+            len(shape_mismatches),
+        )
 
     @staticmethod
     def _expand_phoneme_condition(attn, phoneme_features):
@@ -217,11 +288,55 @@ class MoMoVoice(BaseLightningClass):
             log_prior = y_square - y_mu_double + mu_square + const
             return monotonic_align.maximum_path(log_prior, attn_mask.squeeze(1)).detach()
 
-    def _get_training_alignment(self, phoneme_features, x_mask, y, y_lengths, durations):
+    def _alignment_bootstrap_active(self):
+        if self.alignment_bootstrap_steps == 0:
+            return False
+        trainer = getattr(self, "_trainer", None)
+        global_step = 0 if trainer is None else trainer.global_step
+        return global_step < self.alignment_bootstrap_steps
+
+    def _get_bootstrap_alignment(self, x, x_mask, y, y_lengths):
+        """Build a non-degenerate initial path while the acoustic prior learns.
+
+        Every valid token receives one frame. Remaining frames are shared across
+        non-blank tokens, preventing inserted blanks from absorbing an utterance
+        before MAS has a trained acoustic prior.
+        """
+        mel_mask = sequence_mask(y_lengths, y.shape[-1]).unsqueeze(1).to(x_mask)
+        attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
+        valid_tokens = x_mask.squeeze(1).bool()
+        token_counts = valid_tokens.sum(dim=1)
+        if torch.any(y_lengths < token_counts):
+            raise ValueError("Bootstrap alignment requires at least one mel frame per valid token.")
+
+        durations = valid_tokens.long()
+        for batch_index in range(x.shape[0]):
+            remaining_frames = (y_lengths[batch_index] - token_counts[batch_index]).item()
+            if remaining_frames == 0:
+                continue
+
+            nonblank_indices = torch.nonzero(
+                valid_tokens[batch_index] & x[batch_index].ne(self.blank_token_id),
+                as_tuple=False,
+            ).flatten()
+            target_indices = nonblank_indices
+            if target_indices.numel() == 0:
+                target_indices = torch.nonzero(valid_tokens[batch_index], as_tuple=False).flatten()
+
+            base_duration, remainder = divmod(remaining_frames, target_indices.numel())
+            durations[batch_index, target_indices] += base_duration
+            if remainder:
+                durations[batch_index, target_indices[:remainder]] += 1
+
+        return generate_path(durations, attn_mask.squeeze(1)), mel_mask
+
+    def _get_training_alignment(self, x, phoneme_features, x_mask, y, y_lengths, durations):
         """Build the training alignment from precomputed durations or MAS."""
         mel_mask = sequence_mask(y_lengths, y.shape[-1]).unsqueeze(1).to(x_mask)
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
         if durations is None:
+            if self._alignment_bootstrap_active():
+                return self._get_bootstrap_alignment(x, x_mask, y, y_lengths)
             return self._get_mas_alignment(phoneme_features, y, attn_mask), mel_mask
 
         if durations.ndim == 3 and durations.shape[1] == 1:
@@ -360,10 +475,11 @@ class MoMoVoice(BaseLightningClass):
         durations=None,
     ):
         """
-        Computes 2 losses:
+        Computes 3 losses:
             1. duration loss: loss between predicted token durations and those
                supplied as precomputed durations or extracted with MAS.
-            2. flow matching loss: loss between mel-spectrogram and generator outputs.
+            2. alignment loss: loss between mel-spectrogram and the MAS acoustic prior.
+            3. flow matching loss: loss between mel-spectrogram and generator outputs.
 
         Args:
             x (torch.Tensor): batch of texts, converted to a tensor with phoneme embedding ids.
@@ -387,12 +503,14 @@ class MoMoVoice(BaseLightningClass):
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
-        attn, y_mask = self._get_training_alignment(phoneme_features, x_mask, y, y_lengths, durations)
+        mu_x = self.frontend.alignment_prior(phoneme_features, x_mask)
+        attn, y_mask = self._get_training_alignment(x, mu_x, x_mask, y, y_lengths, durations)
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
         dur_loss = duration_loss(logw, logw_, x_lengths)
         dur_loss = dur_loss * self.dur_loss_weight
         
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
+        mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
@@ -403,4 +521,10 @@ class MoMoVoice(BaseLightningClass):
         )
         diff_loss = diff_loss * self.diff_loss_weight
 
-        return dur_loss, diff_loss, attn
+        # MAS is discrete, so its path is treated as fixed. This loss supplies the
+        # missing gradient that makes the alignment projection a valid mel-space prior.
+        align_loss = torch.sum(0.5 * ((y - mu_y) ** 2 + math.log(2 * math.pi)) * y_mask)
+        align_loss = align_loss / (torch.sum(y_mask) * self.n_feats)
+        align_loss = align_loss * self.align_loss_weight
+
+        return dur_loss, align_loss, diff_loss, attn

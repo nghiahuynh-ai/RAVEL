@@ -85,3 +85,21 @@ def test_conditions_are_mixed_into_phonemes_before_the_prenet():
         frontend(torch.tensor([[1, 2, 3]]), torch.tensor([3]), style_vectors=torch.randn(1, 2))
     with pytest.raises(ValueError, match="Style vectors are required"):
         frontend(torch.tensor([[1, 2, 3]]), torch.tensor([3]), spk_vectors=torch.randn(1, 3))
+
+
+def test_alignment_prior_has_mel_shape_and_masks_padding():
+    frontend = TextFrontend(
+        frontend_params=_frontend_params(),
+        duration_predictor_params=_duration_params(),
+        n_vocab=16,
+    ).eval()
+    phoneme_features, _, x_mask = frontend(
+        torch.tensor([[1, 2, 3], [4, 5, 0]]),
+        torch.tensor([3, 2]),
+    )
+
+    mu_x = frontend.alignment_prior(phoneme_features, x_mask)
+
+    assert mu_x.shape == phoneme_features.shape == (2, 5, 3)
+    assert torch.all(mu_x[1, :, 2] == 0)
+    assert torch.count_nonzero(mu_x) > 0

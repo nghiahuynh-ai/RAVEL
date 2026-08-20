@@ -157,6 +157,12 @@ class TextFrontend(nn.Module):
             duration_predictor_params.p_dropout,
         )
         self.output_channels = self.n_feats
+        # Keep the generator condition and the MAS acoustic prior separate.  A
+        # small, non-degenerate initialization gives MAS mel-scale scores when
+        # warm-starting a frontend whose features can have a much larger scale.
+        self.alignment_projection = nn.Conv1d(self.output_channels, self.n_feats, 1)
+        nn.init.normal_(self.alignment_projection.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(self.alignment_projection.bias)
 
     def forward(self, x, x_lengths, spk_vectors=None, style_vectors=None):
         """Return conditioned prenet phoneme features, predicted log durations, and mask."""
@@ -167,6 +173,10 @@ class TextFrontend(nn.Module):
         phoneme_features = self.prenet(phoneme_features, x_mask) * x_mask
         logw = self.duration_predictor(phoneme_features.detach(), x_mask)
         return phoneme_features, logw, x_mask
+
+    def alignment_prior(self, phoneme_features, x_mask):
+        """Project semantic phoneme features into the mel-space MAS prior."""
+        return self.alignment_projection(phoneme_features) * x_mask
 
     def _mix_condition_vectors(self, phoneme_features, spk_vectors, style_vectors):
         """Append utterance-level conditions to every phoneme before the prenet."""

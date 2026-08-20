@@ -17,7 +17,7 @@ from momovoice.utils.utils import intersperse
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
 
 
-DEFAULT_TEXTS = [
+DEFAULT_TEXTS_VI = [
     "ngày mười ba tháng tám , phó chủ tịch nước đặng thị ngọc thịnh đã có buổi làm việc với lãnh đạo tỉnh thanh hóa về tình hình phát triển kinh tế xã hội sáu tháng đầu năm và công tác khắc phục thiệt hại do bão số ba gây ra . ",
     "phó chủ tịch quốc hội nguyễn đức kiên nhấn mạnh tuy được hình thành từ uỷ ban kinh tế và ngân sách của quốc hội khoá mười một , nhưng tách ra thành hai uỷ ban không có nghĩa là công việc ít đi mà đòi hỏi phải hoạt động rộng hơn , sâu sát hơn , hiệu quả hơn theo đúng quy định của hiến pháp và pháp luật . ",
     "bạn đã thanh toán , một trăm mười một ngàn đồng . ",
@@ -30,6 +30,21 @@ DEFAULT_TEXTS = [
     "Ra rừng, Dũng đứng đợi rồi rủ Giang đi dọc đường ra ruộng .",
     "Giống như cô  Giang, Dũng cũng giấu thứ gì đó bí mật . ",
 ]
+
+DEFAULT_TEXTS_EN = [
+    "The quick brown fox jumps over the lazy dog.",
+    "MoMoVoice can synthesise English speech from phoneme-based text conditioning.",
+]
+
+DEFAULT_TEXTS = {
+    "vi": DEFAULT_TEXTS_VI,
+    "en": DEFAULT_TEXTS_EN,
+}
+
+LANGUAGE_CLEANERS = {
+    "vi": ["vietnamese_cleaners"],
+    "en": ["english_cleaners2"],
+}
 
 _TEXT_NORMALIZER = None
 
@@ -45,6 +60,12 @@ def parse_args():
     parser.add_argument("--output-dir", required=True, help="Directory to save mel and wav outputs.")
     parser.add_argument("--device", default="auto", help="Device string (e.g., cuda:0, cpu, mps) or auto.")
     parser.add_argument(
+        "--lang",
+        choices=tuple(LANGUAGE_CLEANERS),
+        default="vi",
+        help="Text language and phonemization frontend. It must match the checkpoint's training language.",
+    )
+    parser.add_argument(
         "--n-timesteps",
         type=int,
         default=32,
@@ -56,8 +77,8 @@ def parse_args():
         default=None,
         help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
-    parser.add_argument("--length-scale", type=float, default=0.9, help="Length scale for synthesis.")
-    parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
+    parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
     parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument("--text-file", default=None, help="Path to a text file (one sentence per line).")
@@ -118,11 +139,11 @@ def load_texts(args) -> list[dict]:
                         basename = Path(path_part.strip()).stem
                     if not line:
                         continue
-                normalized = text_normalize(line)
+                normalized = text_normalize(line) if args.lang == "vi" else line
                 if normalized:
                     texts.append({"text": normalized, "basename": basename})
     else:
-        texts = [{"text": text, "basename": None} for text in DEFAULT_TEXTS]
+        texts = [{"text": text, "basename": None} for text in DEFAULT_TEXTS[args.lang]]
 
     if args.max_texts is not None:
         texts = texts[: args.max_texts]
@@ -149,8 +170,13 @@ def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample
 
 
 @torch.inference_mode()
-def process_text(text: str, device: str):
-    sequence, _ = text_to_sequence(text, lang="vi", cleaner_names=["vietnamese_sgn_cleaners"])
+def process_text(text: str, device: str, lang: str = "vi"):
+    try:
+        cleaner_names = LANGUAGE_CLEANERS[lang]
+    except KeyError as error:
+        raise ValueError(f"Unsupported language {lang!r}; choose one of {tuple(LANGUAGE_CLEANERS)}.") from error
+
+    sequence, _ = text_to_sequence(text, lang=lang, cleaner_names=cleaner_names)
     x = torch.tensor(intersperse(sequence, 0), dtype=torch.long, device=device)[None]
     x_lengths = torch.tensor([x.shape[-1]], dtype=torch.long, device=device)
     x_phones = sequence_to_text(x.squeeze(0).tolist())
@@ -173,8 +199,9 @@ def synthesise(
     spk_vectors=None,
     style_vectors=None,
     generation_mode=None,
+    lang="vi",
 ):
-    text_processed = process_text(text, device=device)
+    text_processed = process_text(text, device=device, lang=lang)
     start_t = dt.datetime.now()
     output = model.synthesise(
         text_processed["x"],
@@ -238,6 +265,7 @@ def main():
             spk_vectors=speaker_vector,
             style_vectors=style_vector,
             generation_mode=args.generation_mode,
+            lang=args.lang,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
 

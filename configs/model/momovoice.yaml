@@ -25,4 +25,9 @@ vocoder_config: null
 validation_generation_samples: 2
 validation_generation_steps: 64
 dur_loss_weight: 0.1
+align_loss_weight: 0.1
 diff_loss_weight: 1.0
+# Bootstrap the new acoustic prior before MAS is allowed to label it. This
+# matters when warm-starting a checkpoint whose MAS paths had already collapsed.
+alignment_bootstrap_steps: 10000
+blank_token_id: 0
