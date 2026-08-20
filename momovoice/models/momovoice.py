@@ -295,22 +295,24 @@ class MoMoVoice(BaseLightningClass):
         global_step = 0 if trainer is None else trainer.global_step
         return global_step < self.alignment_bootstrap_steps
 
-    def _get_bootstrap_alignment(self, x, x_mask, y, y_lengths):
+    def _get_bootstrap_alignment(self, x, phoneme_features, x_mask, y, y_lengths):
         """Build a non-degenerate initial path while the acoustic prior learns.
 
         Every valid token receives one frame. Remaining frames are shared across
         non-blank tokens, preventing inserted blanks from absorbing an utterance
-        before MAS has a trained acoustic prior.
+        before MAS has a trained acoustic prior. Samples with fewer mel frames
+        than tokens cannot satisfy that constraint and retain their normal MAS
+        path instead.
         """
         mel_mask = sequence_mask(y_lengths, y.shape[-1]).unsqueeze(1).to(x_mask)
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
         valid_tokens = x_mask.squeeze(1).bool()
         token_counts = valid_tokens.sum(dim=1)
-        if torch.any(y_lengths < token_counts):
-            raise ValueError("Bootstrap alignment requires at least one mel frame per valid token.")
+        use_bootstrap = y_lengths >= token_counts
 
-        durations = valid_tokens.long()
-        for batch_index in range(x.shape[0]):
+        durations = torch.zeros_like(x, dtype=torch.long)
+        durations[use_bootstrap] = valid_tokens[use_bootstrap].long()
+        for batch_index in torch.nonzero(use_bootstrap, as_tuple=False).flatten().tolist():
             remaining_frames = (y_lengths[batch_index] - token_counts[batch_index]).item()
             if remaining_frames == 0:
                 continue
@@ -328,7 +330,21 @@ class MoMoVoice(BaseLightningClass):
             if remainder:
                 durations[batch_index, target_indices[:remainder]] += 1
 
-        return generate_path(durations, attn_mask.squeeze(1)), mel_mask
+        bootstrap_attn = generate_path(durations, attn_mask.squeeze(1))
+        if torch.all(use_bootstrap):
+            return bootstrap_attn, mel_mask
+
+        if not getattr(self, "_bootstrap_short_mel_warning_emitted", False):
+            log.warning(
+                "Bootstrap alignment falls back to MAS for %d/%d samples with fewer mel frames than tokens.",
+                (~use_bootstrap).sum().item(),
+                x.shape[0],
+            )
+            self._bootstrap_short_mel_warning_emitted = True
+
+        mas_attn = self._get_mas_alignment(phoneme_features, y, attn_mask)
+        use_bootstrap = use_bootstrap.view(-1, 1, 1)
+        return torch.where(use_bootstrap, bootstrap_attn, mas_attn), mel_mask
 
     def _get_training_alignment(self, x, phoneme_features, x_mask, y, y_lengths, durations):
         """Build the training alignment from precomputed durations or MAS."""
@@ -336,7 +352,7 @@ class MoMoVoice(BaseLightningClass):
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
         if durations is None:
             if self._alignment_bootstrap_active():
-                return self._get_bootstrap_alignment(x, x_mask, y, y_lengths)
+                return self._get_bootstrap_alignment(x, phoneme_features, x_mask, y, y_lengths)
             return self._get_mas_alignment(phoneme_features, y, attn_mask), mel_mask
 
         if durations.ndim == 3 and durations.shape[1] == 1:
