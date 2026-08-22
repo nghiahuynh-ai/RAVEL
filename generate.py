@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import datetime as dt
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,35 @@ LANGUAGE_CLEANERS = {
 _TEXT_NORMALIZER = None
 
 
+def generation_output_dir(
+    output_dir: str,
+    checkpoint_path: str,
+    lang: str,
+    n_timesteps: int,
+    temperature: float,
+    generation_mode: str,
+) -> Path:
+    """Return the per-run directory used for generated audio files."""
+    checkpoint_stem = Path(checkpoint_path).stem
+    match = re.search(r"(?:^|[_-])step[_=-]?(\d+)(?:$|[_-])", checkpoint_stem, flags=re.IGNORECASE)
+    if match is None:
+        raise ValueError(
+            "Could not determine the training step from the MoMoVoice checkpoint filename "
+            f"{Path(checkpoint_path).name!r}. Expected a name containing, for example, 'step_0579999'."
+        )
+
+    run_name = "_".join(
+        (
+            lang.upper(),
+            match.group(1),
+            str(n_timesteps),
+            str(temperature),
+            generation_mode,
+        )
+    )
+    return Path(output_dir) / run_name
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="MoMoVoice synthesis script with configurable checkpoints and output directory.",
@@ -57,7 +87,11 @@ def parse_args():
     parser.add_argument("--momovoice-checkpoint", required=True, help="Path to MoMoVoice .ckpt file.")
     parser.add_argument("--vocos-checkpoint", required=True, help="Path to local Vocos weights.")
     parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
-    parser.add_argument("--output-dir", required=True, help="Directory to save mel and wav outputs.")
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Parent directory for the per-run mel and WAV output directory.",
+    )
     parser.add_argument("--device", default="auto", help="Device string (e.g., cuda:0, cpu, mps) or auto.")
     parser.add_argument(
         "--lang",
@@ -246,6 +280,17 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
+    output_dir = generation_output_dir(
+        args.output_dir,
+        args.momovoice_checkpoint,
+        args.lang,
+        args.n_timesteps,
+        args.temperature,
+        generation_mode,
+    )
+    print(f"Saving generated audio to: {output_dir}")
+
     speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
     style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
 
@@ -264,7 +309,7 @@ def main():
             length_scale=args.length_scale,
             spk_vectors=speaker_vector,
             style_vectors=style_vector,
-            generation_mode=args.generation_mode,
+            generation_mode=generation_mode,
             lang=args.lang,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
@@ -279,7 +324,7 @@ def main():
         save_to_folder(
             filename,
             output,
-            args.output_dir,
+            output_dir,
             args.sample_rate,
         )
 

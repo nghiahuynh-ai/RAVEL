@@ -10,6 +10,19 @@ if str(PROJECT_ROOT) not in sys.path:
 import generate
 
 
+def test_generation_output_dir_is_keyed_by_generation_parameters():
+    output_dir = generate.generation_output_dir(
+        "outputs",
+        "/models/step_0579999.ckpt",
+        "vi",
+        32,
+        1.0,
+        "parallel",
+    )
+
+    assert output_dir == Path("outputs/VI_0579999_32_1.0_parallel")
+
+
 def test_process_text_selects_the_training_compatible_cleaner(monkeypatch):
     calls = []
 
