@@ -15,12 +15,19 @@ def test_generation_output_dir_is_keyed_by_generation_parameters():
         "outputs",
         "/models/step_0579999.ckpt",
         "vi",
+        10,
+        0,
         32,
         1.0,
         "parallel",
     )
 
-    assert output_dir == Path("outputs/VI_0579999_32_1.0_parallel")
+    assert output_dir == Path("outputs/VI_0579999_000000010_000000000_32_1.0_parallel")
+
+
+def test_output_vector_index_is_read_from_the_vector_filename():
+    assert generate.output_vector_index("vectors/speaker-000000010.npy", "speaker") == 10
+    assert generate.output_vector_index("vectors/style-000000000.npy", "style") == 0
 
 
 def test_process_text_selects_the_training_compatible_cleaner(monkeypatch):

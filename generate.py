@@ -54,6 +54,8 @@ def generation_output_dir(
     output_dir: str,
     checkpoint_path: str,
     lang: str,
+    speaker_index: int,
+    style_index: int,
     n_timesteps: int,
     temperature: float,
     generation_mode: str,
@@ -71,12 +73,28 @@ def generation_output_dir(
         (
             lang.upper(),
             match.group(1),
+            f"{speaker_index:09d}",
+            f"{style_index:09d}",
             str(n_timesteps),
             str(temperature),
             generation_mode,
         )
     )
     return Path(output_dir) / run_name
+
+
+def output_vector_index(vector_path: str | None, vector_name: str) -> int:
+    """Return the numeric index embedded in a speaker or style vector filename."""
+    if not vector_path:
+        raise ValueError(f"--{vector_name}-vector is required to name the generation output directory.")
+
+    numbers = re.findall(r"\d+", Path(vector_path).stem)
+    if not numbers:
+        raise ValueError(
+            f"Could not determine the {vector_name} index from {Path(vector_path).name!r}. "
+            "Expected a numeric index in the vector filename, for example '000000010.npy'."
+        )
+    return int(numbers[-1])
 
 
 def parse_args():
@@ -281,10 +299,14 @@ def main():
         sample_rate=args.sample_rate,
     )
     generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
+    speaker_index = output_vector_index(args.speaker_vector, "speaker")
+    style_index = output_vector_index(args.style_vector, "style")
     output_dir = generation_output_dir(
         args.output_dir,
         args.momovoice_checkpoint,
         args.lang,
+        speaker_index,
+        style_index,
         args.n_timesteps,
         args.temperature,
         generation_mode,
