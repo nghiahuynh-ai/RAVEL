@@ -83,6 +83,17 @@ def generation_output_dir(
     return Path(output_dir) / run_name
 
 
+def metadata_output_dir(output_dir: str, text_file: str) -> Path:
+    """Return the dataset/split directory for a metadata-conditioned batch."""
+    filelist_path = Path(text_file)
+    parent_name = filelist_path.parent.name
+    dataset_name = parent_name.removesuffix("-filelists")
+    if not dataset_name:
+        dataset_name = parent_name
+    split_name = filelist_path.stem
+    return Path(output_dir) / f"{dataset_name}-{split_name}"
+
+
 def output_vector_index(vector_path: str | None, vector_name: str) -> int:
     """Return the numeric index embedded in a speaker or style vector filename."""
     if not vector_path:
@@ -133,7 +144,14 @@ def parse_args():
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
     parser.add_argument("--style-vector", help="Path to a .npy style vector.")
-    parser.add_argument("--text-file", default=None, help="Path to a text file (one sentence per line).")
+    parser.add_argument(
+        "--text-file",
+        default=None,
+        help=(
+            "Path to a text file. Lines may be text, source_path|text, or "
+            "audio_path|speaker.npy|style.npy|text."
+        ),
+    )
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
@@ -179,12 +197,26 @@ def load_texts(args) -> list[dict]:
             raise FileNotFoundError(f"Text file not found: {text_path}")
         with text_path.open("r", encoding="utf-8") as f:
             texts = []
-            for line in f:
+            for line_number, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 basename = None
-                if "|" in line:
+                vector_paths = None
+                fields = [field.strip() for field in line.split("|")]
+                if len(fields) == 4:
+                    audio_path, speaker_vector_path, style_vector_path, line = fields
+                    if not all(fields):
+                        raise ValueError(
+                            f"Invalid metadata at {text_path}:{line_number}. "
+                            "Expected audio_path|speaker.npy|style.npy|text."
+                        )
+                    basename = Path(audio_path).stem
+                    vector_paths = {
+                        "speaker_vector_path": speaker_vector_path,
+                        "style_vector_path": style_vector_path,
+                    }
+                elif "|" in line:
                     path_part, line = line.rsplit("|", 1)
                     line = line.strip()
                     if path_part.strip():
@@ -193,7 +225,10 @@ def load_texts(args) -> list[dict]:
                         continue
                 normalized = text_normalize(line) if args.lang == "vi" else line
                 if normalized:
-                    texts.append({"text": normalized, "basename": basename})
+                    item = {"text": normalized, "basename": basename}
+                    if vector_paths is not None:
+                        item.update(vector_paths)
+                    texts.append(item)
     else:
         texts = [{"text": text, "basename": None} for text in DEFAULT_TEXTS[args.lang]]
 
@@ -299,22 +334,33 @@ def main():
         sample_rate=args.sample_rate,
     )
     generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
-    speaker_index = output_vector_index(args.speaker_vector, "speaker")
-    style_index = output_vector_index(args.style_vector, "style")
-    output_dir = generation_output_dir(
-        args.output_dir,
-        args.momovoice_checkpoint,
-        args.lang,
-        speaker_index,
-        style_index,
-        args.n_timesteps,
-        args.temperature,
-        generation_mode,
-    )
-    print(f"Saving generated audio to: {output_dir}")
+    per_item_vectors = ["speaker_vector_path" in item for item in texts]
+    if any(per_item_vectors) and not all(per_item_vectors):
+        raise ValueError(
+            "A text file cannot mix metadata rows with per-item speaker/style vectors and rows without them."
+        )
 
-    speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
-    style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
+    if all(per_item_vectors):
+        # Metadata rows already carry the desired conditioning vectors. Save directly
+        # into --output-dir, using the ground-truth audio stem as the generated name.
+        output_dir = metadata_output_dir(args.output_dir, args.text_file)
+        speaker_vector = style_vector = None
+    else:
+        speaker_index = output_vector_index(args.speaker_vector, "speaker")
+        style_index = output_vector_index(args.style_vector, "style")
+        output_dir = generation_output_dir(
+            args.output_dir,
+            args.momovoice_checkpoint,
+            args.lang,
+            speaker_index,
+            style_index,
+            args.n_timesteps,
+            args.temperature,
+            generation_mode,
+        )
+        speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
+        style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
+    print(f"Saving generated audio to: {output_dir}")
 
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device=device)
 
@@ -322,6 +368,9 @@ def main():
     rtfs_w = []
     for i, item in enumerate(tqdm(texts)):
         text = item["text"]
+        if per_item_vectors[i]:
+            speaker_vector = load_speaker_vector(item["speaker_vector_path"], device, model.spk_emb_dim)
+            style_vector = load_style_vector(item["style_vector_path"], device, model.style_emb_dim)
         output = synthesise(
             text,
             model,
