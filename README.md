@@ -101,7 +101,7 @@ python generate.py \
   --text "Xin chào, đây là MoMoVoice."
 ```
 
-Pass `--text-file prompts.txt` for batch synthesis. Each non-empty line may be plain text or `source_path|text`; the source path becomes the output basename. Text files are normalized through the bundled Vietnamese normalizer before synthesis. Use `--device cuda:0`, `--device mps`, or `--device cpu` to choose a device explicitly.
+Pass `--text-file prompts.txt` for batch synthesis. Each non-empty line may be plain text, `source_path|text`, or `audio_path|speaker.npy|style.npy|text`; metadata rows use their own vectors and save under a dataset/split subfolder of `--output-dir`. Text is preserved by default; pass `--text-normalize` to normalize Vietnamese text before synthesis. Use `--device cuda:0`, `--device mps`, or `--device cpu` to choose a device explicitly.
 
 ## Training
 

@@ -114,7 +114,7 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--momovoice-checkpoint", required=True, help="Path to MoMoVoice .ckpt file.")
-    parser.add_argument("--vocos-checkpoint", required=True, help="Path to local Vocos weights.")
+    parser.add_argument("--vocos-checkpoint", default="/home/user/workspace/vocos/pytorch_model.bin", help="Path to local Vocos weights.")
     parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
     parser.add_argument(
         "--output-dir",
@@ -152,6 +152,7 @@ def parse_args():
             "audio_path|speaker.npy|style.npy|text."
         ),
     )
+    parser.add_argument("--text-normalize", action="store_true", help="Apply Vietnamese text normalization (off by default).")
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
@@ -223,7 +224,8 @@ def load_texts(args) -> list[dict]:
                         basename = Path(path_part.strip()).stem
                     if not line:
                         continue
-                normalized = text_normalize(line) if args.lang == "vi" else line
+                should_normalize = args.lang == "vi" and getattr(args, "text_normalize", False)
+                normalized = text_normalize(line) if should_normalize else line
                 if normalized:
                     item = {"text": normalized, "basename": basename}
                     if vector_paths is not None:
