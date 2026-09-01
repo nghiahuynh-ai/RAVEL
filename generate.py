@@ -3,6 +3,7 @@ import argparse
 import datetime as dt
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ import torch
 from tqdm.auto import tqdm
 
 # MoMoVoice imports
+from scripts.eval_filelist import build_output_names, metadata_dataset_name
 from momovoice.cli import load_speaker_vector, load_style_vector
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
@@ -85,13 +87,8 @@ def generation_output_dir(
 
 def metadata_output_dir(output_dir: str, text_file: str) -> Path:
     """Return the dataset/split directory for a metadata-conditioned batch."""
-    filelist_path = Path(text_file)
-    parent_name = filelist_path.parent.name
-    dataset_name = parent_name.removesuffix("-filelists")
-    if not dataset_name:
-        dataset_name = parent_name
-    split_name = filelist_path.stem
-    return Path(output_dir) / f"{dataset_name}-{split_name}"
+    split_name = Path(text_file).stem
+    return Path(output_dir) / f"{metadata_dataset_name(text_file)}-{split_name}"
 
 
 def output_vector_index(vector_path: str | None, vector_name: str) -> int:
@@ -196,13 +193,14 @@ def load_texts(args) -> list[dict]:
         text_path = Path(args.text_file)
         if not text_path.is_file():
             raise FileNotFoundError(f"Text file not found: {text_path}")
+        output_names = build_output_names(text_path)
         with text_path.open("r", encoding="utf-8") as f:
             texts = []
             for line_number, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
-                basename = None
+                basename = output_names.get(line_number)
                 vector_paths = None
                 fields = [field.strip() for field in line.split("|")]
                 if len(fields) == 4:
@@ -212,16 +210,13 @@ def load_texts(args) -> list[dict]:
                             f"Invalid metadata at {text_path}:{line_number}. "
                             "Expected audio_path|speaker.npy|style.npy|text."
                         )
-                    basename = Path(audio_path).stem
                     vector_paths = {
                         "speaker_vector_path": speaker_vector_path,
                         "style_vector_path": style_vector_path,
                     }
                 elif "|" in line:
-                    path_part, line = line.rsplit("|", 1)
+                    _, line = line.rsplit("|", 1)
                     line = line.strip()
-                    if path_part.strip():
-                        basename = Path(path_part.strip()).stem
                     if not line:
                         continue
                 should_normalize = args.lang == "vi" and getattr(args, "text_normalize", False)
@@ -312,11 +307,27 @@ def to_waveform(mel, vocoder):
 
 
 def save_to_folder(filename: str, output: dict, folder: str, sample_rate: int, save_mel: bool = False):
-    folder_path = Path(folder)
-    folder_path.mkdir(exist_ok=True, parents=True)
+    target = Path(folder) / filename
+    target.parent.mkdir(exist_ok=True, parents=True)
     if save_mel:
-        np.save(folder_path / f"{filename}", output["mel"].cpu().numpy())
-    sf.write(folder_path / f"{filename}.wav", output["waveform"], sample_rate, "PCM_24")
+        np.save(target, output["mel"].cpu().numpy())
+    sf.write(target.parent / f"{target.name}.wav", output["waveform"], sample_rate, "PCM_24")
+
+
+def warn_duplicate_output_names(texts: list[dict]) -> None:
+    """Warn when several rows would be written to the same generated file."""
+    counts = Counter(item["basename"] for item in texts if item.get("basename"))
+    duplicates = {name: count for name, count in counts.items() if count > 1}
+    if not duplicates:
+        return
+    rows = sum(duplicates.values())
+    examples = ", ".join(sorted(duplicates)[:3])
+    print(
+        f"WARNING: {rows} rows share {len(duplicates)} output names, so "
+        f"{rows - len(duplicates)} generated clips will be overwritten. "
+        f"Examples: {examples}",
+        file=sys.stderr,
+    )
 
 
 def main():
@@ -329,6 +340,7 @@ def main():
             torch.cuda.manual_seed_all(args.seed)
 
     texts = load_texts(args)
+    warn_duplicate_output_names(texts)
     model = load_momovoice_model(
         args.momovoice_checkpoint,
         device=device,
