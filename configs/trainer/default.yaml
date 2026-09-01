@@ -5,12 +5,14 @@ default_root_dir: ${paths.output_dir}
 max_epochs: -1
 
 accelerator: gpu
-devices: [1]
+devices: [0]
 
 # mixed precision for extra speed-up
 precision: 16-mixed
 
 # perform a validation loop every N training epochs
+# Run validation during a long epoch, every 5,000 optimizer steps.
+val_check_interval: 100000
 check_val_every_n_epoch: 1
 
 # set True to to ensure deterministic results
