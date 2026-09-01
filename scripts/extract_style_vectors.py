@@ -29,7 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.vector_extraction import pending_entries, save_vector
+from scripts.vector_extraction import add_common_arguments, extract_vectors, peek, pending_entries, resolve_device
 
 
 def load_clsp_model(model_id, device):
@@ -70,76 +70,45 @@ def load_audio(audio_path, sample_rate):
     return waveform.squeeze(0)
 
 
-def batches(items, batch_size):
-    """Yield consecutive batches without materialising a second copy of ``items``."""
-    for start in range(0, len(items), batch_size):
-        yield items[start : start + batch_size]
-
-
-def positive_int(value):
-    value = int(value)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return value
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--filelist", required=True, help="Metadata: audio|speaker.npy|style.npy|text")
     parser.add_argument("--model-id", default="yfyeung/CLSP", help="Hugging Face model ID or local CLSP model path.")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument(
-        "--batch-size",
-        type=positive_int,
-        default=1,
-        help="Number of audio files to embed per model call (default: 1).",
-    )
-    output_policy = parser.add_mutually_exclusive_group()
-    output_policy.add_argument(
-        "--skip-existing",
-        dest="overwrite",
-        action="store_false",
-        help="Skip existing style-vector files (default).",
-    )
-    output_policy.add_argument(
-        "--overwrite",
-        dest="overwrite",
-        action="store_true",
-        help="Replace existing style-vector files.",
-    )
-    parser.set_defaults(overwrite=False)
+    add_common_arguments(parser, "style")
     args = parser.parse_args()
 
-    device = torch.device(args.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available.")
+    device = resolve_device(args.device)
 
-    entries = pending_entries(args.filelist, vector_field=2, overwrite=args.overwrite)
-    if not entries:
-        print("All style-vector files already exist.")
+    first, entries = peek(
+        pending_entries(args.filelist, vector_field=2, overwrite=args.overwrite, shard=args.shard)
+    )
+    if first is None:
+        print("All style-vector files already exist." if args.shard == (0, 1)
+              else f"All style-vector files for shard {args.shard[0]}/{args.shard[1]} already exist.")
         return
 
     model = load_clsp_model(args.model_id, device)
+
+    def embed(audio_samples):
+        audio_lens = torch.tensor([audio.shape[-1] for audio in audio_samples], device=device)
+        audio = pad_sequence(audio_samples, batch_first=True).to(device)
+        # freeze_audio_encoder skips the encoder's torch.set_grad_enabled(True), which
+        # would otherwise try to save inference-mode tensors for backward.
+        audio_embedding, _, _ = model(audio=audio, audio_lens=audio_lens, freeze_audio_encoder=True)
+        return audio_embedding
+
     with torch.inference_mode():
-        for batch in tqdm(
-            batches(entries, args.batch_size),
-            total=(len(entries) + args.batch_size - 1) // args.batch_size,
-            desc="Extracting style vectors",
-            unit="batch",
-        ):
-            audio_samples = [load_audio(audio_path, 16000) for audio_path, *_ in batch]
-            audio_lens = torch.tensor([audio.shape[-1] for audio in audio_samples], device=device)
-            audio = pad_sequence(audio_samples, batch_first=True).to(device)
-            # freeze_audio_encoder skips the encoder's torch.set_grad_enabled(True), which
-            # would otherwise try to save inference-mode tensors for backward.
-            audio_embedding, _, _ = model(audio=audio, audio_lens=audio_lens, freeze_audio_encoder=True)
-            if audio_embedding.ndim != 2 or audio_embedding.shape[0] != len(batch):
-                raise ValueError(
-                    "CLSP must return one two-dimensional embedding tensor per input batch; "
-                    f"got {tuple(audio_embedding.shape)} for a batch of {len(batch)} files."
-                )
-            for vector, (_, _, style_vector_path, _) in zip(audio_embedding, batch):
-                save_vector(vector.float().cpu().numpy(), style_vector_path)
+        skipped = extract_vectors(
+            entries,
+            lambda audio_path: load_audio(audio_path, 16000),
+            embed,
+            vector_field=2,
+            description="Extracting style vectors",
+            model_name="CLSP",
+            batch_size=args.batch_size,
+        )
+
+    if skipped:
+        print(f"Skipped {skipped} file(s) whose audio could not be read; re-run to pick them up.")
 
 
 if __name__ == "__main__":

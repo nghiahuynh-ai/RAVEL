@@ -1,13 +1,17 @@
+import os
 from pathlib import Path
 
 import numpy as np
 import torch
 
 
-def parse_filelist(filelist_path, split_char="|"):
-    """Read ``audio_path|speaker_emb_path|style_emb_path|text`` metadata."""
+def iter_filelist(filelist_path, split_char="|"):
+    """Yield ``audio_path|speaker_emb_path|style_emb_path|text`` entries one at a time.
+
+    Streaming keeps callers off the multi-gigabyte filelists these corpora ship; the
+    validation below is identical to what ``parse_filelist`` has always applied.
+    """
     with open(filelist_path, encoding="utf-8") as f:
-        entries = []
         for line_number, line in enumerate(f, start=1):
             line = line.strip()
             if not line:
@@ -19,12 +23,18 @@ def parse_filelist(filelist_path, split_char="|"):
                     "Expected audio_path|speaker_emb_path.npy|style_emb_path.npy|text."
                 )
             for name, path in (("speaker embedding", fields[1]), ("style embedding", fields[2])):
-                if Path(path).suffix.lower() != ".npy":
+                # splitext matches Path.suffix here but skips building a Path per line;
+                # these filelists reach millions of entries.
+                if os.path.splitext(path)[1].lower() != ".npy":
                     raise ValueError(
                         f"Invalid {name} path at {filelist_path}:{line_number}. Expected a .npy file."
                     )
-            entries.append(fields)
-    return entries
+            yield fields
+
+
+def parse_filelist(filelist_path, split_char="|"):
+    """Read ``audio_path|speaker_emb_path|style_emb_path|text`` metadata."""
+    return list(iter_filelist(filelist_path, split_char))
 
 
 def load_embedding_vector(embedding_path, name):

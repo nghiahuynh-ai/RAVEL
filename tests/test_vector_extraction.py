@@ -1,4 +1,6 @@
+import os
 import sys
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -18,10 +20,11 @@ def test_vector_extraction_uses_the_requested_metadata_field(tmp_path):
     filelist = tmp_path / "train.txt"
     filelist.write_text(f"audio.wav|{speaker_path}|{style_path}|text\n", encoding="utf-8")
 
-    assert pending_entries(filelist, vector_field=1) == [["audio.wav", str(speaker_path), str(style_path), "text"]]
+    entry = ["audio.wav", str(speaker_path), str(style_path), "text"]
+    assert list(pending_entries(filelist, vector_field=1)) == [entry]
     save_vector(np.array([0.1, 0.2]), speaker_path)
-    assert pending_entries(filelist, vector_field=1) == []
-    assert pending_entries(filelist, vector_field=2) == [["audio.wav", str(speaker_path), str(style_path), "text"]]
+    assert list(pending_entries(filelist, vector_field=1)) == []
+    assert list(pending_entries(filelist, vector_field=2)) == [entry]
     assert np.allclose(np.load(speaker_path), np.array([0.1, 0.2], dtype=np.float32))
 
 
@@ -184,3 +187,383 @@ def test_style_extraction_processes_filelist_in_batches(tmp_path, monkeypatch):
     assert np.allclose(np.load(output_paths[0]), [2.0, 1.0])
     assert np.allclose(np.load(output_paths[1]), [3.0, 3.0])
     assert np.allclose(np.load(output_paths[2]), [1.0, 6.0])
+
+
+def test_pending_entries_lists_each_directory_once(tmp_path, monkeypatch):
+    from scripts import vector_extraction
+
+    directory = tmp_path / "vectors"
+    directory.mkdir()
+    count = 40
+    for index in range(0, count, 2):
+        save_vector(np.array([float(index)]), directory / f"speaker-{index}.npy")
+    (directory / "speaker-1.npy").mkdir()
+
+    filelist = tmp_path / "train.txt"
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|{directory / f'speaker-{index}.npy'}|style-{index}.npy|text\n"
+            for index in range(count)
+        ),
+        encoding="utf-8",
+    )
+
+    scanned = []
+    real_scandir = os.scandir
+    monkeypatch.setattr(
+        vector_extraction.os, "scandir", lambda path: (scanned.append(str(path)), real_scandir(path))[1]
+    )
+
+    pending = list(vector_extraction.pending_entries(filelist, vector_field=1))
+
+    # Odd indices were never written, and the directory named speaker-1.npy is not a vector.
+    assert [entry[0] for entry in pending] == [f"audio-{index}.wav" for index in range(1, count, 2)]
+    assert scanned == [str(directory)], "each output directory must be listed exactly once"
+    assert len(list(vector_extraction.pending_entries(filelist, vector_field=1, overwrite=True))) == count
+
+
+def test_pending_entries_streams_without_reading_the_whole_filelist(tmp_path, monkeypatch):
+    from scripts import vector_extraction
+
+    # Entries are buffered a chunk at a time, so the tail of the file is untouched
+    # until the consumer asks for it.
+    monkeypatch.setattr(vector_extraction, "PREFETCH_ENTRIES", 2)
+
+    filelist = tmp_path / "train.txt"
+    filelist.write_text(
+        f"a.wav|{tmp_path / 'a.npy'}|{tmp_path / 'sa.npy'}|text\n"
+        f"b.wav|{tmp_path / 'b.npy'}|{tmp_path / 'sb.npy'}|text\n"
+        "this line is not valid metadata\n",
+        encoding="utf-8",
+    )
+
+    entries = vector_extraction.pending_entries(filelist, vector_field=1)
+    assert next(entries)[0] == "a.wav"
+    assert next(entries)[0] == "b.wav"
+    with pytest.raises(ValueError, match="Invalid metadata"):
+        next(entries)
+
+
+def test_pending_entries_handles_missing_directories_and_relative_paths(tmp_path, monkeypatch):
+    from scripts import vector_extraction
+
+    monkeypatch.chdir(tmp_path)
+    save_vector(np.array([0.1]), tmp_path / "here.npy")
+    filelist = tmp_path / "train.txt"
+    filelist.write_text(
+        f"a.wav|here.npy|style.npy|text\n"
+        f"b.wav|{tmp_path / 'absent' / 'gone.npy'}|style.npy|text\n",
+        encoding="utf-8",
+    )
+
+    pending = vector_extraction.pending_entries(filelist, vector_field=1)
+    assert [entry[0] for entry in pending] == ["b.wav"]
+
+
+def test_speaker_extraction_skips_audio_that_disappeared(tmp_path, monkeypatch, capsys):
+    torch = pytest.importorskip("torch")
+    from scripts import extract_speaker_vectors
+
+    filelist = tmp_path / "train.txt"
+    output_paths = [tmp_path / f"speaker-{index}.npy" for index in range(3)]
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|{output_path}|style-{index}.npy|text\n"
+            for index, output_path in enumerate(output_paths)
+        ),
+        encoding="utf-8",
+    )
+    checkpoint = tmp_path / "checkpoint.pth"
+    config = tmp_path / "train.yaml"
+    checkpoint.touch()
+    config.touch()
+
+    # audio-1 was converted to .flac mid-run; audio-2 is caught half-written.
+    samples = {"audio-0.wav": torch.tensor([1.0, 2.0])}
+    errors = {
+        "audio-1.wav": FileNotFoundError("audio-1.wav"),
+        "audio-2.wav": RuntimeError("Error opening 'audio-2.wav': File contains data in an unknown format."),
+    }
+
+    def load_audio(audio_path, *_):
+        if audio_path in samples:
+            return samples[audio_path]
+        # Neither the .wav nor its .flac sibling is there.
+        raise errors.get(audio_path, FileNotFoundError(audio_path))
+
+    monkeypatch.setattr(
+        extract_speaker_vectors,
+        "load_speaker_model",
+        lambda *args: (lambda audio: torch.stack((audio.sum(dim=1), audio[:, 0]), dim=1), 16000, None),
+    )
+    monkeypatch.setattr(extract_speaker_vectors, "load_audio", load_audio)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_speaker_vectors.py",
+            "--filelist", str(filelist),
+            "--repository-path", str(tmp_path),
+            "--checkpoint", str(checkpoint),
+            "--config", str(config),
+            "--device", "cpu",
+            "--batch-size", "2",
+        ],
+    )
+
+    extract_speaker_vectors.main()
+
+    assert np.allclose(np.load(output_paths[0]), [3.0, 1.0])
+    assert not output_paths[1].exists()
+    assert not output_paths[2].exists()
+    output = capsys.readouterr().out + capsys.readouterr().err
+    assert "Skipped 2 file(s)" in output
+
+
+def test_style_extraction_skips_audio_that_disappeared(tmp_path, monkeypatch, capsys):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchaudio")
+    from scripts import extract_style_vectors
+
+    filelist = tmp_path / "train.txt"
+    output_paths = [tmp_path / f"style-{index}.npy" for index in range(2)]
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|speaker-{index}.npy|{output_path}|text\n"
+            for index, output_path in enumerate(output_paths)
+        ),
+        encoding="utf-8",
+    )
+
+    def load_audio(audio_path, *_):
+        # audio-0 is gone in both formats; audio-1 survives only as .flac.
+        if audio_path.startswith("audio-0"):
+            raise FileNotFoundError(audio_path)
+        if audio_path.endswith(".wav"):
+            raise RuntimeError(f"Error opening '{audio_path}': System error.")
+        return torch.tensor([6.0])
+
+    monkeypatch.setattr(
+        extract_style_vectors,
+        "load_clsp_model",
+        lambda *args: (
+            lambda *, audio, audio_lens, freeze_audio_encoder: (
+                torch.stack((audio_lens.float(), audio[:, 0]), dim=1),
+                None,
+                None,
+            )
+        ),
+    )
+    monkeypatch.setattr(extract_style_vectors, "load_audio", load_audio)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["extract_style_vectors.py", "--filelist", str(filelist), "--device", "cpu", "--batch-size", "2"],
+    )
+
+    extract_style_vectors.main()
+
+    assert not output_paths[0].exists()
+    assert np.allclose(np.load(output_paths[1]), [1.0, 6.0])
+    assert "Skipped 1 file(s)" in capsys.readouterr().out
+
+
+def test_readable_audio_falls_back_to_the_flac_sibling(tmp_path):
+    from scripts.vector_extraction import readable_audio
+
+    attempted = []
+
+    def load(audio_path):
+        attempted.append(audio_path)
+        if audio_path.endswith(".wav"):
+            raise RuntimeError(f"Error opening '{audio_path}': System error.")
+        return audio_path
+
+    batch = [[f"/corpus/shard/clip-{index}.wav", "s.npy", "t.npy", "text"] for index in range(3)]
+    entries, audio, unreadable = readable_audio(batch, load)
+
+    assert entries == batch
+    assert audio == [f"/corpus/shard/clip-{index}.flac" for index in range(3)]
+    assert unreadable == []
+    # The filelist's own path leads once; after that the directory is known to be flac.
+    assert attempted == [
+        "/corpus/shard/clip-0.wav",
+        "/corpus/shard/clip-0.flac",
+        "/corpus/shard/clip-1.flac",
+        "/corpus/shard/clip-2.flac",
+    ]
+
+
+def test_readable_audio_memo_is_per_directory_and_spans_batches(tmp_path):
+    from scripts.vector_extraction import readable_audio
+
+    attempted = []
+
+    def load(audio_path):
+        attempted.append(audio_path)
+        if audio_path.endswith(".wav"):
+            raise FileNotFoundError(audio_path)
+        return audio_path
+
+    preferred = {}
+    readable_audio([["/a/one.wav", "s.npy", "t.npy", "x"]], load, preferred)
+    attempted.clear()
+    # Same directory in a later batch: no failed .wav open. A new directory pays one.
+    readable_audio([["/a/two.wav", "s.npy", "t.npy", "x"], ["/b/one.wav", "s.npy", "t.npy", "x"]], load, preferred)
+
+    assert attempted == ["/a/two.flac", "/b/one.wav", "/b/one.flac"]
+    assert preferred == {"/a": ".flac", "/b": ".flac"}
+
+
+def test_readable_audio_reports_the_filelist_path_when_both_fail(tmp_path):
+    from scripts.vector_extraction import audio_candidates, readable_audio
+
+    def load(audio_path):
+        raise FileNotFoundError(f"missing {audio_path}")
+
+    batch = [["/corpus/shard/clip.wav", "s.npy", "t.npy", "text"]]
+    entries, audio, unreadable = readable_audio(batch, load)
+
+    assert entries == [] and audio == []
+    assert unreadable[0][0] == "/corpus/shard/clip.wav"
+    assert "clip.wav" in str(unreadable[0][1])
+    # An entry that already names a .flac has nothing to fall back to.
+    assert audio_candidates("/corpus/shard/clip.flac") == ("/corpus/shard/clip.flac",)
+
+
+def test_prefetch_computes_ahead_but_preserves_order():
+    from scripts.vector_extraction import prefetch
+
+    started, order = [], []
+    lock = __import__("threading").Lock()
+
+    def transform(item):
+        with lock:
+            started.append(item)
+        return item * 10
+
+    results = []
+    for value in prefetch(range(6), transform, depth=2):
+        results.append(value)
+        # Later items are already in flight while this one is being consumed.
+        order.append(len(started))
+
+    assert results == [0, 10, 20, 30, 40, 50]
+    assert order[0] >= 2, "prefetch must run ahead of the consumer"
+
+
+def test_drain_reraises_write_failures():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.vector_extraction import drain
+
+    def boom():
+        raise OSError("disk went away")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = deque([pool.submit(boom)])
+        with pytest.raises(OSError, match="disk went away"):
+            drain(futures)
+
+
+def test_save_vector_creates_each_directory_once(tmp_path, monkeypatch):
+    from scripts import vector_extraction
+
+    made = []
+    real_mkdir = Path.mkdir
+
+    def counting(self, *args, **kwargs):
+        made.append(str(self))
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", counting)
+
+    created = set()
+    for index in range(5):
+        vector_extraction.save_vector(np.array([float(index)]), tmp_path / "out" / f"v{index}.npy", created)
+    vector_extraction.save_vector(np.array([9.0]), tmp_path / "other" / "v.npy", created)
+
+    assert made == [str(tmp_path / "out"), str(tmp_path / "other")]
+    assert np.allclose(np.load(tmp_path / "out" / "v3.npy"), [3.0])
+    # No temporary files survive a successful write.
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [f"v{i}.npy" for i in range(5)]
+
+
+def test_readable_audio_parallel_loading_preserves_order():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scripts.vector_extraction import readable_audio
+
+    def load(audio_path):
+        if audio_path.endswith(".wav"):
+            raise FileNotFoundError(audio_path)
+        return audio_path
+
+    batch = [[f"/d/clip-{i}.wav", "s.npy", "t.npy", "x"] for i in range(12)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        entries, audio, unreadable = readable_audio(batch, load, {}, pool)
+
+    assert unreadable == []
+    assert entries == batch
+    assert audio == [f"/d/clip-{i}.flac" for i in range(12)]
+
+
+def test_shards_are_disjoint_and_cover_the_filelist(tmp_path):
+    import argparse as _argparse
+
+    from scripts.vector_extraction import pending_entries, shard_argument
+
+    filelist = tmp_path / "train.txt"
+    count = 50
+    filelist.write_text(
+        "".join(
+            f"audio-{i}.wav|{tmp_path / f'spk-{i}.npy'}|{tmp_path / f'sty-{i}.npy'}|text\n" for i in range(count)
+        ),
+        encoding="utf-8",
+    )
+
+    whole = [e[0] for e in pending_entries(filelist, vector_field=1)]
+    shards = [[e[0] for e in pending_entries(filelist, vector_field=1, shard=(i, 4))] for i in range(4)]
+
+    assert sorted(sum(shards, [])) == sorted(whole)
+    assert sum(len(s) for s in shards) == count, "shards must not overlap"
+    assert all(shards), "every shard gets work"
+
+    # A shard's membership depends only on line position, so finishing work elsewhere
+    # never moves an entry between shards.
+    save_vector(np.array([1.0]), tmp_path / "spk-0.npy")
+    assert [e[0] for e in pending_entries(filelist, vector_field=1, shard=(1, 4))] == shards[1]
+
+    assert shard_argument("2/8") == (2, 8)
+    for bad in ("3", "4/4", "-1/4", "a/4", "1/0"):
+        with pytest.raises(_argparse.ArgumentTypeError):
+            shard_argument(bad)
+
+
+def test_extractors_stay_on_the_shared_pipeline():
+    """Both extractors must route through extract_vectors rather than each growing a copy."""
+    import inspect
+
+    from scripts import extract_speaker_vectors, extract_style_vectors
+
+    for module in (extract_speaker_vectors, extract_style_vectors):
+        source = inspect.getsource(module)
+        name = module.__name__
+        assert "extract_vectors(" in source, f"{name} must use the shared pipeline"
+        assert "add_common_arguments(" in source, f"{name} must use the shared CLI"
+        # Pipeline internals belong in one place; a copy here is how the two drifted before.
+        for leaked in ("ThreadPoolExecutor", "prefetch(", "drain(", "readable_audio(", "save_vector("):
+            assert leaked not in source, f"{name} re-implements {leaked} instead of reusing it"
+
+
+def test_common_arguments_are_identical_for_both_extractors():
+    import argparse as _argparse
+
+    from scripts.vector_extraction import add_common_arguments
+
+    def flags(noun):
+        parser = add_common_arguments(_argparse.ArgumentParser(), noun)
+        return sorted(option for action in parser._actions for option in action.option_strings)
+
+    assert flags("speaker") == flags("style")
+    assert "--shard" in flags("speaker") and "--batch-size" in flags("speaker")

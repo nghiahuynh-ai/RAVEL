@@ -16,7 +16,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.vector_extraction import pending_entries, save_vector
+from scripts.vector_extraction import add_common_arguments, extract_vectors, peek, pending_entries, resolve_device
 
 
 def add_w2v_sv_import_paths(repository_path):
@@ -81,22 +81,8 @@ def load_audio(audio_path, sample_rate, max_samples):
     return torch.from_numpy(signal)
 
 
-def batches(items, batch_size):
-    """Yield consecutive batches without materialising a second copy of ``items``."""
-    for start in range(0, len(items), batch_size):
-        yield items[start : start + batch_size]
-
-
-def positive_int(value):
-    value = int(value)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return value
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--filelist", required=True, help="Metadata: audio|speaker.npy|style.npy|text")
     parser.add_argument(
         "--repository-path",
         required=True,
@@ -107,32 +93,15 @@ def main():
         "--config",
         help="Matching training YAML. Defaults to train.yaml next to --checkpoint.",
     )
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument(
-        "--batch-size",
-        type=positive_int,
-        default=1,
-        help="Number of audio files to embed per model call (default: 1).",
-    )
-    output_policy = parser.add_mutually_exclusive_group()
-    output_policy.add_argument(
-        "--skip-existing",
-        dest="overwrite",
-        action="store_false",
-        help="Skip existing speaker-vector files (default).",
-    )
-    output_policy.add_argument(
-        "--overwrite",
-        dest="overwrite",
-        action="store_true",
-        help="Replace existing speaker-vector files.",
-    )
-    parser.set_defaults(overwrite=False)
+    add_common_arguments(parser, "speaker")
     args = parser.parse_args()
 
-    entries = pending_entries(args.filelist, vector_field=1, overwrite=args.overwrite)
-    if not entries:
-        print("All speaker-vector files already exist.")
+    first, entries = peek(
+        pending_entries(args.filelist, vector_field=1, overwrite=args.overwrite, shard=args.shard)
+    )
+    if first is None:
+        print("All speaker-vector files already exist." if args.shard == (0, 1)
+              else f"All speaker-vector files for shard {args.shard[0]}/{args.shard[1]} already exist.")
         return
 
     checkpoint_path = Path(args.checkpoint).expanduser().resolve()
@@ -142,35 +111,32 @@ def main():
     if not config_path.is_file():
         raise FileNotFoundError(f"Speaker-model config not found: {config_path}")
 
-    device = torch.device(args.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is not available.")
-
+    device = resolve_device(args.device)
     model, sample_rate, max_samples = load_speaker_model(
         args.repository_path,
         checkpoint_path,
         config_path,
         device,
     )
+
+    def embed(audio_samples):
+        # The model runs its own feature extraction on CPU, so handing it a device
+        # tensor makes it copy back: 474 ms/batch of 8 against 280 ms for CPU input.
+        return model(pad_sequence(audio_samples, batch_first=True))
+
     with torch.inference_mode():
-        for batch in tqdm(
-            batches(entries, args.batch_size),
-            total=(len(entries) + args.batch_size - 1) // args.batch_size,
-            desc="Extracting speaker vectors",
-            unit="batch",
-        ):
-            audio = pad_sequence(
-                [load_audio(audio_path, sample_rate, max_samples) for audio_path, *_ in batch],
-                batch_first=True,
-            )
-            vectors = model(audio)
-            if vectors.ndim != 2 or vectors.shape[0] != len(batch):
-                raise ValueError(
-                    "Speaker model must return one two-dimensional embedding tensor per input batch; "
-                    f"got {tuple(vectors.shape)} for a batch of {len(batch)} files."
-                )
-            for vector, (_, speaker_vector_path, _, _) in zip(vectors, batch):
-                save_vector(vector.float().cpu().numpy(), speaker_vector_path)
+        skipped = extract_vectors(
+            entries,
+            lambda audio_path: load_audio(audio_path, sample_rate, max_samples),
+            embed,
+            vector_field=1,
+            description="Extracting speaker vectors",
+            model_name="Speaker model",
+            batch_size=args.batch_size,
+        )
+
+    if skipped:
+        print(f"Skipped {skipped} file(s) whose audio could not be read; re-run to pick them up.")
 
 
 if __name__ == "__main__":
