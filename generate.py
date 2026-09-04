@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import datetime as dt
+import gc
 import re
 import sys
 from collections import Counter
@@ -153,6 +154,11 @@ def parse_args():
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
+    parser.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip any item whose output WAV already exists in the run directory instead of regenerating it.",
+    )
     args = parser.parse_args()
 
     args.sample_rate = 24000
@@ -306,6 +312,54 @@ def to_waveform(mel, vocoder):
     return decode(mel, vocoder).squeeze().cpu().numpy()
 
 
+def is_cuda_oom(error: BaseException) -> bool:
+    """Return True when ``error`` is a CUDA out-of-memory failure."""
+    if isinstance(error, getattr(torch.cuda, "OutOfMemoryError", ())):
+        return True
+    return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+
+
+def synthesise_item(
+    text,
+    model,
+    vocoder,
+    target_device,
+    *,
+    n_timesteps,
+    temperature,
+    length_scale,
+    speaker_vector,
+    style_vector,
+    generation_mode,
+    lang,
+):
+    """Run synthesis and vocoding for one item on ``target_device``.
+
+    ``model`` and ``vocoder`` are moved onto ``target_device`` for the call; the
+    caller is responsible for restoring their placement afterwards. The passed
+    conditioning vectors are copied onto ``target_device`` without mutating the
+    originals, so the caller's GPU copies stay usable for later items.
+    """
+    model.to(target_device)
+    vocoder.to(target_device)
+    spk = speaker_vector.to(target_device) if speaker_vector is not None else None
+    style = style_vector.to(target_device) if style_vector is not None else None
+    output = synthesise(
+        text,
+        model,
+        device=target_device,
+        n_timesteps=n_timesteps,
+        temperature=temperature,
+        length_scale=length_scale,
+        spk_vectors=spk,
+        style_vectors=style,
+        generation_mode=generation_mode,
+        lang=lang,
+    )
+    output["waveform"] = to_waveform(output["mel"], vocoder)
+    return output
+
+
 def save_to_folder(filename: str, output: dict, folder: str, sample_rate: int, save_mel: bool = False):
     target = Path(folder) / filename
     target.parent.mkdir(exist_ok=True, parents=True)
@@ -380,32 +434,64 @@ def main():
 
     rtfs = []
     rtfs_w = []
+    skipped = 0
+    cpu_fallbacks = 0
+    synth_kwargs = dict(
+        n_timesteps=args.n_timesteps,
+        temperature=args.temperature,
+        length_scale=args.length_scale,
+        generation_mode=generation_mode,
+        lang=args.lang,
+    )
     for i, item in enumerate(tqdm(texts)):
         text = item["text"]
+        filename = item.get("basename") or str(i)
+        if args.skip_existing and (output_dir / f"{filename}.wav").is_file():
+            skipped += 1
+            continue
         if per_item_vectors[i]:
             speaker_vector = load_speaker_vector(item["speaker_vector_path"], device, model.spk_emb_dim)
             style_vector = load_style_vector(item["style_vector_path"], device, model.style_emb_dim)
-        output = synthesise(
-            text,
-            model,
-            device=device,
-            n_timesteps=args.n_timesteps,
-            temperature=args.temperature,
-            length_scale=args.length_scale,
-            spk_vectors=speaker_vector,
-            style_vectors=style_vector,
-            generation_mode=generation_mode,
-            lang=args.lang,
-        )
-        output["waveform"] = to_waveform(output["mel"], vocoder)
+
+        used_cpu_fallback = False
+        try:
+            output = synthesise_item(
+                text, model, vocoder, device,
+                speaker_vector=speaker_vector, style_vector=style_vector, **synth_kwargs,
+            )
+        except RuntimeError as error:
+            if not is_cuda_oom(error):
+                raise
+            used_cpu_fallback = True
+            cpu_fallbacks += 1
+            print(
+                f"WARNING: CUDA OOM on item {i} ({filename!r}); falling back to CPU for this item.",
+                file=sys.stderr,
+            )
+            # Release the model, vocoder and any partial allocations from the GPU,
+            # run this one item on CPU, then move back for the remaining items.
+            del error
+            model.to("cpu")
+            vocoder.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+            try:
+                output = synthesise_item(
+                    text, model, vocoder, "cpu",
+                    speaker_vector=speaker_vector, style_vector=style_vector, **synth_kwargs,
+                )
+            finally:
+                model.to(device)
+                vocoder.to(device)
+                torch.cuda.empty_cache()
 
         t = (dt.datetime.now() - output["start_t"]).total_seconds()
         rtf_w = t * args.sample_rate / (output["waveform"].shape[-1])
-        if output.get("rtf") is not None:
-            rtfs.append(output["rtf"])
-        rtfs_w.append(rtf_w)
+        if not used_cpu_fallback:
+            if output.get("rtf") is not None:
+                rtfs.append(output["rtf"])
+            rtfs_w.append(rtf_w)
 
-        filename = item.get("basename") or str(i)
         save_to_folder(
             filename,
             output,
@@ -413,10 +499,15 @@ def main():
             args.sample_rate,
         )
 
+    if args.skip_existing and skipped:
+        print(f"Skipped {skipped} item(s) with an existing output WAV.")
+    if cpu_fallbacks:
+        print(f"Ran {cpu_fallbacks} item(s) on CPU after a CUDA OOM.")
     print(f"Generator schedule steps: {args.n_timesteps}")
     if rtfs:
         print(f"Mean RTF:\t\t\t\t{np.mean(rtfs):.6f} ± {np.std(rtfs):.6f}")
-    print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(rtfs_w):.6f} ± {np.std(rtfs_w):.6f}")
+    if rtfs_w:
+        print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(rtfs_w):.6f} ± {np.std(rtfs_w):.6f}")
 
 
 if __name__ == "__main__":
