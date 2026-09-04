@@ -29,7 +29,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.vector_extraction import add_common_arguments, extract_vectors, peek, pending_entries, resolve_device
+from scripts.vector_extraction import (
+    add_common_arguments,
+    autocast_for,
+    extract_vectors,
+    peek,
+    pending_entries,
+    resolve_device,
+)
 
 
 def load_clsp_model(model_id, device):
@@ -93,7 +100,8 @@ def main():
         audio = pad_sequence(audio_samples, batch_first=True).to(device)
         # freeze_audio_encoder skips the encoder's torch.set_grad_enabled(True), which
         # would otherwise try to save inference-mode tensors for backward.
-        audio_embedding, _, _ = model(audio=audio, audio_lens=audio_lens, freeze_audio_encoder=True)
+        with autocast_for(args.precision, device):
+            audio_embedding, _, _ = model(audio=audio, audio_lens=audio_lens, freeze_audio_encoder=True)
         return audio_embedding
 
     with torch.inference_mode():

@@ -27,6 +27,12 @@ PREFETCH_ENTRIES = 16_384
 # Listings block on NFS round trips rather than the GIL, so overlap them.
 DIRECTORY_SCAN_WORKERS = 16
 
+# Batches are formed from a window this many batches long, sorted by length. A batch
+# pads to its longest member, so mixing a 3 s clip with a 30 s one makes the model
+# process ten times the audio it needs: measured 95.7% of padded samples were padding
+# in filelist order, 4.0% after sorting.
+BUCKET_BATCHES = 32
+
 # Reads and writes on this mount cost ~580 ms and ~380 ms against ~25 ms of GPU time,
 # and scale only ~1.3x with concurrency, so the win is overlapping them, not widening.
 IO_WORKERS = 8
@@ -268,6 +274,13 @@ def add_common_arguments(parser, noun):
         help="Process only slice INDEX of COUNT (e.g. 1/4). Run several shards at once: "
         "throughput scales with processes, not threads.",
     )
+    parser.add_argument(
+        "--precision",
+        choices=tuple(PRECISIONS),
+        default="fp32",
+        help="Autocast precision. bf16 measures 1.90x on CLSP but 0.88x on the speaker "
+        "model, so pass it per job rather than assuming it helps. fp16 makes CLSP emit NaN.",
+    )
     output_policy = parser.add_mutually_exclusive_group()
     output_policy.add_argument(
         "--skip-existing",
@@ -285,6 +298,18 @@ def add_common_arguments(parser, noun):
     return parser
 
 
+# Autocast precisions. bf16 measured 1.90x on CLSP at cosine 0.999995 against fp32, and
+# 0.9999 on the speaker model. fp16 is offered but CLSP's zipformer hardcodes casts to
+# float16 on autocast-guarded paths and emits NaN, which save_vector then rejects.
+PRECISIONS = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def autocast_for(precision, device):
+    """Return the autocast context for ``precision`` (disabled for fp32)."""
+    dtype = PRECISIONS[precision]
+    return torch.autocast(device.type, dtype=dtype, enabled=dtype is not None)
+
+
 def resolve_device(name):
     device = torch.device(name)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -292,7 +317,8 @@ def resolve_device(name):
     return device
 
 
-def extract_vectors(entries, load, embed, vector_field, description, model_name, batch_size):
+def extract_vectors(entries, load, embed, vector_field, description, model_name, batch_size,
+                    bucket_batches=BUCKET_BATCHES):
     """Run the read -> embed -> write pipeline over a stream of filelist entries.
 
     The two extractors differ only in how they load one clip and how they turn a batch
@@ -309,30 +335,37 @@ def extract_vectors(entries, load, embed, vector_field, description, model_name,
         ThreadPoolExecutor(max_workers=IO_WORKERS) as readers,
         ThreadPoolExecutor(max_workers=IO_WORKERS) as writers,
     ):
-        loaded = prefetch(
-            batches(entries, batch_size),
-            lambda batch: readable_audio(batch, load, preferred_suffixes, readers),
+        windows = prefetch(
+            batches(entries, batch_size * bucket_batches),
+            lambda window: readable_audio(window, load, preferred_suffixes, readers),
         )
         # The filelist streams, so tqdm reports a running count rather than a total.
-        for batch, audio_samples, unreadable in tqdm(loaded, desc=description, unit="batch"):
+        progress = tqdm(desc=description, unit="batch")
+        for window, audio_samples, unreadable in windows:
             for audio_path, error in unreadable:
                 tqdm.write(f"Skipping unreadable audio {audio_path}: {error}")
             skipped += len(unreadable)
-            if not batch:
-                continue
-            vectors = embed(audio_samples)
-            if vectors.ndim != 2 or vectors.shape[0] != len(batch):
-                raise ValueError(
-                    f"{model_name} must return one two-dimensional embedding tensor per input batch; "
-                    f"got {tuple(vectors.shape)} for a batch of {len(batch)} files."
-                )
-            for vector, entry in zip(vectors, batch):
-                writes.append(
-                    writers.submit(
-                        save_vector, vector.float().cpu().numpy(), entry[vector_field], created_directories
+            # Sort the window by length so each batch pads to near-uniform length. Only the
+            # order of processing changes; every entry still gets its own vector.
+            order = sorted(range(len(window)), key=lambda i: audio_samples[i].shape[-1])
+            for start in range(0, len(order), batch_size):
+                picked = order[start : start + batch_size]
+                batch = [window[i] for i in picked]
+                vectors = embed([audio_samples[i] for i in picked])
+                if vectors.ndim != 2 or vectors.shape[0] != len(batch):
+                    raise ValueError(
+                        f"{model_name} must return one two-dimensional embedding tensor per input batch; "
+                        f"got {tuple(vectors.shape)} for a batch of {len(batch)} files."
                     )
-                )
-            # Keep writes in flight behind the GPU, but bounded so failures surface early.
-            drain(writes, keep=IO_WORKERS * 4)
+                for vector, entry in zip(vectors, batch):
+                    writes.append(
+                        writers.submit(
+                            save_vector, vector.float().cpu().numpy(), entry[vector_field], created_directories
+                        )
+                    )
+                # Keep writes in flight behind the GPU, but bounded so failures surface early.
+                drain(writes, keep=IO_WORKERS * 4)
+                progress.update(1)
+        progress.close()
         drain(writes)
     return skipped

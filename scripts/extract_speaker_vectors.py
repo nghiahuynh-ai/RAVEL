@@ -16,7 +16,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.vector_extraction import add_common_arguments, extract_vectors, peek, pending_entries, resolve_device
+from scripts.vector_extraction import (
+    add_common_arguments,
+    autocast_for,
+    extract_vectors,
+    peek,
+    pending_entries,
+    resolve_device,
+)
 
 
 def add_w2v_sv_import_paths(repository_path):
@@ -122,7 +129,8 @@ def main():
     def embed(audio_samples):
         # The model runs its own feature extraction on CPU, so handing it a device
         # tensor makes it copy back: 474 ms/batch of 8 against 280 ms for CPU input.
-        return model(pad_sequence(audio_samples, batch_first=True))
+        with autocast_for(args.precision, device):
+            return model(pad_sequence(audio_samples, batch_first=True))
 
     with torch.inference_mode():
         skipped = extract_vectors(

@@ -130,7 +130,8 @@ def test_speaker_extraction_processes_filelist_in_batches(tmp_path, monkeypatch)
 
     extract_speaker_vectors.main()
 
-    assert model.batch_shapes == [(2, 3), (1, 1)]
+    # Bucketed by length: the 1- and 2-sample clips share a batch, the 3-sample one follows.
+    assert model.batch_shapes == [(2, 2), (1, 3)]
     assert np.allclose(np.load(output_paths[0]), [3.0, 1.0])
     assert np.allclose(np.load(output_paths[1]), [12.0, 3.0])
     assert np.allclose(np.load(output_paths[2]), [6.0, 6.0])
@@ -183,7 +184,7 @@ def test_style_extraction_processes_filelist_in_batches(tmp_path, monkeypatch):
 
     extract_style_vectors.main()
 
-    assert model.calls == [((2, 3), [2, 3], True), ((1, 1), [1], True)]
+    assert model.calls == [((2, 2), [1, 2], True), ((1, 3), [3], True)]
     assert np.allclose(np.load(output_paths[0]), [2.0, 1.0])
     assert np.allclose(np.load(output_paths[1]), [3.0, 3.0])
     assert np.allclose(np.load(output_paths[2]), [1.0, 6.0])
@@ -567,3 +568,37 @@ def test_common_arguments_are_identical_for_both_extractors():
 
     assert flags("speaker") == flags("style")
     assert "--shard" in flags("speaker") and "--batch-size" in flags("speaker")
+
+
+def test_bucketing_cuts_padding_and_keeps_every_entry(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from scripts import vector_extraction
+
+    # Alternating short/long clips: the pathological case for in-order batching.
+    lengths = [10, 100] * 16
+    entries = [[f"a-{i}.wav", str(tmp_path / f"v-{i}.npy"), "s.npy", "t"] for i in range(len(lengths))]
+    audio = {f"a-{i}.wav": torch.ones(n) for i, n in enumerate(lengths)}
+
+    padded = []
+
+    def embed(samples):
+        width = max(s.shape[-1] for s in samples)
+        padded.append(width * len(samples))
+        return torch.stack([torch.tensor([s.shape[-1], 0.0]) for s in samples])
+
+    def run(bucket_batches):
+        padded.clear()
+        skipped = vector_extraction.extract_vectors(
+            iter(entries), lambda p: audio[p], embed, vector_field=1,
+            description="t", model_name="m", batch_size=4, bucket_batches=bucket_batches,
+        )
+        return skipped, sum(padded)
+
+    skipped_plain, cost_plain = run(1)      # window == one batch => no reordering
+    skipped_bucket, cost_bucket = run(8)    # window of 8 batches => sorted
+
+    assert skipped_plain == skipped_bucket == 0
+    assert cost_bucket < cost_plain / 1.5, f"bucketing should cut padded work: {cost_plain} -> {cost_bucket}"
+    # Every entry still gets its own vector, with the right length recorded.
+    for i, n in enumerate(lengths):
+        assert np.load(tmp_path / f"v-{i}.npy")[0] == n
