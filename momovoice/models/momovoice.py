@@ -264,14 +264,37 @@ class MoMoVoice(BaseLightningClass):
     def _prepare_style_vectors(self, style_vectors, batch_size, device):
         return self._prepare_vectors(style_vectors, self.style_emb_dim, "style", batch_size, device)
 
-    def _get_inference_alignment(self, logw, x_mask, length_scale):
+    def _get_inference_durations(self, logw, x_mask, length_scale):
+        """Return per-phoneme frame counts, the frame mask and the mel lengths."""
         durations = torch.ceil(torch.exp(logw) * x_mask) * length_scale
         mel_lengths = torch.clamp_min(torch.sum(durations, [1, 2]), 1).long()
         mel_max_length = mel_lengths.max()
         mel_mask = sequence_mask(mel_lengths, mel_max_length).unsqueeze(1).to(x_mask.dtype)
+        return durations.squeeze(1), mel_mask, mel_lengths
+
+    @staticmethod
+    def _alignment_path(durations, x_mask, mel_mask):
+        """Materialise the dense monotonic alignment, for callers that plot it."""
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
-        attn = generate_path(durations.squeeze(1), attn_mask.squeeze(1)).unsqueeze(1)
-        return attn, mel_mask, mel_lengths
+        return generate_path(durations, attn_mask.squeeze(1)).unsqueeze(1)
+
+    @staticmethod
+    def _expand_by_durations(durations, phoneme_features, mel_max_length):
+        """Repeat each phoneme's features over the frames it was assigned.
+
+        Identical in value to multiplying by the hard monotonic alignment, but
+        that dense path allocates text_length x mel_length per item, which for
+        long-form input dwarfs the rest of the model and is what makes a single
+        long utterance exhaust the GPU.
+        """
+        expanded = []
+        for counts, features in zip(durations.long(), phoneme_features):
+            frames = torch.repeat_interleave(features, counts, dim=-1)[..., :mel_max_length]
+            padding = mel_max_length - frames.shape[-1]
+            if padding > 0:
+                frames = torch.nn.functional.pad(frames, (0, padding))
+            expanded.append(frames)
+        return torch.stack(expanded)
 
     def _get_mas_alignment(self, phoneme_features, y, attn_mask):
         """Find the monotonic phoneme-to-mel alignment from prenet features."""
@@ -403,9 +426,10 @@ class MoMoVoice(BaseLightningClass):
         n_timesteps, 
         temperature=1.0, 
         spk_vectors=None,
-        length_scale=1.0, 
+        length_scale=1.0,
         style_vectors=None,
         generation_mode=None,
+        return_alignment=True,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -452,9 +476,9 @@ class MoMoVoice(BaseLightningClass):
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
-        attn, y_mask, y_lengths = self._get_inference_alignment(logw, x_mask, length_scale)
+        durations, y_mask, y_lengths = self._get_inference_durations(logw, x_mask, length_scale)
         y_max_length = y_lengths.max()
-        frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
+        frame_condition = self._expand_by_durations(durations, phoneme_features, int(y_max_length))
         phoneme_condition = frame_condition[:, :, :y_max_length]
         generator_outputs = self.generator(
             frame_condition,
@@ -470,10 +494,12 @@ class MoMoVoice(BaseLightningClass):
         t = (dt.datetime.now() - t).total_seconds()
         rtf = t * self.sample_rate / (generator_outputs.shape[-1] * 256)
 
+        attn = self._alignment_path(durations, x_mask, y_mask) if return_alignment else None
+
         return {
             "phoneme_condition": phoneme_condition,
             "generator_outputs": generator_outputs,
-            "attn": attn[:, :, :y_max_length],
+            "attn": attn[:, :, :y_max_length] if attn is not None else None,
             "mel": generator_outputs,
             "mel_lengths": y_lengths,
             "rtf": rtf,

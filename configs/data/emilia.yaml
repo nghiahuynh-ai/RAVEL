@@ -1,5 +1,5 @@
 _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
-name: gigaspeech
+name: emilia
 train_filelist_path: /astro/nghiahuynh/data/emilia-filelists/train-dev.txt
 valid_filelist_path: /astro/nghiahuynh/data/emilia-filelists/test.txt
 batch_size: 12

@@ -506,9 +506,14 @@ class AttnProcessor:
                 query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
                 key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
 
-        # mask. e.g. inference got a batch with different target durations, mask out the padding
+        # mask. e.g. inference got a batch with different target durations, mask out the padding.
+        # An attn_mask tensor forces SDPA off its flash/memory-efficient kernels and onto the
+        # dense math backend, which materializes a (b, heads, n, n) score tensor: quadratic in
+        # sequence length instead of the linear-memory fused kernels. Skip building it when the
+        # mask has no actual padding to apply (e.g. batch size 1, the common inference case),
+        # since an all-True mask and no mask are equivalent to SDPA.
         attn_mask = None
-        if self.attn_mask_enabled and mask is not None:
+        if self.attn_mask_enabled and mask is not None and not bool(mask.all()):
             attn_mask = mask.unsqueeze(1).unsqueeze(1)  # 'b n -> b 1 1 n'
             attn_mask = attn_mask.expand(batch_size, attn.heads, query.shape[-2], key.shape[-2])
         if causal:
@@ -601,8 +606,10 @@ class JointAttnProcessor:
         key = torch.cat([key, c_key], dim=2)
         value = torch.cat([value, c_value], dim=2)
 
-        # mask. e.g. inference got a batch with different target durations, mask out the padding
-        if mask is not None:
+        # mask. e.g. inference got a batch with different target durations, mask out the padding.
+        # Skip building attn_mask when there's no real padding: see AttnProcessor for why an
+        # all-True mask still forces SDPA off its linear-memory kernels.
+        if mask is not None and not bool(mask.all()):
             attn_mask = F.pad(mask, (0, c.shape[1]), value=True)  # no mask for c (text)
             attn_mask = attn_mask.unsqueeze(1).unsqueeze(1)  # 'b n -> b 1 1 n'
             attn_mask = attn_mask.expand(batch_size, attn.heads, query.shape[-2], key.shape[-2])

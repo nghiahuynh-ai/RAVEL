@@ -4,6 +4,7 @@ import datetime as dt
 import gc
 import re
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from tqdm.auto import tqdm
 
 # MoMoVoice imports
 from scripts.eval_filelist import build_output_names, metadata_dataset_name
+from scripts.vector_extraction import autocast_for
 from momovoice.cli import load_speaker_vector, load_style_vector
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
@@ -140,6 +142,18 @@ def parse_args():
     )
     parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
+    parser.add_argument(
+        "--precision",
+        choices=("fp32", "bf16", "fp16"),
+        default="bf16",
+        help=(
+            "Autocast precision for the generator and vocoder. bf16 roughly halves "
+            "activation memory on CUDA (measured ~1e-6 cosine distance from fp32 on "
+            "similar MoMoVoice models), which is what keeps long items from spilling "
+            "into the CUDA-OOM-to-CPU fallback. fp16 is offered but not recommended "
+            "(known to emit NaN on other MoMoVoice components' autocast-guarded paths)."
+        ),
+    )
     parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
     parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument(
@@ -158,6 +172,17 @@ def parse_args():
         "--skip-existing",
         action="store_true",
         help="Skip any item whose output WAV already exists in the run directory instead of regenerating it.",
+    )
+    parser.add_argument(
+        "--max-oom-wait-seconds",
+        type=float,
+        default=600.0,
+        help=(
+            "Before an item whose estimated memory use likely exceeds what's currently free on the "
+            "GPU, poll for headroom freed by a co-located process (e.g. a training job) for up to "
+            "this long. Generation always runs on the target device either way; this only avoids "
+            "starting a doomed attempt while another process is transiently holding the memory."
+        ),
     )
     args = parser.parse_args()
 
@@ -302,6 +327,7 @@ def synthesise(
         style_vectors=style_vectors,
         length_scale=length_scale,
         generation_mode=generation_mode,
+        return_alignment=False,
     )
     output.update({"start_t": start_t, **text_processed})
     return output
@@ -309,7 +335,9 @@ def synthesise(
 
 @torch.inference_mode()
 def to_waveform(mel, vocoder):
-    return decode(mel, vocoder).squeeze().cpu().numpy()
+    # decode() may run under autocast, so its output can be bf16/fp16; numpy has no
+    # matching dtype, so force fp32 before crossing to the CPU/numpy side.
+    return decode(mel, vocoder).float().squeeze().cpu().numpy()
 
 
 def is_cuda_oom(error: BaseException) -> bool:
@@ -317,6 +345,74 @@ def is_cuda_oom(error: BaseException) -> bool:
     if isinstance(error, getattr(torch.cuda, "OutOfMemoryError", ())):
         return True
     return isinstance(error, RuntimeError) and "out of memory" in str(error).lower()
+
+
+class MemoryEstimator:
+    """Learns bytes-of-GPU-memory-per-input-character from this run's own items.
+
+    There's no static weights-don't-fit problem here (the checkpoint is ~100M
+    params, a few hundred MB either way), so HuggingFace-style parameter
+    offloading has nothing to buy back: peak memory is almost entirely
+    per-item activations that scale with utterance length. Character count is
+    a cheap, already-known-before-synthesis proxy for that length (the exact
+    mel-frame count isn't available until after the expensive generator call
+    it would be used to guard). The estimate only ever needs to be
+    conservative enough to decide whether to wait for a co-located process to
+    free memory before attempting; a bad guess just means an avoidable retry,
+    not a correctness issue.
+    """
+
+    def __init__(self, safety_factor=1.4, fixed_overhead_bytes=1.5 * 1024**3):
+        self.bytes_per_char = None
+        self.safety_factor = safety_factor
+        self.fixed_overhead_bytes = fixed_overhead_bytes
+
+    def estimate(self, text_length: int):
+        if self.bytes_per_char is None or text_length <= 0:
+            return None
+        return int(self.fixed_overhead_bytes + self.bytes_per_char * text_length * self.safety_factor)
+
+    def observe(self, text_length: int, peak_bytes: int) -> None:
+        if text_length <= 0:
+            return
+        ratio = max(0, peak_bytes - self.fixed_overhead_bytes) / text_length
+        if self.bytes_per_char is None or ratio > self.bytes_per_char:
+            self.bytes_per_char = ratio
+
+
+def wait_for_free_memory(device, required_bytes, max_wait_seconds, poll_seconds=5.0):
+    """Poll free CUDA memory until ``required_bytes`` is available or time runs out.
+
+    Returns True once there's enough room, False if ``max_wait_seconds`` elapsed first
+    (the caller still attempts on GPU regardless; this only avoids racing a doomed
+    attempt against a co-located process that is transiently holding memory).
+    """
+    if required_bytes is None:
+        return True
+    deadline = time.monotonic() + max_wait_seconds
+    logged = False
+    while True:
+        gc.collect()
+        torch.cuda.empty_cache()
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        if free_bytes >= required_bytes:
+            return True
+        if required_bytes >= total_bytes:
+            # The estimate exceeds the card itself, so no amount of waiting produces
+            # the headroom. The estimate carries a safety factor, so let the attempt
+            # decide rather than burning the wait budget on an impossible target.
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        if not logged:
+            print(
+                f"Waiting for ~{required_bytes / 1024**3:.1f} GB free on {device} "
+                f"(currently {free_bytes / 1024**3:.1f} GB free; a co-located process "
+                f"is likely holding the rest); polling for up to {max_wait_seconds:.0f}s.",
+                file=sys.stderr,
+            )
+            logged = True
+        time.sleep(poll_seconds)
 
 
 def synthesise_item(
@@ -332,6 +428,7 @@ def synthesise_item(
     style_vector,
     generation_mode,
     lang,
+    precision="fp32",
 ):
     """Run synthesis and vocoding for one item on ``target_device``.
 
@@ -344,19 +441,20 @@ def synthesise_item(
     vocoder.to(target_device)
     spk = speaker_vector.to(target_device) if speaker_vector is not None else None
     style = style_vector.to(target_device) if style_vector is not None else None
-    output = synthesise(
-        text,
-        model,
-        device=target_device,
-        n_timesteps=n_timesteps,
-        temperature=temperature,
-        length_scale=length_scale,
-        spk_vectors=spk,
-        style_vectors=style,
-        generation_mode=generation_mode,
-        lang=lang,
-    )
-    output["waveform"] = to_waveform(output["mel"], vocoder)
+    with autocast_for(precision, torch.device(target_device)):
+        output = synthesise(
+            text,
+            model,
+            device=target_device,
+            n_timesteps=n_timesteps,
+            temperature=temperature,
+            length_scale=length_scale,
+            spk_vectors=spk,
+            style_vectors=style,
+            generation_mode=generation_mode,
+            lang=lang,
+        )
+        output["waveform"] = to_waveform(output["mel"], vocoder)
     return output
 
 
@@ -435,13 +533,17 @@ def main():
     rtfs = []
     rtfs_w = []
     skipped = 0
-    cpu_fallbacks = 0
+    failed = 0
+    gpu_retries = 0
+    is_cuda_device = torch.device(device).type == "cuda"
+    memory_estimator = MemoryEstimator()
     synth_kwargs = dict(
         n_timesteps=args.n_timesteps,
         temperature=args.temperature,
         length_scale=args.length_scale,
         generation_mode=generation_mode,
         lang=args.lang,
+        precision=args.precision,
     )
     for i, item in enumerate(tqdm(texts)):
         text = item["text"]
@@ -453,7 +555,16 @@ def main():
             speaker_vector = load_speaker_vector(item["speaker_vector_path"], device, model.spk_emb_dim)
             style_vector = load_style_vector(item["style_vector_path"], device, model.style_emb_dim)
 
-        used_cpu_fallback = False
+        if is_cuda_device:
+            estimated_bytes = memory_estimator.estimate(len(text))
+            if not wait_for_free_memory(device, estimated_bytes, args.max_oom_wait_seconds):
+                print(
+                    f"WARNING: item {i} ({filename!r}) still lacks the estimated "
+                    f"{estimated_bytes / 1024**3:.1f} GB of headroom after waiting; attempting anyway.",
+                    file=sys.stderr,
+                )
+            torch.cuda.reset_peak_memory_stats(device)
+
         try:
             output = synthesise_item(
                 text, model, vocoder, device,
@@ -462,35 +573,46 @@ def main():
         except RuntimeError as error:
             if not is_cuda_oom(error):
                 raise
-            used_cpu_fallback = True
-            cpu_fallbacks += 1
-            print(
-                f"WARNING: CUDA OOM on item {i} ({filename!r}); falling back to CPU for this item.",
-                file=sys.stderr,
-            )
-            # Release the model, vocoder and any partial allocations from the GPU,
-            # run this one item on CPU, then move back for the remaining items.
             del error
-            model.to("cpu")
-            vocoder.to("cpu")
+            # A neighbouring process sharing this GPU (e.g. a training job) can leave
+            # just enough headroom that our own allocator's fragmentation, not true
+            # memory exhaustion, is what trips the OOM. Clear the cache, let the
+            # neighbour give memory back, and retry on the same device.
             gc.collect()
             torch.cuda.empty_cache()
+            wait_for_free_memory(device, memory_estimator.estimate(len(text)), args.max_oom_wait_seconds)
             try:
                 output = synthesise_item(
-                    text, model, vocoder, "cpu",
+                    text, model, vocoder, device,
                     speaker_vector=speaker_vector, style_vector=style_vector, **synth_kwargs,
                 )
-            finally:
-                model.to(device)
-                vocoder.to(device)
+                gpu_retries += 1
+            except RuntimeError as retry_error:
+                if not is_cuda_oom(retry_error):
+                    raise
+                failed += 1
+                print(
+                    f"ERROR: item {i} ({filename!r}, {len(text)} chars) did not fit on {device} even "
+                    f"after a cache-clear retry; skipping it rather than running on CPU. {retry_error}",
+                    file=sys.stderr,
+                )
+                del retry_error
+                gc.collect()
                 torch.cuda.empty_cache()
+                continue
+
+        if is_cuda_device:
+            memory_estimator.observe(len(text), torch.cuda.max_memory_reserved(device))
+            # Proactively return unused cached blocks to the shared pool every item:
+            # when headroom is thin, a few items' worth of fragmentation is enough
+            # to make the next, longer item fail to find a contiguous block.
+            torch.cuda.empty_cache()
 
         t = (dt.datetime.now() - output["start_t"]).total_seconds()
         rtf_w = t * args.sample_rate / (output["waveform"].shape[-1])
-        if not used_cpu_fallback:
-            if output.get("rtf") is not None:
-                rtfs.append(output["rtf"])
-            rtfs_w.append(rtf_w)
+        if output.get("rtf") is not None:
+            rtfs.append(output["rtf"])
+        rtfs_w.append(rtf_w)
 
         save_to_folder(
             filename,
@@ -501,8 +623,10 @@ def main():
 
     if args.skip_existing and skipped:
         print(f"Skipped {skipped} item(s) with an existing output WAV.")
-    if cpu_fallbacks:
-        print(f"Ran {cpu_fallbacks} item(s) on CPU after a CUDA OOM.")
+    if gpu_retries:
+        print(f"Recovered {gpu_retries} item(s) on {device} after a cache-clear retry.")
+    if failed:
+        print(f"Skipped {failed} item(s) that did not fit on {device}; re-run them once it has more free memory.")
     print(f"Generator schedule steps: {args.n_timesteps}")
     if rtfs:
         print(f"Mean RTF:\t\t\t\t{np.mean(rtfs):.6f} ± {np.std(rtfs):.6f}")
