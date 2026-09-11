@@ -1,6 +1,10 @@
+import datetime as dt
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+
+import numpy as np
+import torch
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -56,3 +60,88 @@ def test_english_text_files_do_not_use_the_vietnamese_normalizer(tmp_path, monke
     monkeypatch.setattr(generate, "text_normalize", lambda _: (_ for _ in ()).throw(AssertionError("unexpected")))
 
     assert generate.load_texts(args) == [{"text": "Dr. Smith has two apples.", "basename": "item"}]
+
+
+def test_process_texts_pads_rows_to_the_longest_sequence(monkeypatch):
+    monkeypatch.setattr(
+        generate,
+        "text_to_sequence",
+        lambda text, lang, cleaner_names: ([1] * len(text), "ignored"),
+    )
+
+    batch = generate.process_texts(["abc", "a"], device="cpu", lang="en")
+
+    # intersperse() puts a blank between phonemes and at both ends: 2n + 1.
+    assert batch["x"].shape == (2, 7)
+    assert batch["x_lengths"].tolist() == [7, 3]
+    assert batch["x"][1, 3:].tolist() == [0, 0, 0, 0]
+    assert batch["x_orig"] == ["abc", "a"]
+
+
+def test_build_batches_groups_similar_lengths_without_losing_items():
+    items = [{"text": "x" * length, "index": index} for index, length in enumerate([50, 1, 40, 2, 30, 3])]
+
+    batches = generate.build_batches(items, batch_size=2)
+
+    assert [[item["index"] for item in batch] for batch in batches] == [[1, 3], [5, 4], [2, 0]]
+    assert generate.build_batches(items, batch_size=2, length_bucketing=False) == [
+        items[0:2], items[2:4], items[4:6],
+    ]
+    assert generate.build_batches(items, batch_size=1) == [[item] for item in items]
+
+
+def test_output_filename_prefers_the_basename_over_the_position():
+    assert generate.output_filename({"basename": "clip-7", "index": 2}) == "clip-7"
+    assert generate.output_filename({"basename": None, "index": 2}) == "2"
+
+
+def test_a_batch_that_does_not_fit_is_split_instead_of_dropped(monkeypatch):
+    """An OOM means this batch was too big, not that any single item is too big."""
+    attempted = []
+
+    def fake_synthesise_batch(texts, model, vocoder, device, **kwargs):
+        attempted.append(len(texts))
+        if len(texts) > 2:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return [
+            {
+                "start_t": dt.datetime.now(),
+                "waveform": np.zeros(24000, dtype=np.float32),
+                "rtf": 0.5,
+            }
+            for _ in texts
+        ]
+
+    monkeypatch.setattr(generate, "synthesise_batch", fake_synthesise_batch)
+    batch = [{"text": "text", "index": index, "basename": None} for index in range(4)]
+    stats = {"rtfs": [], "rtfs_w": [], "gpu_retries": 0, "failed": 0, "splits": 0}
+
+    results = generate.synthesise_with_recovery(
+        batch, model=None, vocoder=None, device="cpu",
+        speaker_vector=None, style_vector=None,
+        memory_estimator=generate.MemoryEstimator(), max_oom_wait_seconds=0.0,
+        sample_rate=24000, stats=stats, synth_kwargs={},
+    )
+
+    assert [item["index"] for item, _ in results] == [0, 1, 2, 3]
+    assert attempted == [4, 2, 2]
+    assert stats["splits"] == 1
+    assert stats["failed"] == 0
+
+
+def test_a_single_item_that_never_fits_is_skipped_not_raised(monkeypatch):
+    def always_oom(texts, model, vocoder, device, **kwargs):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(generate, "synthesise_batch", always_oom)
+    stats = {"rtfs": [], "rtfs_w": [], "gpu_retries": 0, "failed": 0, "splits": 0}
+
+    results = generate.synthesise_with_recovery(
+        [{"text": "text", "index": 0, "basename": None}], model=None, vocoder=None, device="cpu",
+        speaker_vector=None, style_vector=None,
+        memory_estimator=generate.MemoryEstimator(), max_oom_wait_seconds=0.0,
+        sample_rate=24000, stats=stats, synth_kwargs={},
+    )
+
+    assert results == []
+    assert stats["failed"] == 1

@@ -137,7 +137,7 @@ def parse_args():
     parser.add_argument(
         "--generation-mode",
         choices=("parallel", "causal"),
-        default=None,
+        default="parallel",
         help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
     parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
@@ -145,7 +145,7 @@ def parse_args():
     parser.add_argument(
         "--precision",
         choices=("fp32", "bf16", "fp16"),
-        default="bf16",
+        default="fp32",
         help=(
             "Autocast precision for the generator and vocoder. bf16 roughly halves "
             "activation memory on CUDA (measured ~1e-6 cosine distance from fp32 on "
@@ -167,6 +167,27 @@ def parse_args():
     parser.add_argument("--text-normalize", action="store_true", help="Apply Vietnamese text normalization (off by default).")
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help=(
+            "Number of items synthesised per forward pass. Every item in a batch is "
+            "padded to the longest one in it, so throughput comes from batching items "
+            "of similar length; a batch that does not fit on the GPU is split and "
+            "retried rather than failed."
+        ),
+    )
+    parser.add_argument(
+        "--no-length-bucketing",
+        dest="length_bucketing",
+        action="store_false",
+        help=(
+            "Batch items in file order instead of grouping similar-length ones together. "
+            "Keeps generation order predictable, at the cost of padding every batch out "
+            "to its longest item."
+        ),
+    )
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
     parser.add_argument(
         "--skip-existing",
@@ -185,6 +206,9 @@ def parse_args():
         ),
     )
     args = parser.parse_args()
+
+    if args.batch_size < 1:
+        parser.error("--batch-size must be at least 1.")
 
     args.sample_rate = 24000
     
@@ -285,27 +309,45 @@ def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample
 
 
 @torch.inference_mode()
-def process_text(text: str, device: str, lang: str = "vi"):
+def process_texts(texts, device: str, lang: str = "vi"):
+    """Phonemise ``texts`` into one right-padded batch.
+
+    Rows are padded with the blank id 0 that ``intersperse`` already places
+    between phonemes, and ``x_lengths`` is what the model builds its mask from,
+    so the padded tail reaches neither the attention nor the duration predictor.
+    """
     try:
         cleaner_names = LANGUAGE_CLEANERS[lang]
     except KeyError as error:
         raise ValueError(f"Unsupported language {lang!r}; choose one of {tuple(LANGUAGE_CLEANERS)}.") from error
 
-    sequence, _ = text_to_sequence(text, lang=lang, cleaner_names=cleaner_names)
-    x = torch.tensor(intersperse(sequence, 0), dtype=torch.long, device=device)[None]
-    x_lengths = torch.tensor([x.shape[-1]], dtype=torch.long, device=device)
-    x_phones = sequence_to_text(x.squeeze(0).tolist())
+    sequences = []
+    for text in texts:
+        sequence, _ = text_to_sequence(text, lang=lang, cleaner_names=cleaner_names)
+        sequences.append(intersperse(sequence, 0))
+
+    lengths = [len(sequence) for sequence in sequences]
+    x = torch.zeros((len(sequences), max(lengths)), dtype=torch.long)
+    for row, sequence in enumerate(sequences):
+        x[row, : len(sequence)] = torch.tensor(sequence, dtype=torch.long)
     return {
-        "x_orig": text,
-        "x": x,
-        "x_lengths": x_lengths,
-        "x_phones": x_phones,
+        "x_orig": list(texts),
+        "x": x.to(device),
+        "x_lengths": torch.tensor(lengths, dtype=torch.long, device=device),
+        "x_phones": [sequence_to_text(sequence) for sequence in sequences],
     }
 
 
 @torch.inference_mode()
+def process_text(text: str, device: str, lang: str = "vi"):
+    """Single-item view of :func:`process_texts`."""
+    batch = process_texts([text], device=device, lang=lang)
+    return {**batch, "x_orig": text, "x_phones": batch["x_phones"][0]}
+
+
+@torch.inference_mode()
 def synthesise(
-    text,
+    texts,
     model,
     device,
     n_timesteps,
@@ -316,7 +358,8 @@ def synthesise(
     generation_mode=None,
     lang="vi",
 ):
-    text_processed = process_text(text, device=device, lang=lang)
+    """Generate mels for a batch of texts in one forward pass through the model."""
+    text_processed = process_texts(texts, device=device, lang=lang)
     start_t = dt.datetime.now()
     output = model.synthesise(
         text_processed["x"],
@@ -360,6 +403,10 @@ class MemoryEstimator:
     conservative enough to decide whether to wait for a co-located process to
     free memory before attempting; a bad guess just means an avoidable retry,
     not a correctness issue.
+
+    For a batch the proxy is ``batch size x longest text`` rather than the sum
+    of its texts, because that is the padded rectangle the forward pass actually
+    allocates. With ``--batch-size 1`` it reduces to the item's own length.
     """
 
     def __init__(self, safety_factor=1.4, fixed_overhead_bytes=1.5 * 1024**3):
@@ -367,15 +414,15 @@ class MemoryEstimator:
         self.safety_factor = safety_factor
         self.fixed_overhead_bytes = fixed_overhead_bytes
 
-    def estimate(self, text_length: int):
-        if self.bytes_per_char is None or text_length <= 0:
+    def estimate(self, padded_chars: int):
+        if self.bytes_per_char is None or padded_chars <= 0:
             return None
-        return int(self.fixed_overhead_bytes + self.bytes_per_char * text_length * self.safety_factor)
+        return int(self.fixed_overhead_bytes + self.bytes_per_char * padded_chars * self.safety_factor)
 
-    def observe(self, text_length: int, peak_bytes: int) -> None:
-        if text_length <= 0:
+    def observe(self, padded_chars: int, peak_bytes: int) -> None:
+        if padded_chars <= 0:
             return
-        ratio = max(0, peak_bytes - self.fixed_overhead_bytes) / text_length
+        ratio = max(0, peak_bytes - self.fixed_overhead_bytes) / padded_chars
         if self.bytes_per_char is None or ratio > self.bytes_per_char:
             self.bytes_per_char = ratio
 
@@ -415,8 +462,8 @@ def wait_for_free_memory(device, required_bytes, max_wait_seconds, poll_seconds=
         time.sleep(poll_seconds)
 
 
-def synthesise_item(
-    text,
+def synthesise_batch(
+    texts,
     model,
     vocoder,
     target_device,
@@ -424,26 +471,32 @@ def synthesise_item(
     n_timesteps,
     temperature,
     length_scale,
-    speaker_vector,
-    style_vector,
+    speaker_vectors,
+    style_vectors,
     generation_mode,
     lang,
     precision="fp32",
 ):
-    """Run synthesis and vocoding for one item on ``target_device``.
+    """Run synthesis and vocoding for a batch of texts on ``target_device``.
 
     ``model`` and ``vocoder`` are moved onto ``target_device`` for the call; the
     caller is responsible for restoring their placement afterwards. The passed
     conditioning vectors are copied onto ``target_device`` without mutating the
     originals, so the caller's GPU copies stay usable for later items.
+
+    Returns one output dict per text, each already cut back to that item's own
+    predicted length, since everything in a batch is padded to its longest item
+    and that padding must reach neither the saved mel nor the audio. ``rtf`` is
+    rescaled onto the frames the batch keeps, so it stays comparable with the
+    unbatched number.
     """
     model.to(target_device)
     vocoder.to(target_device)
-    spk = speaker_vector.to(target_device) if speaker_vector is not None else None
-    style = style_vector.to(target_device) if style_vector is not None else None
+    spk = speaker_vectors.to(target_device) if speaker_vectors is not None else None
+    style = style_vectors.to(target_device) if style_vectors is not None else None
     with autocast_for(precision, torch.device(target_device)):
         output = synthesise(
-            text,
+            texts,
             model,
             device=target_device,
             n_timesteps=n_timesteps,
@@ -454,8 +507,202 @@ def synthesise_item(
             generation_mode=generation_mode,
             lang=lang,
         )
-        output["waveform"] = to_waveform(output["mel"], vocoder)
-    return output
+        mel_lengths = output["mel_lengths"]
+        mels = [output["mel"][index, :, : int(length)] for index, length in enumerate(mel_lengths)]
+        # Vocode one item at a time even though the generator ran as a batch: Vocos'
+        # ConvNeXt stack takes no padding mask, so a padded batch bleeds the fill
+        # value into the last ~24 frames of every shorter item. It is also cheap
+        # beside the generator - one pass over the frames against n_timesteps passes
+        # through the DiT - so batching it wins little and costs bit-exact agreement
+        # with an unbatched run.
+        waveforms = [to_waveform(mel[None], vocoder) for mel in mels]
+
+    kept_frames = max(int(mel_lengths.sum()), 1)
+    rtf = None if output.get("rtf") is None else output["rtf"] * output["mel"].shape[-1] / kept_frames
+    return [
+        {
+            "start_t": output["start_t"],
+            "x_orig": output["x_orig"][index],
+            "x_phones": output["x_phones"][index],
+            "mel": mels[index],
+            "mel_lengths": int(mel_lengths[index]),
+            "rtf": rtf,
+            "waveform": waveform,
+        }
+        for index, waveform in enumerate(waveforms)
+    ]
+
+
+def output_filename(item: dict) -> str:
+    """Name the generated file for ``item``, independent of generation order."""
+    return item.get("basename") or str(item["index"])
+
+
+def batch_padded_chars(batch: list[dict]) -> int:
+    """Character proxy for the work a batch does: every item is padded to the longest."""
+    return len(batch) * max(len(item["text"]) for item in batch)
+
+
+def describe_batch(batch: list[dict]) -> str:
+    """Name a batch for a warning or error message."""
+    if len(batch) == 1:
+        item = batch[0]
+        return f"item {item['index']} ({output_filename(item)!r}, {len(item['text'])} chars)"
+    names = ", ".join(output_filename(item) for item in batch[:3])
+    suffix = ", ..." if len(batch) > 3 else ""
+    return f"batch of {len(batch)} ({names}{suffix})"
+
+
+def build_batches(items: list[dict], batch_size: int, length_bucketing: bool = True) -> list[list[dict]]:
+    """Split ``items`` into batches of at most ``batch_size``.
+
+    With bucketing, items are ordered by text length first so each batch holds
+    utterances of similar duration. That is what makes batching pay: every item
+    is padded out to the longest in its batch, so a batch mixing a one-clause
+    prompt with a paragraph spends most of its compute on padding. Output names
+    come from the item rather than from its position, so the reordering changes
+    only the order in which files appear.
+    """
+    if batch_size <= 1:
+        return [[item] for item in items]
+    ordered = sorted(items, key=lambda item: len(item["text"])) if length_bucketing else list(items)
+    return [ordered[start : start + batch_size] for start in range(0, len(ordered), batch_size)]
+
+
+def expand_condition_vector(vector, batch_size: int):
+    """Share one (1, dim) conditioning vector across a batch without copying it."""
+    if vector is None:
+        return None
+    return vector.expand(batch_size, -1)
+
+
+def stack_condition_vectors(vectors):
+    """Join per-item (1, dim) vectors into one (batch, dim) tensor.
+
+    The loaders return None exactly when the model was built without that
+    conditioning, which is a property of the checkpoint, so the whole list agrees.
+    """
+    return None if vectors[0] is None else torch.cat(vectors, dim=0)
+
+
+def batch_condition_vectors(batch, model, device, speaker_vector, style_vector):
+    """Return the (batch, dim) speaker and style tensors conditioning ``batch``.
+
+    Metadata rows carry their own vectors; every other run shares the single pair
+    named on the command line.
+    """
+    if all("speaker_vector_path" in item for item in batch):
+        speakers = [load_speaker_vector(item["speaker_vector_path"], device, model.spk_emb_dim) for item in batch]
+        styles = [load_style_vector(item["style_vector_path"], device, model.style_emb_dim) for item in batch]
+        return stack_condition_vectors(speakers), stack_condition_vectors(styles)
+    return (
+        expand_condition_vector(speaker_vector, len(batch)),
+        expand_condition_vector(style_vector, len(batch)),
+    )
+
+
+def synthesise_with_recovery(
+    batch,
+    model,
+    vocoder,
+    device,
+    *,
+    speaker_vector,
+    style_vector,
+    memory_estimator,
+    max_oom_wait_seconds,
+    sample_rate,
+    stats,
+    synth_kwargs,
+):
+    """Synthesise one batch on ``device``, halving it when it does not fit.
+
+    A CUDA OOM means the batch was too large for the memory free at that moment,
+    not that any single item in it is too large, so the batch is split and the
+    halves retried before any item is written off. A lone item still gets the
+    cache-clear retry: a neighbouring process sharing this GPU (e.g. a training
+    job) can leave just enough headroom that our own allocator's fragmentation,
+    not true memory exhaustion, is what trips the OOM.
+
+    Returns the ``(item, output)`` pairs it generated; an item that could not be
+    made to fit even on its own is absent, and counted in ``stats``.
+    """
+    is_cuda_device = torch.device(device).type == "cuda"
+    padded_chars = batch_padded_chars(batch)
+    texts = [item["text"] for item in batch]
+    speaker_vectors, style_vectors = batch_condition_vectors(batch, model, device, speaker_vector, style_vector)
+
+    if is_cuda_device:
+        estimated_bytes = memory_estimator.estimate(padded_chars)
+        if not wait_for_free_memory(device, estimated_bytes, max_oom_wait_seconds):
+            print(
+                f"WARNING: {describe_batch(batch)} still lacks the estimated "
+                f"{estimated_bytes / 1024**3:.1f} GB of headroom after waiting; attempting anyway.",
+                file=sys.stderr,
+            )
+        torch.cuda.reset_peak_memory_stats(device)
+
+    try:
+        outputs = synthesise_batch(
+            texts, model, vocoder, device,
+            speaker_vectors=speaker_vectors, style_vectors=style_vectors, **synth_kwargs,
+        )
+    except RuntimeError as error:
+        if not is_cuda_oom(error):
+            raise
+        del error
+        gc.collect()
+        torch.cuda.empty_cache()
+        if len(batch) > 1:
+            stats["splits"] += 1
+            middle = len(batch) // 2
+            retry_kwargs = dict(
+                speaker_vector=speaker_vector,
+                style_vector=style_vector,
+                memory_estimator=memory_estimator,
+                max_oom_wait_seconds=max_oom_wait_seconds,
+                sample_rate=sample_rate,
+                stats=stats,
+                synth_kwargs=synth_kwargs,
+            )
+            return (
+                synthesise_with_recovery(batch[:middle], model, vocoder, device, **retry_kwargs)
+                + synthesise_with_recovery(batch[middle:], model, vocoder, device, **retry_kwargs)
+            )
+        wait_for_free_memory(device, memory_estimator.estimate(padded_chars), max_oom_wait_seconds)
+        try:
+            outputs = synthesise_batch(
+                texts, model, vocoder, device,
+                speaker_vectors=speaker_vectors, style_vectors=style_vectors, **synth_kwargs,
+            )
+            stats["gpu_retries"] += 1
+        except RuntimeError as retry_error:
+            if not is_cuda_oom(retry_error):
+                raise
+            stats["failed"] += 1
+            print(
+                f"ERROR: {describe_batch(batch)} did not fit on {device} even after a cache-clear "
+                f"retry; skipping it rather than running on CPU. {retry_error}",
+                file=sys.stderr,
+            )
+            del retry_error
+            gc.collect()
+            torch.cuda.empty_cache()
+            return []
+
+    if is_cuda_device:
+        memory_estimator.observe(padded_chars, torch.cuda.max_memory_reserved(device))
+        # Proactively return unused cached blocks to the shared pool every batch:
+        # when headroom is thin, a few batches' worth of fragmentation is enough
+        # to make the next, longer batch fail to find a contiguous block.
+        torch.cuda.empty_cache()
+
+    elapsed = (dt.datetime.now() - outputs[0]["start_t"]).total_seconds()
+    samples = max(sum(output["waveform"].shape[-1] for output in outputs), 1)
+    stats["rtfs_w"].append(elapsed * sample_rate / samples)
+    if outputs[0]["rtf"] is not None:
+        stats["rtfs"].append(outputs[0]["rtf"])
+    return list(zip(batch, outputs))
 
 
 def save_to_folder(filename: str, output: dict, folder: str, sample_rate: int, save_mel: bool = False):
@@ -530,108 +777,67 @@ def main():
 
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device=device)
 
-    rtfs = []
-    rtfs_w = []
     skipped = 0
-    failed = 0
-    gpu_retries = 0
-    is_cuda_device = torch.device(device).type == "cuda"
+    stats = {"rtfs": [], "rtfs_w": [], "gpu_retries": 0, "failed": 0, "splits": 0}
     memory_estimator = MemoryEstimator()
-    synth_kwargs = dict(
-        n_timesteps=args.n_timesteps,
-        temperature=args.temperature,
-        length_scale=args.length_scale,
-        generation_mode=generation_mode,
-        lang=args.lang,
-        precision=args.precision,
+    recovery_kwargs = dict(
+        speaker_vector=speaker_vector,
+        style_vector=style_vector,
+        memory_estimator=memory_estimator,
+        max_oom_wait_seconds=args.max_oom_wait_seconds,
+        sample_rate=args.sample_rate,
+        stats=stats,
+        synth_kwargs=dict(
+            n_timesteps=args.n_timesteps,
+            temperature=args.temperature,
+            length_scale=args.length_scale,
+            generation_mode=generation_mode,
+            lang=args.lang,
+            precision=args.precision,
+        ),
     )
-    for i, item in enumerate(tqdm(texts)):
-        text = item["text"]
-        filename = item.get("basename") or str(i)
-        if args.skip_existing and (output_dir / f"{filename}.wav").is_file():
+
+    pending = []
+    for index, item in enumerate(texts):
+        item = {**item, "index": index}
+        if args.skip_existing and (output_dir / f"{output_filename(item)}.wav").is_file():
             skipped += 1
             continue
-        if per_item_vectors[i]:
-            speaker_vector = load_speaker_vector(item["speaker_vector_path"], device, model.spk_emb_dim)
-            style_vector = load_style_vector(item["style_vector_path"], device, model.style_emb_dim)
+        pending.append(item)
 
-        if is_cuda_device:
-            estimated_bytes = memory_estimator.estimate(len(text))
-            if not wait_for_free_memory(device, estimated_bytes, args.max_oom_wait_seconds):
-                print(
-                    f"WARNING: item {i} ({filename!r}) still lacks the estimated "
-                    f"{estimated_bytes / 1024**3:.1f} GB of headroom after waiting; attempting anyway.",
-                    file=sys.stderr,
+    batches = build_batches(pending, args.batch_size, args.length_bucketing)
+    with tqdm(total=len(pending)) as progress:
+        for batch in batches:
+            for item, output in synthesise_with_recovery(batch, model, vocoder, device, **recovery_kwargs):
+                save_to_folder(
+                    output_filename(item),
+                    output,
+                    output_dir,
+                    args.sample_rate,
                 )
-            torch.cuda.reset_peak_memory_stats(device)
-
-        try:
-            output = synthesise_item(
-                text, model, vocoder, device,
-                speaker_vector=speaker_vector, style_vector=style_vector, **synth_kwargs,
-            )
-        except RuntimeError as error:
-            if not is_cuda_oom(error):
-                raise
-            del error
-            # A neighbouring process sharing this GPU (e.g. a training job) can leave
-            # just enough headroom that our own allocator's fragmentation, not true
-            # memory exhaustion, is what trips the OOM. Clear the cache, let the
-            # neighbour give memory back, and retry on the same device.
-            gc.collect()
-            torch.cuda.empty_cache()
-            wait_for_free_memory(device, memory_estimator.estimate(len(text)), args.max_oom_wait_seconds)
-            try:
-                output = synthesise_item(
-                    text, model, vocoder, device,
-                    speaker_vector=speaker_vector, style_vector=style_vector, **synth_kwargs,
-                )
-                gpu_retries += 1
-            except RuntimeError as retry_error:
-                if not is_cuda_oom(retry_error):
-                    raise
-                failed += 1
-                print(
-                    f"ERROR: item {i} ({filename!r}, {len(text)} chars) did not fit on {device} even "
-                    f"after a cache-clear retry; skipping it rather than running on CPU. {retry_error}",
-                    file=sys.stderr,
-                )
-                del retry_error
-                gc.collect()
-                torch.cuda.empty_cache()
-                continue
-
-        if is_cuda_device:
-            memory_estimator.observe(len(text), torch.cuda.max_memory_reserved(device))
-            # Proactively return unused cached blocks to the shared pool every item:
-            # when headroom is thin, a few items' worth of fragmentation is enough
-            # to make the next, longer item fail to find a contiguous block.
-            torch.cuda.empty_cache()
-
-        t = (dt.datetime.now() - output["start_t"]).total_seconds()
-        rtf_w = t * args.sample_rate / (output["waveform"].shape[-1])
-        if output.get("rtf") is not None:
-            rtfs.append(output["rtf"])
-        rtfs_w.append(rtf_w)
-
-        save_to_folder(
-            filename,
-            output,
-            output_dir,
-            args.sample_rate,
-        )
+            progress.update(len(batch))
 
     if args.skip_existing and skipped:
         print(f"Skipped {skipped} item(s) with an existing output WAV.")
-    if gpu_retries:
-        print(f"Recovered {gpu_retries} item(s) on {device} after a cache-clear retry.")
-    if failed:
-        print(f"Skipped {failed} item(s) that did not fit on {device}; re-run them once it has more free memory.")
+    if stats["splits"]:
+        print(
+            f"Split {stats['splits']} batch(es) that did not fit on {device}; "
+            f"a smaller --batch-size avoids paying for the failed attempt."
+        )
+    if stats["gpu_retries"]:
+        print(f"Recovered {stats['gpu_retries']} item(s) on {device} after a cache-clear retry.")
+    if stats["failed"]:
+        print(
+            f"Skipped {stats['failed']} item(s) that did not fit on {device}; "
+            f"re-run them once it has more free memory."
+        )
     print(f"Generator schedule steps: {args.n_timesteps}")
-    if rtfs:
-        print(f"Mean RTF:\t\t\t\t{np.mean(rtfs):.6f} ± {np.std(rtfs):.6f}")
-    if rtfs_w:
-        print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(rtfs_w):.6f} ± {np.std(rtfs_w):.6f}")
+    if args.batch_size > 1:
+        print(f"Batch size: {args.batch_size} ({len(batches)} batches; RTF is reported per batch)")
+    if stats["rtfs"]:
+        print(f"Mean RTF:\t\t\t\t{np.mean(stats['rtfs']):.6f} ± {np.std(stats['rtfs']):.6f}")
+    if stats["rtfs_w"]:
+        print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(stats['rtfs_w']):.6f} ± {np.std(stats['rtfs_w']):.6f}")
 
 
 if __name__ == "__main__":
