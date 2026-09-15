@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 from collections import deque
@@ -188,6 +189,126 @@ def test_style_extraction_processes_filelist_in_batches(tmp_path, monkeypatch):
     assert np.allclose(np.load(output_paths[0]), [2.0, 1.0])
     assert np.allclose(np.load(output_paths[1]), [3.0, 3.0])
     assert np.allclose(np.load(output_paths[2]), [1.0, 6.0])
+
+
+def write_caption_metadata(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_style_extraction_embeds_metadata_captions(tmp_path, monkeypatch, capsys):
+    torch = pytest.importorskip("torch")
+    from scripts import extract_style_vectors
+
+    output_paths = [tmp_path / "styles" / "finegrained" / f"style-{index}.npy" for index in range(3)]
+    filelist = tmp_path / "test-finegrained.txt"
+    filelist.write_text(
+        "".join(
+            f"audio-{index}.wav|speaker-{index}.npy|{output_path}|transcript\n"
+            for index, output_path in enumerate(output_paths)
+        ),
+        encoding="utf-8",
+    )
+    # The metadata names its own audio path; only style_npy ties a row to the filelist.
+    # style-2 has no row, so it must be reported rather than embedded.
+    metadata = tmp_path / "test-finegrained.jsonl"
+    captions = {output_paths[0]: "a long fine-grained description", output_paths[1]: "short one"}
+    write_caption_metadata(
+        metadata,
+        [
+            {"audio": f"/elsewhere/{index}.wav", "style_npy": str(path), "caption_type": "finegrained", "caption": caption}
+            for index, (path, caption) in enumerate(reversed(captions.items()))
+        ],
+    )
+
+    calls = []
+
+    def model(*, text, freeze_text_encoder):
+        calls.append((list(text), freeze_text_encoder))
+        return None, torch.tensor([[float(len(t)), 0.0] for t in text]), None
+
+    monkeypatch.setattr(extract_style_vectors, "load_clsp_model", lambda *args: model)
+    monkeypatch.setattr(
+        extract_style_vectors, "load_audio", lambda *args: pytest.fail("text extraction must not read audio")
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_style_vectors.py",
+            "--filelist", str(filelist),
+            "--source", "text",
+            "--metadata", str(metadata),
+            "--device", "cpu",
+            "--batch-size", "2",
+        ],
+    )
+
+    extract_style_vectors.main()
+
+    # One batch of both captions, shortest first.
+    assert calls == [(["short one", "a long fine-grained description"], True)]
+    for output_path, caption in captions.items():
+        assert np.allclose(np.load(output_path), [len(caption), 0.0])
+    assert not output_paths[2].exists()
+    output = capsys.readouterr()
+    assert f"Skipping {output_paths[2]}: no caption" in output.out + output.err
+    assert "Skipped 1 entry with no caption" in output.out
+
+
+def test_style_extraction_from_text_requires_metadata(tmp_path, monkeypatch):
+    from scripts import extract_style_vectors
+
+    filelist = tmp_path / "test.txt"
+    filelist.write_text(f"a.wav|s.npy|{tmp_path / 'style.npy'}|text\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["extract_style_vectors.py", "--filelist", str(filelist), "--source", "text"])
+    with pytest.raises(SystemExit):
+        extract_style_vectors.main()
+
+
+def test_style_extraction_from_unmatched_metadata_never_loads_the_model(tmp_path, monkeypatch, capsys):
+    from scripts import extract_style_vectors
+
+    # A global filelist paired with fine-grained metadata: the style paths never meet.
+    filelist = tmp_path / "test-global.txt"
+    filelist.write_text(f"a.wav|s.npy|{tmp_path / 'global' / 'a.npy'}|text\n", encoding="utf-8")
+    metadata = tmp_path / "test-finegrained.jsonl"
+    write_caption_metadata(
+        metadata,
+        [
+            {"style_npy": str(tmp_path / "finegrained" / "a.npy"), "caption_type": "finegrained", "caption": "f"},
+            # Right path, but no caption to embed.
+            {"style_npy": str(tmp_path / "global" / "a.npy"), "caption_type": "global", "caption": ""},
+        ],
+    )
+    monkeypatch.setattr(extract_style_vectors, "load_clsp_model", lambda *args: pytest.fail("model loaded"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["extract_style_vectors.py", "--filelist", str(filelist), "--source", "text", "--metadata", str(metadata)],
+    )
+
+    extract_style_vectors.main()
+
+    assert "No pending entry has a caption" in capsys.readouterr().out
+
+
+def test_caption_metadata_rejects_conflicting_rows(tmp_path):
+    from scripts.extract_style_vectors import load_captions
+
+    metadata = tmp_path / "test.jsonl"
+    write_caption_metadata(
+        metadata,
+        [
+            {"style_npy": "/s/a.npy", "caption": "same"},
+            {"style_npy": "/s//a.npy", "caption": "same"},
+            {"style_npy": "/s/b.npy", "caption": "one"},
+        ],
+    )
+    assert load_captions(metadata) == {"/s/a.npy": "same", "/s/b.npy": "one"}
+
+    write_caption_metadata(metadata, [{"style_npy": "/s/a.npy", "caption": "one"}, {"style_npy": "/s/a.npy", "caption": "two"}])
+    with pytest.raises(ValueError, match="different caption"):
+        load_captions(metadata)
 
 
 def test_pending_entries_lists_each_directory_once(tmp_path, monkeypatch):

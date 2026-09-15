@@ -1,6 +1,8 @@
-"""Extract CLSP style vectors for a MoMoVoice filelist."""
+"""Extract CLSP style vectors for a MoMoVoice filelist, from audio or from text captions."""
 
 import argparse
+import json
+import os
 import sys
 import warnings
 from pathlib import Path
@@ -77,11 +79,50 @@ def load_audio(audio_path, sample_rate):
     return waveform.squeeze(0)
 
 
+def load_captions(metadata_path):
+    """Map each metadata row's ``style_npy`` path to its ``caption``.
+
+    A metadata file holds one kind of description (``test-global.jsonl``,
+    ``test-finegrained.jsonl``), so choosing the file chooses the caption. Rows without a
+    caption are left out, so their filelist entries are reported as missing instead of
+    being embedded from an empty string.
+    """
+    captions = {}
+    with open(metadata_path, encoding="utf-8") as metadata:
+        for line_number, line in enumerate(metadata, start=1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            style_path = row.get("style_npy")
+            caption = (row.get("caption") or "").strip()
+            if not style_path or not caption:
+                continue
+            # Two different captions for one style.npy would make its vector depend on row order.
+            if captions.setdefault(os.path.normpath(style_path), caption) != caption:
+                raise ValueError(f"{metadata_path}:{line_number} gives {style_path} a second, different caption.")
+    return captions
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-id", default="yfyeung/CLSP", help="Hugging Face model ID or local CLSP model path.")
+    parser.add_argument(
+        "--source",
+        choices=("audio", "text"),
+        default="audio",
+        help="Embed each entry's audio (default) or its text description from --metadata.",
+    )
+    parser.add_argument(
+        "--metadata",
+        type=Path,
+        help="JSONL whose rows give each clip's caption, matched to the filelist by style_npy path. "
+        "Pass the file for the description you want (e.g. test-global.jsonl or test-finegrained.jsonl). "
+        "Required with --source text.",
+    )
     add_common_arguments(parser, "style")
     args = parser.parse_args()
+    if args.source == "text" and args.metadata is None:
+        parser.error("--source text requires --metadata")
 
     device = resolve_device(args.device)
 
@@ -92,6 +133,29 @@ def main():
         print("All style-vector files already exist." if args.shard == (0, 1)
               else f"All style-vector files for shard {args.shard[0]}/{args.shard[1]} already exist.")
         return
+
+    if args.source == "text":
+        captions = load_captions(args.metadata)
+
+        def caption_for(entry):
+            return captions.get(os.path.normpath(entry[2]))
+
+        uncaptioned = 0
+
+        def captioned(entries):
+            nonlocal uncaptioned
+            for entry in entries:
+                if caption_for(entry) is None:
+                    uncaptioned += 1
+                    tqdm.write(f"Skipping {entry[2]}: no caption for it in {args.metadata}")
+                    continue
+                yield entry
+
+        # Peek again so a metadata file that matches nothing never loads the model.
+        first, entries = peek(captioned(entries))
+        if first is None:
+            print(f"No pending entry has a caption in {args.metadata}; nothing to extract.")
+            return
 
     model = load_clsp_model(args.model_id, device)
 
@@ -104,19 +168,40 @@ def main():
             audio_embedding, _, _ = model(audio=audio, audio_lens=audio_lens, freeze_audio_encoder=True)
         return audio_embedding
 
+    def embed_text(texts):
+        # CLSP tokenizes inside forward and moves the ids to its own device.
+        with autocast_for(args.precision, device):
+            _, text_embedding, _ = model(text=texts, freeze_text_encoder=True)
+        return text_embedding
+
     with torch.inference_mode():
-        skipped = extract_vectors(
-            entries,
-            lambda audio_path: load_audio(audio_path, 16000),
-            embed,
-            vector_field=2,
-            description="Extracting style vectors",
-            model_name="CLSP",
-            batch_size=args.batch_size,
-        )
+        if args.source == "text":
+            skipped = extract_vectors(
+                entries,
+                None,
+                embed_text,
+                vector_field=2,
+                description="Extracting style vectors from captions",
+                model_name="CLSP",
+                batch_size=args.batch_size,
+                read=lambda window: (window, [caption_for(entry) for entry in window], []),
+                length=len,
+            )
+        else:
+            skipped = extract_vectors(
+                entries,
+                lambda audio_path: load_audio(audio_path, 16000),
+                embed,
+                vector_field=2,
+                description="Extracting style vectors",
+                model_name="CLSP",
+                batch_size=args.batch_size,
+            )
 
     if skipped:
         print(f"Skipped {skipped} file(s) whose audio could not be read; re-run to pick them up.")
+    if args.source == "text" and uncaptioned:
+        print(f"Skipped {uncaptioned} entr{'y' if uncaptioned == 1 else 'ies'} with no caption in {args.metadata}.")
 
 
 if __name__ == "__main__":

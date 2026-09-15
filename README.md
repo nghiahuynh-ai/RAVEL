@@ -159,6 +159,17 @@ python scripts/extract_style_vectors.py \
 The speaker extractor requires a compatible checkout, checkpoint, and configuration from [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV). The style extractor obtains its CLSP model on first use. Both commands preserve existing target files unless `--overwrite` is supplied.
 Both support `--batch-size` (default `1`); lower it if the selected device runs out of memory.
 
+The style extractor embeds audio by default. To embed a text description with CLSP's text encoder instead, pass `--source text` with a JSONL metadata file; each filelist entry embeds the `caption` of the row whose `style_npy` equals its style path. A metadata file holds one kind of description, so pass `test-global.jsonl` or `test-finegrained.jsonl` (with its matching filelist) to choose between global and fine-grained captions. Entries without a matching caption are reported and skipped.
+
+```bash
+python scripts/extract_style_vectors.py \
+  --filelist /astro/nghiahuynh/data/FCaps-filelists/test-finegrained.txt \
+  --source text \
+  --metadata /astro/nghiahuynh/data/FCaps-filelists/metadata/test-finegrained.jsonl \
+  --batch-size 8 \
+  --device cuda
+```
+
 ### Other experiments
 
 Additional configurations are available under [`configs/experiment`](configs/experiment), including `ljspeech`, `ljspeech_min_memory`, `ljspeech_from_durations`, `multispeaker`, and `spk00-spk01`. Launch any of them with the same pattern:

@@ -318,7 +318,7 @@ def resolve_device(name):
 
 
 def extract_vectors(entries, load, embed, vector_field, description, model_name, batch_size,
-                    bucket_batches=BUCKET_BATCHES):
+                    bucket_batches=BUCKET_BATCHES, read=None, length=None):
     """Run the read -> embed -> write pipeline over a stream of filelist entries.
 
     The two extractors differ only in how they load one clip and how they turn a batch
@@ -326,19 +326,25 @@ def extract_vectors(entries, load, embed, vector_field, description, model_name,
     prefetching the next batch past the GPU, and bounded asynchronous writes - lives
     here rather than being kept in step by hand in both. Returns the number of clips
     skipped because their audio could not be read.
+
+    ``read(window)`` replaces the audio reader for inputs that are not audio files, such
+    as text captions; it returns ``(entries, samples, unreadable)`` like
+    ``readable_audio`` and leaves ``load`` unused. ``length(sample)`` is the size a
+    batch pads to, which bucketing sorts on; it defaults to a waveform's sample count.
     """
     skipped = 0
     preferred_suffixes = {}
     created_directories = set()
     writes = deque()
+    if length is None:
+        length = lambda sample: sample.shape[-1]
     with (
         ThreadPoolExecutor(max_workers=IO_WORKERS) as readers,
         ThreadPoolExecutor(max_workers=IO_WORKERS) as writers,
     ):
-        windows = prefetch(
-            batches(entries, batch_size * bucket_batches),
-            lambda window: readable_audio(window, load, preferred_suffixes, readers),
-        )
+        if read is None:
+            read = lambda window: readable_audio(window, load, preferred_suffixes, readers)
+        windows = prefetch(batches(entries, batch_size * bucket_batches), read)
         # The filelist streams, so tqdm reports a running count rather than a total.
         progress = tqdm(desc=description, unit="batch")
         for window, audio_samples, unreadable in windows:
@@ -347,7 +353,7 @@ def extract_vectors(entries, load, embed, vector_field, description, model_name,
             skipped += len(unreadable)
             # Sort the window by length so each batch pads to near-uniform length. Only the
             # order of processing changes; every entry still gets its own vector.
-            order = sorted(range(len(window)), key=lambda i: audio_samples[i].shape[-1])
+            order = sorted(range(len(window)), key=lambda i: length(audio_samples[i]))
             for start in range(0, len(order), batch_size):
                 picked = order[start : start + batch_size]
                 batch = [window[i] for i in picked]
