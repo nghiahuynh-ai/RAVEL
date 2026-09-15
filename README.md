@@ -107,6 +107,20 @@ Pass `--text-file prompts.txt` to synthesise a whole file. Each non-empty line m
 
 Batched output is close to, but not identical with, one-at-a-time output. The prenet's feed-forward convolutions are not padding-invariant — LayerNorm turns the zeroed padding into its own bias and a kernel-9 convolution mixes that into the last real phonemes, which self-attention then spreads over the whole utterance — so an item's features depend slightly on what is batched with it. Measured on the emilia length distribution at batch 12: phoneme features move 0.7% of RMS, total sentence duration 0.48% (worst case 2.5%), and the generated mel about 0.7 dB. Length bucketing shrinks this further by keeping padding small, and it is zero for the longest item in each batch. Keep the batch size fixed across runs whose numbers you intend to compare, and generate a baseline and its comparison the same way.
 
+For paragraphs or other long inputs, use `generate_long.py` with the same model and conditioning arguments:
+
+```bash
+python generate_long.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --output-dir outputs/vi-long \
+  --speaker-vector vectors/speaker-000000010.npy \
+  --style-vector vectors/style-000000000.npy \
+  --text "Một đoạn văn dài cần được chia thành nhiều phần để tổng hợp..."
+```
+
+The script uses the current F5-TTS/Amphion punctuation-aware chunker with a configurable UTF-8 byte limit (`--max-chars`, default `135`), synthesizes each chunk, then writes one WAV per original input using a linear cross-fade (`--cross-fade-duration`, default `0.15`). Pass `--save-chunks` to retain the individual chunk WAVs. A plain `--text-file` is read as one continuous document and named after the file; pipe-delimited filelists keep the same per-row formats and output naming as `generate.py`.
+
 ## Training
 
 Training is configured through Hydra. The included Vietnamese experiment is `spk00_f_hcm`; it expects data paths and statistics configured in [`configs/data/spk00_f_hcm.yaml`](configs/data/spk00_f_hcm.yaml).

@@ -108,9 +108,17 @@ def output_vector_index(vector_path: str | None, vector_name: str) -> int:
     return int(numbers[-1])
 
 
-def parse_args():
+def build_argument_parser(
+    *,
+    description: str = "MoMoVoice synthesis script with configurable checkpoints and output directory.",
+    text_file_help: str = (
+        "Path to a text file. Lines may be text, source_path|text, or "
+        "audio_path|speaker.npy|style.npy|text."
+    ),
+) -> argparse.ArgumentParser:
+    """Build the shared command-line parser used by generation entry points."""
     parser = argparse.ArgumentParser(
-        description="MoMoVoice synthesis script with configurable checkpoints and output directory.",
+        description=description,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--momovoice-checkpoint", required=True, help="Path to MoMoVoice .ckpt file.")
@@ -159,10 +167,7 @@ def parse_args():
     parser.add_argument(
         "--text-file",
         default=None,
-        help=(
-            "Path to a text file. Lines may be text, source_path|text, or "
-            "audio_path|speaker.npy|style.npy|text."
-        ),
+        help=text_file_help,
     )
     parser.add_argument("--text-normalize", action="store_true", help="Apply Vietnamese text normalization (off by default).")
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
@@ -170,7 +175,7 @@ def parse_args():
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=8,
+        default=16,
         help=(
             "Number of items synthesised per forward pass. Every item in a batch is "
             "padded to the longest one in it, so throughput comes from batching items "
@@ -205,6 +210,11 @@ def parse_args():
             "starting a doomed attempt while another process is transiently holding the memory."
         ),
     )
+    return parser
+
+
+def parse_args():
+    parser = build_argument_parser()
     args = parser.parse_args()
 
     if args.batch_size < 1:
