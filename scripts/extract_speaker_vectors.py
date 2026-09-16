@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,8 @@ from scripts.vector_extraction import (
 )
 
 
-def add_w2v_sv_import_paths(repository_path):
+def w2v_sv_import_paths(repository_path):
+    """Return the checkout directories that have to be importable, outermost last."""
     repository_path = Path(repository_path).expanduser().resolve()
     required_paths = (
         repository_path,
@@ -37,15 +39,67 @@ def add_w2v_sv_import_paths(repository_path):
     if missing_paths:
         missing = ", ".join(str(path) for path in missing_paths)
         raise FileNotFoundError(f"Invalid w2v-BERT-2.0_SV repository path. Missing: {missing}")
+    return required_paths
 
+
+@contextmanager
+def w2v_sv_imports(repository_path):
+    """Make the checkout importable, then leave the process as it was found.
+
+    The checkout carries its own patched Transformers 4.57 and imports it under the
+    plain ``transformers`` name, so it can only be loaded by shadowing whatever
+    Transformers is installed. Leaving that shadow behind breaks every later model
+    load in the same process - CLSP, in ``generate.py``, is built by an installed
+    Transformers 5 and dies inside the bundled copy's Hub calls - so the path
+    entries, the ``transformers`` modules, and the two-argument
+    ``torch.nn.Module.smart_apply`` that the bundled copy monkeypatches onto a torch
+    global are all put back on the way out. The constructed speaker model keeps
+    working afterwards because it holds direct references to the classes it was
+    built from.
+    """
+    required_paths = w2v_sv_import_paths(repository_path)
+    added_paths = []
     for path in reversed(required_paths):
         path_string = str(path)
         if path_string not in sys.path:
             sys.path.insert(0, path_string)
+            added_paths.append(path_string)
+
+    shadowed_transformers = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "transformers" or name.startswith("transformers.")
+    }
+    for name in shadowed_transformers:
+        del sys.modules[name]
+    # Read the class attribute rather than getattr: an inherited or previously
+    # restored value must not be mistaken for one this block installed.
+    unset = object()
+    shadowed_smart_apply = vars(torch.nn.Module).get("smart_apply", unset)
+
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if name == "transformers" or name.startswith("transformers."):
+                del sys.modules[name]
+        sys.modules.update(shadowed_transformers)
+        for path_string in added_paths:
+            if path_string in sys.path:
+                sys.path.remove(path_string)
+        if shadowed_smart_apply is unset:
+            if "smart_apply" in vars(torch.nn.Module):
+                del torch.nn.Module.smart_apply
+        else:
+            torch.nn.Module.smart_apply = shadowed_smart_apply
 
 
 def load_speaker_model(repository_path, checkpoint_path, config_path, device):
-    add_w2v_sv_import_paths(repository_path)
+    with w2v_sv_imports(repository_path):
+        return _load_speaker_model(checkpoint_path, config_path, device)
+
+
+def _load_speaker_model(checkpoint_path, config_path, device):
     from deeplab.utils.fileio import read_hyperyaml
 
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)

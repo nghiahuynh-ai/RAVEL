@@ -18,7 +18,7 @@ import soundfile as sf
 import torch
 from tqdm.auto import tqdm
 
-import generate
+import momovoice.generate_by_metadata as generate_by_metadata
 from momovoice.cli import load_speaker_vector, load_style_vector
 from momovoice.vocos import load_vocos
 
@@ -115,7 +115,7 @@ def load_long_texts(args) -> list[dict]:
     can retain its output name and optional conditioning vectors.
     """
     if not args.text_file or args.texts:
-        return generate.load_texts(args)
+        return generate_by_metadata.load_texts(args)
 
     text_path = Path(args.text_file)
     if not text_path.is_file():
@@ -123,17 +123,17 @@ def load_long_texts(args) -> list[dict]:
     document = text_path.read_text(encoding="utf-8").strip()
     nonempty_lines = [line for line in document.splitlines() if line.strip()]
     if any("|" in line for line in nonempty_lines):
-        return generate.load_texts(args)
+        return generate_by_metadata.load_texts(args)
     if not document:
         raise ValueError("No texts provided to synthesize.")
 
     should_normalize = args.lang == "vi" and getattr(args, "text_normalize", False)
-    text = generate.text_normalize(document) if should_normalize else document
+    text = generate_by_metadata.text_normalize(document) if should_normalize else document
     return [{"text": text, "basename": text_path.stem}]
 
 
 def parse_args():
-    parser = generate.build_argument_parser(
+    parser = generate_by_metadata.build_argument_parser(
         description=(
             "MoMoVoice long-text synthesis using F5-TTS/Amphion chunking and "
             "cross-faded waveform concatenation."
@@ -180,11 +180,11 @@ def _output_directory(args, texts, model, device: str, generation_mode: str):
         )
 
     if all(per_item_vectors):
-        return generate.metadata_output_dir(args.output_dir, args.text_file), None, None
+        return generate_by_metadata.metadata_output_dir(args.output_dir, args.text_file), None, None
 
-    speaker_index = generate.output_vector_index(args.speaker_vector, "speaker")
-    style_index = generate.output_vector_index(args.style_vector, "style")
-    output_dir = generate.generation_output_dir(
+    speaker_index = generate_by_metadata.output_vector_index(args.speaker_vector, "speaker")
+    style_index = generate_by_metadata.output_vector_index(args.style_vector, "style")
+    output_dir = generate_by_metadata.generation_output_dir(
         args.output_dir,
         args.momovoice_checkpoint,
         args.lang,
@@ -210,22 +210,22 @@ def _save_chunk(
 ):
     chunk_dir = output_dir / f"{source_name}_chunks"
     width = max(4, len(str(item["chunk_count"])))
-    generate.save_to_folder(
+    generate_by_metadata.save_to_folder(
         f"{item['chunk_index']:0{width}d}", output, chunk_dir, sample_rate
     )
 
 
 def main():
     args = parse_args()
-    device = generate.resolve_device(args.device)
+    device = generate_by_metadata.resolve_device(args.device)
     if args.seed is not None:
         torch.manual_seed(args.seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(args.seed)
 
     texts = load_long_texts(args)
-    generate.warn_duplicate_output_names(texts)
-    model = generate.load_momovoice_model(
+    generate_by_metadata.warn_duplicate_output_names(texts)
+    model = generate_by_metadata.load_momovoice_model(
         args.momovoice_checkpoint,
         device=device,
         vocoder="vocos",
@@ -244,7 +244,7 @@ def main():
     skipped_existing = 0
     for source_index, source in enumerate(texts):
         source = {**source, "index": source_index}
-        output_path = output_dir / f"{generate.output_filename(source)}.wav"
+        output_path = output_dir / f"{generate_by_metadata.output_filename(source)}.wav"
         if args.skip_existing and output_path.is_file():
             skipped_existing += 1
             continue
@@ -263,7 +263,7 @@ def main():
     recovery_kwargs = dict(
         speaker_vector=speaker_vector,
         style_vector=style_vector,
-        memory_estimator=generate.MemoryEstimator(),
+        memory_estimator=generate_by_metadata.MemoryEstimator(),
         max_oom_wait_seconds=args.max_oom_wait_seconds,
         sample_rate=args.sample_rate,
         stats=stats,
@@ -278,10 +278,10 @@ def main():
     )
 
     generated: dict[int, dict[int, tuple[dict, dict]]] = defaultdict(dict)
-    batches = generate.build_batches(chunks, args.batch_size, args.length_bucketing)
+    batches = generate_by_metadata.build_batches(chunks, args.batch_size, args.length_bucketing)
     with tqdm(total=len(chunks), desc="Generating chunks") as progress:
         for batch in batches:
-            results = generate.synthesise_with_recovery(
+            results = generate_by_metadata.synthesise_with_recovery(
                 batch, model, vocoder, device, **recovery_kwargs
             )
             for item, output in results:
@@ -297,7 +297,7 @@ def main():
         )
         if len(source_chunks) != expected:
             warnings.warn(
-                f"Skipping combined output {generate.output_filename(source)!r}: "
+                f"Skipping combined output {generate_by_metadata.output_filename(source)!r}: "
                 f"generated {len(source_chunks)}/{expected} chunks.",
                 RuntimeWarning,
                 stacklevel=1,
@@ -309,7 +309,7 @@ def main():
             args.sample_rate,
             args.cross_fade_duration,
         )
-        filename = generate.output_filename(source)
+        filename = generate_by_metadata.output_filename(source)
         sf.write(output_dir / f"{filename}.wav", waveform, args.sample_rate, "PCM_24")
         if args.save_chunks:
             for item, output in ordered:

@@ -723,3 +723,61 @@ def test_bucketing_cuts_padding_and_keeps_every_entry(tmp_path, monkeypatch):
     # Every entry still gets its own vector, with the right length recorded.
     for i, n in enumerate(lengths):
         assert np.load(tmp_path / f"v-{i}.npy")[0] == n
+
+
+def build_w2v_sv_checkout(tmp_path):
+    """The directory layout w2v_sv_imports insists on before shadowing anything."""
+    for relative in ("recipes/DeepASV", "deeplab/pretrained/audio2vector/module/transformers/src"):
+        (tmp_path / relative).mkdir(parents=True)
+    return tmp_path
+
+
+def test_w2v_sv_imports_undoes_the_shadowing_the_bundled_transformers_needs(tmp_path, monkeypatch):
+    """CLSP is loaded after the speaker model in generate.py, by the installed Transformers.
+
+    The bundled 4.57 copy has to be shadowed in to build the speaker model, and it
+    monkeypatches a two-argument smart_apply onto torch.nn.Module while doing so.
+    Left behind, Transformers 5 finds the attribute already present, skips installing
+    its own three-argument version, and calls the stale one on the next model load.
+    """
+    import types
+
+    import torch
+
+    from scripts import extract_speaker_vectors
+
+    checkout = build_w2v_sv_checkout(tmp_path)
+    installed = types.ModuleType("transformers")
+    monkeypatch.setitem(sys.modules, "transformers", installed)
+    monkeypatch.delitem(sys.modules, "transformers.utils", raising=False)
+    path_before = list(sys.path)
+
+    with extract_speaker_vectors.w2v_sv_imports(checkout):
+        assert "transformers" not in sys.modules
+        assert str(checkout / "deeplab/pretrained/audio2vector/module/transformers/src") in sys.path
+        # Stand in for what the bundled copy does while it initializes a model.
+        sys.modules["transformers"] = types.ModuleType("transformers")
+        sys.modules["transformers.utils"] = types.ModuleType("transformers.utils")
+        torch.nn.Module.smart_apply = lambda self, function: None
+
+    assert sys.modules["transformers"] is installed
+    assert "transformers.utils" not in sys.modules
+    assert sys.path == path_before
+    assert "smart_apply" not in vars(torch.nn.Module)
+
+
+def test_w2v_sv_imports_restores_a_smart_apply_that_was_already_installed(tmp_path):
+    import torch
+
+    from scripts import extract_speaker_vectors
+
+    def smart_apply(self, function, name=""):
+        return None
+
+    torch.nn.Module.smart_apply = smart_apply
+    try:
+        with extract_speaker_vectors.w2v_sv_imports(build_w2v_sv_checkout(tmp_path)):
+            torch.nn.Module.smart_apply = lambda self, function: None
+        assert torch.nn.Module.smart_apply is smart_apply
+    finally:
+        del torch.nn.Module.smart_apply

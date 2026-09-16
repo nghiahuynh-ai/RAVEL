@@ -91,10 +91,10 @@ Run `momovoice-tts --help` for the complete interface.
 
 ### Vietnamese generation
 
-`generate.py` is the repository’s configurable Vietnamese synthesis entry point:
+`generate_by_metadata.py` is the repository’s configurable Vietnamese synthesis entry point. It conditions on speaker and style vectors that were extracted beforehand:
 
 ```bash
-python generate.py \
+python generate_by_metadata.py \
   --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
   --vocos-checkpoint checkpoints/pytorch_model.bin \
   --output-dir outputs/vi \
@@ -107,10 +107,10 @@ Pass `--text-file prompts.txt` to synthesise a whole file. Each non-empty line m
 
 Batched output is close to, but not identical with, one-at-a-time output. The prenet's feed-forward convolutions are not padding-invariant — LayerNorm turns the zeroed padding into its own bias and a kernel-9 convolution mixes that into the last real phonemes, which self-attention then spreads over the whole utterance — so an item's features depend slightly on what is batched with it. Measured on the emilia length distribution at batch 12: phoneme features move 0.7% of RMS, total sentence duration 0.48% (worst case 2.5%), and the generated mel about 0.7 dB. Length bucketing shrinks this further by keeping padding small, and it is zero for the longest item in each batch. Keep the batch size fixed across runs whose numbers you intend to compare, and generate a baseline and its comparison the same way.
 
-For paragraphs or other long inputs, use `generate_long.py` with the same model and conditioning arguments:
+For paragraphs or other long inputs, use `generate_long_by_metadata.py` with the same model and conditioning arguments:
 
 ```bash
-python generate_long.py \
+python generate_long_by_metadata.py \
   --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
   --vocos-checkpoint checkpoints/pytorch_model.bin \
   --output-dir outputs/vi-long \
@@ -119,7 +119,42 @@ python generate_long.py \
   --text "Một đoạn văn dài cần được chia thành nhiều phần để tổng hợp..."
 ```
 
-The script uses the current F5-TTS/Amphion punctuation-aware chunker with a configurable UTF-8 byte limit (`--max-chars`, default `135`), synthesizes each chunk, then writes one WAV per original input using a linear cross-fade (`--cross-fade-duration`, default `0.15`). Pass `--save-chunks` to retain the individual chunk WAVs. A plain `--text-file` is read as one continuous document and named after the file; pipe-delimited filelists keep the same per-row formats and output naming as `generate.py`.
+The script uses the current F5-TTS/Amphion punctuation-aware chunker with a configurable UTF-8 byte limit (`--max-chars`, default `135`), synthesizes each chunk, then writes one WAV per original input using a linear cross-fade (`--cross-fade-duration`, default `0.15`). Pass `--save-chunks` to retain the individual chunk WAVs. A plain `--text-file` is read as one continuous document and named after the file; pipe-delimited filelists keep the same per-row formats and output naming as `generate_by_metadata.py`.
+
+### End-to-end generation from a reference prompt
+
+`generate.py` takes the prompt itself rather than vectors extracted beforehand. Reference speech is
+embedded with [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV) for the speaker vector,
+and reference speech *or* a written description of the delivery is embedded with CLSP for the style
+vector:
+
+```bash
+python generate.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --output-dir outputs/demo \
+  --ref-audio prompts/speaker.wav \
+  --text "Xin chào, đây là MoMoVoice."
+```
+
+`--ref-audio` conditions both the voice and the delivery. Split them with `--speaker-audio` and
+`--style-audio`, or describe the delivery instead of prompting it with `--style-description "an
+excited young woman speaking quickly"`. Both encoders default to the checkout and model published
+for them — `../w2v-BERT-2.0_SV` and `yfyeung/CLSP` — and are overridden with `--speaker-repository`,
+`--speaker-encoder-checkpoint`, `--speaker-encoder-config` and `--clsp-model-id`.
+
+`--text-file` rows may be plain text, `ref_audio|text`, or `speaker_audio|style_audio|text`, and a
+style field may be `text:<description of the delivery>` instead of a path. A row's own prompts take
+precedence over the command line, so one file can hold a whole set of voice and style combinations;
+rows are named after the clip they are conditioned on, with the line number appended when several
+rows share one. Everything downstream of the vectors is `generate_by_metadata.py`'s, including
+`--batch-size`, length bucketing and out-of-memory recovery, so both scripts produce the same audio
+for the same conditioning. Generated audio is written straight into `--output-dir`.
+
+Each distinct prompt is embedded once, whatever number of rows use it, and both encoders are
+released before the generator runs. Pass `--save-vectors DIR` to keep the extracted vectors: they
+are what `scripts/extract_speaker_vectors.py` and `scripts/extract_style_vectors.py` would have
+written, so a later run can name them in a filelist or pass them to `generate_by_metadata.py`
+directly.
 
 ## Training
 
