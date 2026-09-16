@@ -124,6 +124,18 @@ def cli():
     parser.add_argument("--speaker-vector", help="Path to a .npy speaker vector.")
     parser.add_argument("--style-vector", help="Path to a .npy style vector.")
     parser.add_argument("--temperature", type=float, default=0.667, help="Sampling temperature.")
+    parser.add_argument(
+        "--spk-guidance-scale",
+        type=float,
+        default=1.0,
+        help="Classifier-free guidance scale on the speaker condition; 1.0 disables it.",
+    )
+    parser.add_argument(
+        "--style-guidance-scale",
+        type=float,
+        default=1.0,
+        help="Classifier-free guidance scale on the style condition; 1.0 disables it.",
+    )
     parser.add_argument("--speaking-rate", type=float, default=1.0, help="Length scale; larger values speak slower.")
     parser.add_argument(
         "--steps",
@@ -162,6 +174,8 @@ def cli():
             style_vectors=style_vector,
             length_scale=args.speaking_rate,
             generation_mode=args.generation_mode,
+            spk_guidance_scale=args.spk_guidance_scale,
+            style_guidance_scale=args.style_guidance_scale,
         )
         output["waveform"] = to_waveform(output["mel"], vocoder)
         location = save_to_folder(f"utterance_{index:03d}", output, args.output_folder)

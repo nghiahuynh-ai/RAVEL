@@ -151,6 +151,28 @@ def build_argument_parser(
     parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument(
+        "--spk-guidance-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Classifier-free guidance on the speaker condition. 1.0 leaves it as the "
+            "model predicts it and costs one forward pass per schedule step; above 1.0 "
+            "pushes the sample further towards the prompt's voice for one extra pass "
+            "per step. Needs a checkpoint trained with model.spk_drop_prob above zero."
+        ),
+    )
+    parser.add_argument(
+        "--style-guidance-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Classifier-free guidance on the style condition, measured on top of the "
+            "speaker so that it isolates what the style adds. It shares the speaker's "
+            "forward passes while the two scales agree, and costs a third pass per step "
+            "when they differ."
+        ),
+    )
+    parser.add_argument(
         "--precision",
         choices=("fp32", "bf16", "fp16"),
         default="fp32",
@@ -367,6 +389,8 @@ def synthesise(
     style_vectors=None,
     generation_mode=None,
     lang="vi",
+    spk_guidance_scale=1.0,
+    style_guidance_scale=1.0,
 ):
     """Generate mels for a batch of texts in one forward pass through the model."""
     text_processed = process_texts(texts, device=device, lang=lang)
@@ -381,6 +405,8 @@ def synthesise(
         length_scale=length_scale,
         generation_mode=generation_mode,
         return_alignment=False,
+        spk_guidance_scale=spk_guidance_scale,
+        style_guidance_scale=style_guidance_scale,
     )
     output.update({"start_t": start_t, **text_processed})
     return output
@@ -486,6 +512,8 @@ def synthesise_batch(
     generation_mode,
     lang,
     precision="fp32",
+    spk_guidance_scale=1.0,
+    style_guidance_scale=1.0,
 ):
     """Run synthesis and vocoding for a batch of texts on ``target_device``.
 
@@ -516,6 +544,8 @@ def synthesise_batch(
             style_vectors=style,
             generation_mode=generation_mode,
             lang=lang,
+            spk_guidance_scale=spk_guidance_scale,
+            style_guidance_scale=style_guidance_scale,
         )
         mel_lengths = output["mel_lengths"]
         mels = [output["mel"][index, :, : int(length)] for index, length in enumerate(mel_lengths)]
@@ -811,6 +841,8 @@ def main():
             generation_mode=generation_mode,
             lang=args.lang,
             precision=args.precision,
+            spk_guidance_scale=args.spk_guidance_scale,
+            style_guidance_scale=args.style_guidance_scale,
         ),
     )
 
