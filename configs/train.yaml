@@ -54,4 +54,4 @@ pretrained_ckpt: null
 pretrained_ckpt_strict: false
 
 # seed for random number generators in pytorch, numpy and python.random
-seed: null
+seed: 1234
