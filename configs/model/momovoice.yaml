@@ -4,6 +4,7 @@ defaults:
   - generator: default.yaml
   - cfm: default.yaml
   - optimizer: adam.yaml
+  - scheduler: linear_warmup_decay.yaml
 
 _target_: momovoice.models.momovoice.MoMoVoice
 # keep this in sync with momovoice.text.symbols.symbols

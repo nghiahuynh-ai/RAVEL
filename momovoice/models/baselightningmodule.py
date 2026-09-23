@@ -3,6 +3,7 @@ This is a base lightning module that can be used to train a model.
 The benefit of this abstraction is that all the logic outside of model definition can be reused for different models.
 """
 import inspect
+import math
 from abc import ABC
 from pathlib import Path
 from typing import Any, Dict
@@ -10,8 +11,10 @@ from typing import Any, Dict
 import torch
 from lightning import LightningModule
 from lightning.pytorch.utilities import grad_norm
+from torch.optim.lr_scheduler import LambdaLR
 
 from momovoice import utils
+from momovoice.utils.lr_scheduler import fast_forward
 from momovoice.utils.utils import plot_tensor
 
 log = utils.get_pylogger(__name__)
@@ -21,22 +24,29 @@ class BaseLightningClass(LightningModule, ABC):
     def configure_optimizers(self) -> Any:
         optimizer = self.hparams.optimizer(params=self.parameters())
         if self.hparams.scheduler not in (None, {}):
-            scheduler_args = {}
-            # Manage last epoch for exponential schedulers
-            if "last_epoch" in inspect.signature(self.hparams.scheduler.scheduler).parameters:
-                if hasattr(self, "ckpt_loaded_epoch"):
-                    current_epoch = self.ckpt_loaded_epoch - 1
-                else:
-                    current_epoch = -1
-
-            scheduler_args.update({"optimizer": optimizer})
-            scheduler = self.hparams.scheduler.scheduler(**scheduler_args)
-            scheduler.last_epoch = current_epoch
+            scheduler_factory = self.hparams.scheduler.scheduler
+            interval = self.hparams.scheduler.lightning_args.interval
+            scheduler_args = {"optimizer": optimizer}
+            # Schedules that decay to a horizon take it from the trainer unless set.
+            if "total_steps" in inspect.signature(scheduler_factory).parameters and scheduler_factory.keywords.get(
+                "total_steps"
+            ) is None:
+                total_steps = self.trainer.estimated_stepping_batches
+                if math.isinf(total_steps):
+                    raise ValueError(
+                        "The lr scheduler decays to zero at the end of training, but training has no end: "
+                        "set trainer.max_steps (or trainer.max_epochs), or model.scheduler.scheduler.total_steps."
+                    )
+                scheduler_args["total_steps"] = int(total_steps)
+            scheduler = scheduler_factory(**scheduler_args)
+            # Manage last epoch for per-epoch schedulers (e.g. exponential)
+            if interval == "epoch" and "last_epoch" in inspect.signature(scheduler_factory).parameters:
+                scheduler.last_epoch = getattr(self, "ckpt_loaded_epoch", 0) - 1
             return {
                 "optimizer": optimizer,
                 "lr_scheduler": {
                     "scheduler": scheduler,
-                    "interval": self.hparams.scheduler.lightning_args.interval,
+                    "interval": interval,
                     "frequency": self.hparams.scheduler.lightning_args.frequency,
                     "name": "learning_rate",
                 },
@@ -68,6 +78,22 @@ class BaseLightningClass(LightningModule, ABC):
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         self.ckpt_loaded_epoch = checkpoint["epoch"]  # pylint: disable=attribute-defined-outside-init
+        # Checkpoints from before the lr scheduler was added carry no scheduler state.
+        self.ckpt_missing_scheduler_state = not checkpoint.get("lr_schedulers")  # pylint: disable=attribute-defined-outside-init
+
+    def on_train_start(self) -> None:
+        # Lightning restores nothing into a scheduler the checkpoint lacks, so a
+        # step schedule would restart warmup at step 0; move it to the resumed step.
+        if not getattr(self, "ckpt_missing_scheduler_state", False) or self.global_step == 0:
+            return
+        for config in self.trainer.lr_scheduler_configs:
+            if config.interval == "step" and isinstance(config.scheduler, LambdaLR):
+                fast_forward(config.scheduler, self.global_step)
+                log.warning(
+                    "Checkpoint has no lr scheduler state; fast-forwarded the schedule to step %d (lr %.3g).",
+                    self.global_step,
+                    config.scheduler.get_last_lr()[0],
+                )
 
     def training_step(self, batch: Any, batch_idx: int):
         loss_dict = self.get_losses(batch)

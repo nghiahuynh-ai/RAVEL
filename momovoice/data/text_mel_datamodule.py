@@ -1,4 +1,6 @@
+import os
 import random
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -7,6 +9,7 @@ import torch
 import torchaudio as ta
 import torchaudio.transforms as T
 from lightning import LightningDataModule
+from lightning.fabric.utilities.seed import pl_worker_init_function
 from torch.utils.data.dataloader import DataLoader
 
 from momovoice.data.filelist import (
@@ -19,6 +22,16 @@ from momovoice.data.filelist import (
 from momovoice.text import text_to_sequence
 from momovoice.utils.audio import mel_spectrogram_torchaudio
 from momovoice.utils.utils import intersperse
+
+
+def _worker_init_fn(worker_id):
+    # Workers are forked while Rich's progress-bar thread may hold its console lock, and
+    # Lightning routes sys.stderr through that lock; the first warning a worker printed
+    # then deadlocked it forever. Write to the real streams instead.
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    # Setting worker_init_fn stops Lightning from injecting its own seeding, so chain it.
+    if int(os.environ.get("PL_SEED_WORKERS", 0)):
+        pl_worker_init_function(worker_id)
 
 
 class TextMelDataModule(LightningDataModule):
@@ -70,6 +83,7 @@ class TextMelDataModule(LightningDataModule):
         }
         if num_workers > 0:
             kwargs["persistent_workers"] = persistent_workers
+            kwargs["worker_init_fn"] = _worker_init_fn
             if self.hparams.prefetch_factor is not None:
                 kwargs["prefetch_factor"] = self.hparams.prefetch_factor
         return kwargs

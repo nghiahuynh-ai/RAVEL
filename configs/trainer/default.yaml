@@ -3,6 +3,9 @@ _target_: lightning.pytorch.trainer.Trainer
 default_root_dir: ${paths.output_dir}
 
 max_epochs: -1
+# Optimizer updates to train for; -1 = unlimited. The lr scheduler decays to ~0
+# here, so set this (or max_epochs) when model.scheduler is enabled.
+max_steps: -1
 
 accelerator: gpu
 devices: [0]
