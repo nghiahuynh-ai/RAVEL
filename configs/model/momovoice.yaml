@@ -20,9 +20,10 @@ out_size: null
 generator_pretrained_checkpoint: null
 generator_pretrained_strict: true
 # Optional local Vocos weights used to decode validation samples before logging.
-# If omitted, MoMoVoice looks for momovoice/vocos/checkpoints/pytorch_model.bin.
-vocoder_checkpoint: null
-vocoder_config: null
+# If null, MoMoVoice looks for momovoice/vocos/checkpoints/pytorch_model.bin.
+# Same default as generate_by_metadata.py --vocos-checkpoint.
+vocoder_checkpoint: /home/user/workspace/vocos/pytorch_model.bin
+vocoder_config: /home/user/workspace/vocos/config.yaml
 validation_generation_samples: 2
 validation_generation_steps: 64
 dur_loss_weight: 0.2
