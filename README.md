@@ -202,6 +202,32 @@ Before launching a run, update the selected data configuration with the paths to
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
+### Per-speaker text cleaners
+
+Multispeaker data can select a cleaner from the audio and speaker-vector paths
+without changing the four-field file-list format. Set a default pipeline and add
+speaker-specific overrides to the data configuration:
+
+```yaml
+cleaners: [vietnamese_cleaners]
+speaker_cleaners:
+  SPK00: [vietnamese_sgn_cleaners]
+  SPK01: [vietnamese_hn_cleaners]
+  "*/SPK02/*": [vietnamese_sgn_cleaners]
+```
+
+`vietnamese_hn_cleaners` is the Hanoi pipeline and
+`vietnamese_sgn_cleaners` is the Saigon pipeline. The default
+`vietnamese_cleaners` is a hybrid: it preserves Hanoi phonemes except that the
+`d`, `r`, and `tr` onsets use their Saigon pronunciations.
+
+A key can be an exact speaker-vector path, a directory name in either path, or a
+shell-style glob over either full path. Exact speaker-vector paths take priority;
+an unmatched speaker uses `cleaners`. Multiple matching rules are allowed when
+they select the same pipeline and rejected when they disagree. New speakers can
+therefore share an existing dialect pipeline, while a new dialect only requires
+a cleaner function and another configuration entry.
+
 ### Preparing conditioning vectors
 
 Generate the embedding files referenced by a file list before training:

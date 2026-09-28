@@ -27,7 +27,38 @@ class UnknownCleanerException(Exception):
     pass
 
 
-def text_to_sequence(text, lang='en', cleaner_names=['english_cleaners2']):
+def validate_cleaners(cleaner_names, lang):
+    """Normalize and validate a cleaner pipeline before processing samples."""
+    if isinstance(cleaner_names, str):
+        cleaner_names = [cleaner_names]
+    else:
+        try:
+            cleaner_names = list(cleaner_names)
+        except TypeError as exc:
+            raise ValueError(
+                "Text cleaners must be a cleaner name or a sequence of names."
+            ) from exc
+
+    if not cleaner_names:
+        raise ValueError("At least one text cleaner must be configured.")
+
+    lang = lang.lower()
+    if lang not in LANGUAGE_SUPPORTED:
+        raise ValueError(f"Given language must be one of {LANGUAGE_SUPPORTED}!")
+
+    for name in cleaner_names:
+        if not isinstance(name, str) or not callable(getattr(cleaners, name, None)):
+            raise UnknownCleanerException(f"Unknown cleaner: {name}")
+
+    cleaner_prefix = cleaner_names[0].split("_")[0]
+    if cleaner_prefix not in LANGUAGE_MAPPING[lang]:
+        raise ValueError(
+            f"Given cleaner ``{cleaner_names}`` must be compatible with given language ``{lang}``!"
+        )
+    return cleaner_names
+
+
+def text_to_sequence(text, lang="en", cleaner_names=("english_cleaners2",)):
     """Converts a string of text to a sequence of IDs corresponding to the symbols in the text.
     Args:
       text: string to convert to a sequence
@@ -35,13 +66,7 @@ def text_to_sequence(text, lang='en', cleaner_names=['english_cleaners2']):
     Returns:
       List of integers corresponding to the symbols in the text
     """
-    lang = lang.lower()
-    if lang not in LANGUAGE_SUPPORTED:
-        raise ValueError(f'Given language must be one of {LANGUAGE_SUPPORTED}!')
-
-    cleaner_prefix = cleaner_names[0].split('_')[0]
-    if cleaner_prefix not in LANGUAGE_MAPPING[lang]:
-        raise ValueError(f'Given cleaner ``{cleaner_names}`` must be compatible with given language ``{lang}``!')
+    cleaner_names = validate_cleaners(cleaner_names, lang)
 
     sequence = []
 
@@ -83,8 +108,8 @@ def sequence_to_text(sequence):
 
 def _clean_text(text, cleaner_names):
     for name in cleaner_names:
-        cleaner = getattr(cleaners, name)
-        if not cleaner:
+        cleaner = getattr(cleaners, name, None)
+        if not callable(cleaner):
             raise UnknownCleanerException(f"Unknown cleaner: {name}")
         text = cleaner(text)
     return text

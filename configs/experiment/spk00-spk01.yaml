@@ -12,3 +12,7 @@ defaults:
 tags: ["multispeaker"]
 
 run_name: spk00-spk01-v0.0.1
+
+# Per-speaker dialect cleaners are configured in data/spk00-spk01.yaml. They
+# can be extended or overridden without changing the dataset implementation:
+# +data.speaker_cleaners.SPK02=[vietnamese_sgn_cleaners]

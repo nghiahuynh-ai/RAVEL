@@ -13,7 +13,10 @@ persistent_workers: True
 # stalling the rank until the other rank's NCCL watchdog aborts the whole job.
 timeout: 120
 prefetch_factor: null
+# Use the Hanoi-based hybrid cleaner (Saigon d/r/tr onsets) for every speaker
+# unless per-speaker overrides are added here later.
 cleaners: [vietnamese_cleaners]
+speaker_cleaners: null
 lang: vi
 add_blank: True
 vocoder: vocos

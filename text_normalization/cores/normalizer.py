@@ -103,6 +103,8 @@ class TextNormalizer:
 
     # Bước 1: Xử lý các vấn đề liên quan đến encode hoặc các trường hợp gây lỗi khi tokenize bởi VncoreNLP
     def pre_process(self, in_txts: str) -> str:
+        # Keep original separators/context while deciding between digits and quantities.
+        in_txts = regrex.RegrexNormalize.phone(in_txts)
         out_txts = (
             in_txts.replace("–", "-")
             .replace("―", "-")
@@ -118,6 +120,8 @@ class TextNormalizer:
         out_txts = (
             out_txts.replace("\u200c", "")
             .replace("\u200b", "")
+            .replace("\u200d", "")
+            .replace("\u2060", "")
             .replace("\ufeff", "")
             .replace("\xa0", " ")
         )
@@ -139,7 +143,8 @@ class TextNormalizer:
 
     # Bước 2: Chuẩn hóa bằng regrex và tokenize văn bản bằng vncorenlp
     def tokenize(self, in_txts: str) -> List[str]:
-        out_txts = regrex.normalize(in_txts)
+        # Already handled on raw input; preprocessing can make rejected spans look valid.
+        out_txts = regrex.normalize(in_txts, normalize_phone=False)
         out_txts = self.rdrsegmenter.word_segment(out_txts)
 
         return out_txts
@@ -287,7 +292,13 @@ class TextNormalizer:
                 # print(f"\t** {display_colors.PURPLE} đọc từ điển cố định (đia điểm) {display_colors.ENDC}: {word} -> {explained_word}")
                 out_txts.append(explained_word)
             elif any(ch.isdigit() for ch in word):
-                explained_word = reader.NumberReader.number(word)
+                # Unit exponents belong to the unit, not to an integer token.
+                unit = word.replace("²", "2").replace("³", "3")
+                explained_word = (
+                    constants.UnitCharset.READER[unit]
+                    if unit in constants.UnitCharset.READER
+                    else reader.NumberReader.number(word)
+                )
                 out_txts.append(explained_word)
             # Xử lý case missmatch sau khi tokenize
             elif word.endswith("."):

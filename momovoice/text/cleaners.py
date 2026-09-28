@@ -57,6 +57,7 @@ _edge_punctuation_re = re.compile(r"^\W*(.*?)\W*$")
 _oi_rhyme_suffixes = ("ôi", "ối", "ồi", "ổi", "ỗi", "ội")
 _vietnamese_vowels = set("aăâeêioôơuưyáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ")
 _i_variants = set("iíìỉĩị")
+_phoneme_vowels = set("aɑɐɒæeəɘɚɛɜɞiɪɨoɔɵøœɤuʊʉɯʌyʏ")
 
 # List of (regular expression, replacement) pairs for abbreviations:
 _abbreviations = [
@@ -157,8 +158,8 @@ def english_cleaners2(text):
     return phonemes
 
 
-def vietnamese_cleaners(text):
-    """Pipeline for Vietnamese text, normalization has been done, so this func do not executes it again"""
+def vietnamese_hn_cleaners(text):
+    """Phonemize normalized Vietnamese with the Hanoi backend."""
     text = lowercase(text)
     phonemes = vi_phonemizer.phonemize([text], strip=True, njobs=1)[0]
     # Brackets are outside the symbol vocabulary and survive the phonemizer's punctuation preservation
@@ -167,76 +168,113 @@ def vietnamese_cleaners(text):
     return phonemes
 
 
-def vietnamese_sgn_cleaners(text):
-    """Pipeline for Vietnamese text, normalization has been done, so this func do not executes it again"""
-    text = lowercase(text)
-    def phonemize_hcm_but_v_hn(text: str) -> str:
-        # Phonemize at the word level (no per-character calls).
-        input_words = re.findall(r"\S+", text)
-        phoneme_words = vi_sgn_phonemizer.phonemize(
-            input_words, strip=True, njobs=1
+def _as_phoneme_list(phonemes):
+    return [phonemes] if isinstance(phonemes, str) else list(phonemes)
+
+
+def _fix_sgn_word_onset(core_word, phoneme_word):
+    """Apply the orthographic onset corrections used by the Saigon cleaner."""
+    if core_word.startswith("tr"):
+        # Preserve the orthographic tr/ch distinction while keeping the southern inventory.
+        if phoneme_word.startswith("cr"):
+            pass
+        elif phoneme_word.startswith("c"):
+            phoneme_word = "cr" + phoneme_word[1:]
+        elif phoneme_word.startswith("tʃ"):
+            phoneme_word = "cr" + phoneme_word[2:]
+    elif core_word.startswith("ch"):
+        if phoneme_word.startswith("cr"):
+            phoneme_word = "c" + phoneme_word[2:]
+        elif phoneme_word.startswith("tʃ"):
+            phoneme_word = "c" + phoneme_word[2:]
+    elif core_word.startswith("r"):
+        if phoneme_word.startswith(("ɣ", "z", "ʐ")):
+            phoneme_word = "r" + phoneme_word[1:]
+    elif core_word.startswith("gh") or (
+        core_word.startswith("g") and (len(core_word) == 1 or core_word[1] not in _i_variants)
+    ):
+        if phoneme_word.startswith(("r", "z", "ʐ")):
+            phoneme_word = "ɣ" + phoneme_word[1:]
+
+    if core_word.startswith("v"):
+        # In HCM voice, 'v' often becomes something like ʝ (or sometimes j depending on settings).
+        # Replace ONLY the first onset phone.
+        phoneme_word = phoneme_word.replace("ʝ", "v", 1)
+        phoneme_word = phoneme_word.replace("j", "v", 1)
+    return phoneme_word.strip()
+
+
+def _phonemize_sgn_words(input_words):
+    """Phonemize words with the Saigon backend and its existing corrections."""
+    if not input_words:
+        return []
+
+    phoneme_words = _as_phoneme_list(
+        vi_sgn_phonemizer.phonemize(input_words, strip=True, njobs=1)
+    )
+
+    # The southern eSpeak voice mis-phonemizes the plain "ôi" rhyme
+    # (e.g. "nối" -> "nɔɜ" instead of "noɜj"). Override just those words
+    # with the generic Vietnamese backend so the training phone inventory stays consistent.
+    oi_word_indices = [idx for idx, word in enumerate(input_words) if _has_simple_oi_rhyme(word)]
+    if oi_word_indices:
+        oi_words = [input_words[idx] for idx in oi_word_indices]
+        oi_phonemes = _as_phoneme_list(
+            vi_phonemizer.phonemize(oi_words, strip=True, njobs=1)
         )
+        for idx, oi_phoneme in zip(oi_word_indices, oi_phonemes):
+            phoneme_words[idx] = oi_phoneme
 
-        # The southern eSpeak voice mis-phonemizes the plain "ôi" rhyme
-        # (e.g. "nối" -> "nɔɜ" instead of "noɜj"). Override just those words
-        # with the generic Vietnamese backend so the training phone inventory stays consistent.
-        oi_word_indices = [idx for idx, word in enumerate(input_words) if _has_simple_oi_rhyme(word)]
-        if oi_word_indices:
-            oi_words = [input_words[idx] for idx in oi_word_indices]
-            oi_phonemes = vi_phonemizer.phonemize(oi_words, strip=True, njobs=1)
-            if isinstance(oi_phonemes, str):
-                oi_phonemes = [oi_phonemes]
-            for idx, oi_phoneme in zip(oi_word_indices, oi_phonemes):
-                phoneme_words[idx] = oi_phoneme
+    fixed_words = []
+    for orig_word, phoneme_word in zip(input_words, phoneme_words):
+        _, core_word, _ = _split_edge_punctuation(orig_word.lower())
+        fixed_words.append(_fix_sgn_word_onset(core_word, phoneme_word))
 
-        fixed_words = []
-        for orig_word, ph_word in zip(input_words, phoneme_words):
-            _, core_word, _ = _split_edge_punctuation(orig_word.lower())
-            if core_word.startswith("tr"):
-                # Preserve the orthographic tr/ch distinction while keeping the southern inventory.
-                if ph_word.startswith("cr"):
-                    pass
-                elif ph_word.startswith("c"):
-                    ph_word = "cr" + ph_word[1:]
-                elif ph_word.startswith("tʃ"):
-                    ph_word = "cr" + ph_word[2:]
-            elif core_word.startswith("ch"):
-                if ph_word.startswith("cr"):
-                    ph_word = "c" + ph_word[2:]
-                elif ph_word.startswith("tʃ"):
-                    ph_word = "c" + ph_word[2:]
-            elif core_word.startswith("r"):
-                if ph_word.startswith("ɣ"):
-                    ph_word = "r" + ph_word[1:]
-                elif ph_word.startswith("z"):
-                    ph_word = "r" + ph_word[1:]
-                elif ph_word.startswith("ʐ"):
-                    ph_word = "r" + ph_word[1:]
-            elif core_word.startswith("gh") or (
-                core_word.startswith("g")
-                and (len(core_word) == 1 or core_word[1] not in _i_variants)
-            ):
-                if ph_word.startswith("r"):
-                    ph_word = "ɣ" + ph_word[1:]
-                elif ph_word.startswith("z"):
-                    ph_word = "ɣ" + ph_word[1:]
-                elif ph_word.startswith("ʐ"):
-                    ph_word = "ɣ" + ph_word[1:]
+    # If the phonemizer returned more tokens (e.g., stray punctuation), keep them.
+    if len(phoneme_words) > len(fixed_words):
+        fixed_words.extend(word.strip() for word in phoneme_words[len(fixed_words):])
+    return fixed_words
 
-            if core_word.startswith("v"):
-                # In HCM voice, 'v' often becomes something like ʝ (or sometimes j depending on settings).
-                # Replace ONLY the first onset phone.
-                ph_word = ph_word.replace("ʝ", "v", 1)
-                ph_word = ph_word.replace("j", "v", 1)
-            fixed_words.append(ph_word.strip())
 
-        # If the phonemizer returned more tokens (e.g., stray punctuation), keep them.
-        if len(phoneme_words) > len(fixed_words):
-            fixed_words.extend(ph_word.strip() for ph_word in phoneme_words[len(fixed_words):])
+def _replace_phoneme_onset(hn_phonemes, sgn_phonemes):
+    """Use the Saigon onset while preserving the Hanoi rhyme and tone."""
+    hn_vowel = next((idx for idx, phone in enumerate(hn_phonemes) if phone in _phoneme_vowels), None)
+    sgn_vowel = next((idx for idx, phone in enumerate(sgn_phonemes) if phone in _phoneme_vowels), None)
+    if hn_vowel is None or sgn_vowel is None:
+        return sgn_phonemes
+    return sgn_phonemes[:sgn_vowel] + hn_phonemes[hn_vowel:]
 
-        return " ".join(fixed_words)
-    
-    phonemes = phonemize_hcm_but_v_hn(text)
+
+def vietnamese_cleaners(text):
+    """Hanoi Vietnamese phonemes with Saigon d, r, and tr onsets."""
+    input_words = re.findall(r"\S+", lowercase(text))
+    if not input_words:
+        return ""
+    hn_words = _as_phoneme_list(vi_phonemizer.phonemize(input_words, strip=True, njobs=1))
+
+    sgn_indices = []
+    sgn_input_words = []
+    for idx, word in enumerate(input_words):
+        _, core_word, _ = _split_edge_punctuation(word)
+        if core_word.startswith(("d", "r", "tr")):
+            sgn_indices.append(idx)
+            sgn_input_words.append(word)
+
+    if sgn_input_words:
+        sgn_words = _phonemize_sgn_words(sgn_input_words)
+        for idx, sgn_word in zip(sgn_indices, sgn_words):
+            hn_words[idx] = _replace_phoneme_onset(hn_words[idx], sgn_word)
+
+    phonemes = " ".join(word.strip() for word in hn_words)
+    phonemes = remove_brackets(phonemes)
+    phonemes = collapse_whitespace(phonemes)
+    return phonemes
+
+
+def vietnamese_sgn_cleaners(text):
+    """Phonemize normalized Vietnamese with the corrected Saigon backend."""
+    input_words = re.findall(r"\S+", lowercase(text))
+    phonemes = " ".join(_phonemize_sgn_words(input_words))
     phonemes = remove_brackets(phonemes)
     phonemes = collapse_whitespace(phonemes)
     return phonemes

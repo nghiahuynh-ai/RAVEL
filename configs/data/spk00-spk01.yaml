@@ -10,6 +10,12 @@ batch_size: 16
 persistent_workers: False
 timeout: 0
 cleaners: [vietnamese_cleaners]
+# Match a speaker name in either the audio path or speaker-vector path. Exact
+# directory names and shell-style full-path globs are supported. Speakers not
+# listed here fall back to `cleaners` above.
+speaker_cleaners:
+  SPK00: [vietnamese_sgn_cleaners]
+  SPK01: [vietnamese_hn_cleaners]
 lang: vi
 add_blank: True
 vocoder: vocos
