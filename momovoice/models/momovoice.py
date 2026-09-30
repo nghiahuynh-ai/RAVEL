@@ -10,6 +10,12 @@ import torch
 import momovoice.utils.monotonic_align as monotonic_align  # pylint: disable=consider-using-from-import
 from momovoice import utils
 from momovoice.models.baselightningmodule import BaseLightningClass
+from momovoice.models.components.conditioning import (
+    GUIDANCE_BRANCH_DROPS,
+    ConditionBranch,
+    guidance_coefficients,
+    sample_condition_dropout,
+)
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.model import (
@@ -48,6 +54,9 @@ class MoMoVoice(BaseLightningClass):
         diff_loss_weight=1.0,
         alignment_bootstrap_steps=0,
         blank_token_id=0,
+        spk_drop_prob=0.0,
+        style_drop_prob=0.0,
+        joint_drop_prob=0.0,
     ):
         super().__init__()
 
@@ -74,6 +83,9 @@ class MoMoVoice(BaseLightningClass):
         self.diff_loss_weight = diff_loss_weight
         self.alignment_bootstrap_steps = alignment_bootstrap_steps
         self.blank_token_id = blank_token_id
+        self.spk_drop_prob = spk_drop_prob
+        self.style_drop_prob = style_drop_prob
+        self.joint_drop_prob = joint_drop_prob
 
         if vocoder != "vocos":
             raise ValueError("MoMoVoice supports only the Vocos vocoder.")
@@ -114,12 +126,31 @@ class MoMoVoice(BaseLightningClass):
                 f"{self.alignment_bootstrap_steps}."
             )
 
+        for name, probability, dimension in (
+            ("spk_drop_prob", self.spk_drop_prob, self.spk_emb_dim),
+            ("style_drop_prob", self.style_drop_prob, self.style_emb_dim),
+            ("joint_drop_prob", self.joint_drop_prob, self.spk_emb_dim + self.style_emb_dim),
+        ):
+            if not 0.0 <= probability <= 1.0:
+                raise ValueError(f"{name} must be in [0, 1], got {probability}.")
+            if probability > 0.0 and dimension == 0:
+                raise ValueError(f"{name} is set, but this model has no condition for it to drop.")
+
+        # Null vectors are only built for a condition this run actually drops, so a
+        # model trained without guidance carries no extra weights and its checkpoints
+        # keep loading unchanged. Turning guidance on later adds parameters, which is
+        # what ``load_pretrained_weights`` warm-starts.
+        speaker_dropout = max(self.spk_drop_prob, self.joint_drop_prob) > 0.0 and self.spk_emb_dim > 0
+        style_dropout = max(self.style_drop_prob, self.joint_drop_prob) > 0.0 and self.style_emb_dim > 0
+
         self.frontend = TextFrontend(
             frontend.frontend_params,
             frontend.duration_predictor_params,
             n_vocab,
             spk_emb_dim,
             style_emb_dim,
+            speaker_dropout=speaker_dropout,
+            style_dropout=style_dropout,
         )
 
         generator_mode = getattr(cfm, "mode", "cfm")
@@ -138,6 +169,8 @@ class MoMoVoice(BaseLightningClass):
             generator_params=generator,
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
+            speaker_dropout=speaker_dropout,
+            style_dropout=style_dropout,
         )
 
     def load_pretrained_generator(self, checkpoint_path=None, strict=None):
@@ -277,6 +310,42 @@ class MoMoVoice(BaseLightningClass):
         """Materialise the dense monotonic alignment, for callers that plot it."""
         attn_mask = x_mask.unsqueeze(-1) * mel_mask.unsqueeze(2)
         return generate_path(durations, attn_mask.squeeze(1)).unsqueeze(1)
+
+    def _frontend_views(self, x, x_lengths, spk_vectors, style_vectors, drop_speaker, drop_style):
+        """Return the phoneme features each half of the training step conditions on.
+
+        Two views are needed once guidance is on, and they differ only for the items
+        whose condition was dropped: the alignment, the MAS prior and the duration
+        predictor read features built with both conditions, because a guided sample
+        never drops those either - it takes its durations and its frame grid from the
+        conditional frontend - while the generator reads the dropped ones, which is
+        what teaches it the field the guidance extrapolates from.
+
+        They come out of a single call over the batch stacked twice rather than two
+        calls. The arithmetic is identical, but the frontend is launch-bound at these
+        shapes, so one call of 2N rows costs far less than two of N: on the emilia-20k
+        batch of 12 over 220 phonemes, dropping conditions adds 2.5 ms to a 164 ms
+        training step this way against 6.0 ms with a second call. Backward retains both
+        views either way, so the peak memory is the same.
+        """
+        if drop_speaker is None:
+            phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
+            return phoneme_features, phoneme_features, logw, x_mask
+
+        stack = lambda tensor: None if tensor is None else torch.cat([tensor, tensor])
+        kept = torch.zeros_like(drop_speaker)
+        features, logw, x_mask = self.frontend(
+            stack(x),
+            stack(x_lengths),
+            stack(spk_vectors),
+            stack(style_vectors),
+            drop_speaker=torch.cat([kept, drop_speaker]),
+            drop_style=torch.cat([kept, drop_style]),
+        )
+        batch_size = x.shape[0]
+        # Both halves share one text, so the mask and the durations of the conditional
+        # half describe the whole call.
+        return features[:batch_size], features[batch_size:], logw[:batch_size], x_mask[:batch_size]
 
     @staticmethod
     def _expand_by_durations(durations, phoneme_features, mel_max_length):
@@ -418,6 +487,63 @@ class MoMoVoice(BaseLightningClass):
         y_cut_mask = sequence_mask(y_cut_lengths).unsqueeze(1).to(y_mask)
         return y_cut, y_cut_mask, attn_cut
 
+    def _guidance_branches(
+        self,
+        x,
+        x_lengths,
+        spk_vectors,
+        style_vectors,
+        phoneme_features,
+        durations,
+        mel_max_length,
+        spk_guidance_scale,
+        style_guidance_scale,
+    ):
+        """Build the branches a guided step combines, or None when nothing is guided.
+
+        A branch that drops a condition needs its own frame-aligned condition, because
+        the frontend mixes both conditions into the phoneme features: reusing the
+        conditional ones would leave the speaker in the branch that is supposed to be
+        without it, and the guidance would only ever amplify what the generator's own
+        conditioning path adds on top. The durations stay the conditional ones, so
+        every branch runs on one frame grid - guidance shapes the acoustics, never the
+        length, which is decided before the first schedule step.
+        """
+        coefficients = guidance_coefficients(spk_guidance_scale, style_guidance_scale)
+        if coefficients == (0.0, 0.0, 1.0):
+            return None
+        for name, scale, dimension in (
+            ("spk_guidance_scale", spk_guidance_scale, self.spk_emb_dim),
+            ("style_guidance_scale", style_guidance_scale, self.style_emb_dim),
+        ):
+            if scale != 1.0 and dimension == 0:
+                raise ValueError(f"{name} is set, but this model has no condition for it to guide.")
+
+        branches = []
+        for coefficient, (drop_speaker, drop_style) in zip(coefficients, GUIDANCE_BRANCH_DROPS):
+            if coefficient == 0.0:
+                continue
+            if drop_speaker or drop_style:
+                features, _, _ = self.frontend(
+                    x,
+                    x_lengths,
+                    spk_vectors,
+                    style_vectors,
+                    drop_speaker=drop_speaker,
+                    drop_style=drop_style,
+                )
+            else:
+                features = phoneme_features
+            branches.append(
+                ConditionBranch(
+                    coefficient,
+                    self._expand_by_durations(durations, features, mel_max_length),
+                    drop_speaker,
+                    drop_style,
+                )
+            )
+        return branches
+
     @torch.inference_mode()
     def synthesise(
         self, 
@@ -430,6 +556,8 @@ class MoMoVoice(BaseLightningClass):
         style_vectors=None,
         generation_mode=None,
         return_alignment=True,
+        spk_guidance_scale=1.0,
+        style_guidance_scale=1.0,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -453,6 +581,14 @@ class MoMoVoice(BaseLightningClass):
             generation_mode (str, optional): ``parallel`` uses the full mel
                 sequence at each schedule step. ``causal`` uses a left-to-right
                 CFM-Forcing schedule and requires a CFM-Forcing-trained model.
+            spk_guidance_scale (float, optional): classifier-free guidance scale on the
+                speaker condition. 1.0 leaves it unamplified and costs one forward pass
+                per step; above 1.0 pushes the sample further towards the prompt's
+                voice, at one extra pass per step. Requires a checkpoint trained with
+                ``spk_drop_prob`` above zero.
+            style_guidance_scale (float, optional): the same for the style condition,
+                measured on top of the speaker so that it isolates what the style adds.
+                It shares the speaker's passes while the two scales agree.
 
         Returns:
             dict: {
@@ -488,6 +624,17 @@ class MoMoVoice(BaseLightningClass):
             spk_vectors=spk_vectors,
             style_vectors=style_vectors,
             generation_mode=generation_mode,
+            guidance=self._guidance_branches(
+                x,
+                x_lengths,
+                spk_vectors,
+                style_vectors,
+                phoneme_features,
+                durations,
+                int(y_max_length),
+                spk_guidance_scale,
+                style_guidance_scale,
+            ),
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 
@@ -541,10 +688,23 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, style_emb_dim)
             durations (torch.Tensor, optional): precomputed phoneme durations.
                 shape: (batch_size, max_text_length)
+
+        Classifier-free guidance, when ``spk_drop_prob``/``style_drop_prob``/
+        ``joint_drop_prob`` turn it on, replaces a condition with its learned null
+        vector for a random subset of the batch. Only the generator's flow-matching
+        loss is trained on those dropped items: the alignment and the duration
+        predictor keep both conditions, because a guided sample never drops them
+        either - it takes its durations and its frame grid from the conditional
+        frontend and guides only the acoustics.
         """
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
-        phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
+        drop_speaker, drop_style = sample_condition_dropout(
+            x.shape[0], self.spk_drop_prob, self.style_drop_prob, self.joint_drop_prob, x.device
+        )
+        phoneme_features, generator_features, logw, x_mask = self._frontend_views(
+            x, x_lengths, spk_vectors, style_vectors, drop_speaker, drop_style
+        )
         mu_x = self.frontend.alignment_prior(phoneme_features, x_mask)
         attn, y_mask = self._get_training_alignment(x, mu_x, x_mask, y, y_lengths, durations)
         logw_ = torch.log(1e-8 + torch.sum(attn.unsqueeze(1), -1)) * x_mask
@@ -553,13 +713,15 @@ class MoMoVoice(BaseLightningClass):
         
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
         mu_y = self._expand_phoneme_condition(attn, mu_x)
-        frame_condition = self._expand_phoneme_condition(attn, phoneme_features)
+        frame_condition = self._expand_phoneme_condition(attn, generator_features)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
             mask=y_mask,
             cond=frame_condition,
             spk_vectors=spk_vectors,
             style_vectors=style_vectors,
+            drop_speaker=drop_speaker,
+            drop_style=drop_style,
         )
         diff_loss = diff_loss * self.diff_loss_weight
 

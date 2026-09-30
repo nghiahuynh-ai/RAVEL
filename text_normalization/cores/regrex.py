@@ -1,6 +1,7 @@
 import re
 import constants
 from cores.reader import DateReader, TimeReader, NumberReader
+from cores.phone import URL_WITH_SCHEME, normalize_phone_numbers
 
 
 class RegrexNormalize:
@@ -13,9 +14,10 @@ class RegrexNormalize:
     def website(text: str) -> str:
         """Normalize website via regex"""
         # TODO: Implement this function
+        text = URL_WITH_SCHEME.sub(" link đính kèm ", text)
         for reg in constants.WebsiteRegular.REGREX:
             for match in re.compile(reg).finditer(text):
-                mtxt = f" link đính kèm "
+                mtxt = " link đính kèm "
                 text = text.replace(match.group(), mtxt)
         return text
 
@@ -25,7 +27,7 @@ class RegrexNormalize:
         # TODO: Implement this function
         for reg in constants.EmailRegular.REGREX:
             for match in re.compile(reg).finditer(text):
-                mtxt = f" link đính kèm "
+                mtxt = " link đính kèm "
                 text = text.replace(match.group(), mtxt)
         return text
 
@@ -223,14 +225,41 @@ class RegrexNormalize:
 
     @staticmethod
     def phone(text: str) -> str:
-        """Normalize phone via regex"""
-        for reg in constants.PhoneRegular.REGREX:
-            for match in re.compile(reg).finditer(text):
-                temp = match.group()
-                mtxt = NumberReader.number(temp)
-                text = text.replace(match.group(), mtxt)
+        """Read mobile numbers/codes before preprocessing changes their context."""
+        return normalize_phone_numbers(text)
 
-        return text
+    @staticmethod
+    def numeric_expressions(text: str) -> str:
+        """Read expressions before tokenization can split digits around e, : or ²."""
+        text = re.sub(
+            r"(?<![\w.])(\d+(?:[.,]\d+)?)[eE]\s*([+-]?\s*\d+)(?!\w)",
+            lambda m: f"{NumberReader.number(m[1])} nhân mười mũ "
+            f"{NumberReader.number(m[2].replace(' ', ''))}", text,
+        )
+        # Only unambiguous unary positions; do not turn binary "2 - 3" into "2 âm 3".
+        text = re.sub(
+            r"(^|[=:(*/])\s*([+\-−])\s*(?:\(\s*(\d+(?:[.,]\d+)?)\s*\)|(\d+(?:[.,]\d+)?))(?!\w)",
+            lambda m: f"{m[1]} {'dương' if m[2] == '+' else 'âm'} "
+            f"{NumberReader.number(m[3] or m[4])}", text,
+        )
+        text = re.sub(
+            r"(?i)\bsqrt\s*\(\s*(\d+(?:[.,]\d+)?)\s*\)",
+            lambda m: f"căn bậc hai của {NumberReader.number(m[1])}", text,
+        )
+        text = re.sub(
+            r"\(\s*(\d+(?:[.,]\d+)?)\s*\)",
+            lambda m: f" mở ngoặc {NumberReader.number(m[1])} đóng ngoặc ", text,
+        )
+        text = re.sub(r"(?<=\d)\s*\*\s*(?=[+\-]?\s*\d)", " nhân ", text)
+        # Recognizable clock times have already been consumed by time().
+        text = re.sub(
+            r"(?<![\w:])(\d+)\s*:\s*(\d+)(?![\w:])",
+            lambda m: f"{NumberReader.number(m[1])} chia {NumberReader.number(m[2])}", text,
+        )
+        return re.sub(
+            r"(?<!\w)(\d+)([²³])(?!\w)",
+            lambda m: f"{NumberReader.number(m[1])} mũ {'hai' if m[2] == '²' else 'ba'}", text,
+        )
 
     @staticmethod
     def continuous(text: str) -> str:
@@ -246,17 +275,19 @@ class RegrexNormalize:
         return text
 
 
-def normalize(text: str) -> str:
+def normalize(text: str, *, normalize_phone: bool = True) -> str:
+    if normalize_phone:
+        text = RegrexNormalize.phone(text)
     text = RegrexNormalize.website(text)
     text = RegrexNormalize.mail(text)
     text = RegrexNormalize.date(text)
     text = RegrexNormalize.year(text)
     text = RegrexNormalize.time(text)
+    text = RegrexNormalize.numeric_expressions(text)
     text = RegrexNormalize.score(text)
     text = RegrexNormalize.location(text)
     text = RegrexNormalize.meansure(text)
     text = RegrexNormalize.roman(text)
-    text = RegrexNormalize.phone(text)
     text = RegrexNormalize.continuous(text)
 
     return text

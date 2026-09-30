@@ -4,12 +4,18 @@ defaults:
 
 _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
 name: vctk
-train_filelist_path: /home/nghia-huynh/data/internal/unified-filelists-lt30s/train.txt
-valid_filelist_path: /home/nghia-huynh/data/internal/unified-filelists-lt30s/test.txt
+train_filelist_path: /astro/nghiahuynh/data/momovoice-vivoice-dolly-filelists/train_lt30s.txt
+valid_filelist_path: /astro/nghiahuynh/data/momovoice-vivoice-dolly-filelists/test_lt30s.txt
 batch_size: 16
 persistent_workers: False
 timeout: 0
 cleaners: [vietnamese_cleaners]
+# Match a speaker name in either the audio path or speaker-vector path. Exact
+# directory names and shell-style full-path globs are supported. Speakers not
+# listed here fall back to `cleaners` above.
+speaker_cleaners:
+  SPK00-F-HCM: [vietnamese_sgn_cleaners]
+  SPK01-F-HN: [vietnamese_hn_cleaners]
 lang: vi
 add_blank: True
 vocoder: vocos

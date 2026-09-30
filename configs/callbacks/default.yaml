@@ -3,4 +3,5 @@ defaults:
   - model_checkpoint_steps.yaml
   - model_summary.yaml
   - rich_progress_bar.yaml
+  - lr_monitor.yaml
   - _self_

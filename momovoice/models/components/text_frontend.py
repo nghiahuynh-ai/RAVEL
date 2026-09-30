@@ -5,6 +5,7 @@ import math
 import torch
 import torch.nn as nn
 
+from momovoice.models.components.conditioning import ConditionDropout
 from momovoice.utils.model import sequence_mask
 
 
@@ -126,12 +127,30 @@ class DurationPredictor(nn.Module):
 class TextFrontend(nn.Module):
     """Build phoneme features and durations."""
 
-    def __init__(self, frontend_params, duration_predictor_params, n_vocab, spk_emb_dim=0, style_emb_dim=0):
+    def __init__(
+        self,
+        frontend_params,
+        duration_predictor_params,
+        n_vocab,
+        spk_emb_dim=0,
+        style_emb_dim=0,
+        speaker_dropout=False,
+        style_dropout=False,
+    ):
         super().__init__()
         self.n_feats = frontend_params.n_feats
         self.n_channels = frontend_params.n_channels
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
+        # The frontend is the first of the two places a condition reaches the model, so
+        # a dropped condition has to be absent from the phoneme features as well: they
+        # are what the generator receives as its frame-aligned condition, and a speaker
+        # the prenet had already mixed in would still be there for the branch that is
+        # supposed to be without one.
+        self.condition_dropout = ConditionDropout(
+            spk_emb_dim if speaker_dropout else 0,
+            style_emb_dim if style_dropout else 0,
+        )
 
         self.embedding = torch.nn.Embedding(n_vocab, self.n_channels)
         torch.nn.init.normal_(self.embedding.weight, 0.0, self.n_channels**-0.5)
@@ -164,11 +183,18 @@ class TextFrontend(nn.Module):
         nn.init.normal_(self.alignment_projection.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.alignment_projection.bias)
 
-    def forward(self, x, x_lengths, spk_vectors=None, style_vectors=None):
-        """Return conditioned prenet phoneme features, predicted log durations, and mask."""
+    def forward(self, x, x_lengths, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
+        """Return conditioned prenet phoneme features, predicted log durations, and mask.
+
+        ``drop_speaker`` and ``drop_style`` select the items whose condition is replaced
+        by its learned null vector, for classifier-free guidance. The duration predictor
+        reads the same features, so a dropped item's durations are predicted without
+        that condition too - which is what makes the unconditional field an honest one.
+        """
         x = self.embedding(x) * math.sqrt(self.n_channels)
         x = torch.transpose(x, 1, -1)
         x_mask = torch.unsqueeze(sequence_mask(x_lengths, x.size(2)), 1).to(x.dtype)
+        spk_vectors, style_vectors = self.condition_dropout(spk_vectors, style_vectors, drop_speaker, drop_style)
         phoneme_features = self._mix_condition_vectors(x, spk_vectors, style_vectors)
         phoneme_features = self.prenet(phoneme_features, x_mask) * x_mask
         logw = self.duration_predictor(phoneme_features.detach(), x_mask)

@@ -1,4 +1,6 @@
+import os
 import random
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -7,6 +9,7 @@ import torch
 import torchaudio as ta
 import torchaudio.transforms as T
 from lightning import LightningDataModule
+from lightning.fabric.utilities.seed import pl_worker_init_function
 from torch.utils.data.dataloader import DataLoader
 
 from momovoice.data.filelist import (
@@ -17,8 +20,19 @@ from momovoice.data.filelist import (
     stack_style_vectors,
 )
 from momovoice.text import text_to_sequence
+from momovoice.text.speaker_cleaners import SpeakerCleanerSelector
 from momovoice.utils.audio import mel_spectrogram_torchaudio
 from momovoice.utils.utils import intersperse
+
+
+def _worker_init_fn(worker_id):
+    # Workers are forked while Rich's progress-bar thread may hold its console lock, and
+    # Lightning routes sys.stderr through that lock; the first warning a worker printed
+    # then deadlocked it forever. Write to the real streams instead.
+    sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+    # Setting worker_init_fn stops Lightning from injecting its own seeding, so chain it.
+    if int(os.environ.get("PL_SEED_WORKERS", 0)):
+        pl_worker_init_function(worker_id)
 
 
 class TextMelDataModule(LightningDataModule):
@@ -47,6 +61,7 @@ class TextMelDataModule(LightningDataModule):
         persistent_workers=None,
         timeout=0,
         prefetch_factor=None,
+        speaker_cleaners=None,
     ):
         super().__init__()
 
@@ -70,6 +85,7 @@ class TextMelDataModule(LightningDataModule):
         }
         if num_workers > 0:
             kwargs["persistent_workers"] = persistent_workers
+            kwargs["worker_init_fn"] = _worker_init_fn
             if self.hparams.prefetch_factor is not None:
                 kwargs["prefetch_factor"] = self.hparams.prefetch_factor
         return kwargs
@@ -98,6 +114,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.seed,
             self.hparams.load_durations,
             self.hparams.peak_normalize,
+            speaker_cleaners=self.hparams.speaker_cleaners,
         )
         self.validset = TextMelDataset(  # pylint: disable=attribute-defined-outside-init
             self.hparams.valid_filelist_path,
@@ -115,6 +132,7 @@ class TextMelDataModule(LightningDataModule):
             self.hparams.seed,
             self.hparams.load_durations,
             self.hparams.peak_normalize,
+            speaker_cleaners=self.hparams.speaker_cleaners,
         )
 
     def train_dataloader(self):
@@ -160,9 +178,11 @@ class TextMelDataset(torch.utils.data.Dataset):
         seed=None,
         load_durations=False,
         peak_normalize=True,
+        speaker_cleaners=None,
     ):
         self.metadata = parse_filelist(filelist_path)
-        self.cleaners = self._normalize_cleaners(cleaners)
+        self.cleaner_selector = SpeakerCleanerSelector(cleaners, lang, speaker_cleaners)
+        self.cleaners = self.cleaner_selector.cleaners
         self.lang = lang
         self.add_blank = add_blank
         self.vocoder = vocoder
@@ -182,15 +202,14 @@ class TextMelDataset(torch.utils.data.Dataset):
         random.seed(seed)
         random.shuffle(self.metadata)
 
-    @staticmethod
-    def _normalize_cleaners(cleaners):
-        if isinstance(cleaners, str):
-            return [cleaners]
-        return list(cleaners)
-
     def get_datapoint(self, metadata):
         filepath, speaker_vector_path, style_vector_path, text = metadata
-        text, cleaned_text = self.get_text(text, add_blank=self.add_blank)
+        text, cleaned_text = self.get_text(
+            text,
+            add_blank=self.add_blank,
+            speaker_vector_path=speaker_vector_path,
+            audio_path=filepath,
+        )
         mel = self.get_mel(filepath)
         speaker_vector = self.get_speaker_vector(speaker_vector_path)
         style_vector = self.get_style_vector(style_vector_path)
@@ -255,9 +274,10 @@ class TextMelDataset(torch.utils.data.Dataset):
             padding="center",
         ).squeeze(0)
 
-    def get_text(self, text, add_blank=True):
-        text_norm, cleaned_text = text_to_sequence(text, self.lang, self.cleaners)
-        if self.add_blank:
+    def get_text(self, text, add_blank=True, speaker_vector_path=None, audio_path=None):
+        cleaners = self.cleaner_selector(speaker_vector_path, audio_path)
+        text_norm, cleaned_text = text_to_sequence(text, self.lang, cleaners)
+        if add_blank:
             text_norm = intersperse(text_norm, 0)
         text_norm = torch.IntTensor(text_norm)
         return text_norm, cleaned_text

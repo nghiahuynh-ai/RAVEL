@@ -63,6 +63,63 @@ before its built-in normalization rules. The file is checked for changes on ever
 normalization request, so additions and updates are used without restarting the
 calling process. Invalid entries are ignored and do not stop text normalization.
 
+## Phone numbers and numeric codes
+
+Vietnamese mobile numbers are read one digit at a time, including every zero:
+
+```text
+0912345678         -> không chín một hai ba bốn năm sáu bảy tám
+Mã đơn: 0912345678 -> mã đơn: không chín một hai ba bốn năm sáu bảy tám
+```
+
+Recognition requires exactly 10 ASCII digits in domestic form and one of these
+three-digit prefixes:
+
+```text
+032–039
+052, 055, 056, 058, 059
+070, 076–079
+081–089
+090–094, 096–099
+```
+
+- Contiguous numbers/codes do not require a phone label.
+- Grouped domestic numbers require a phone/code label such as
+  `SĐT:`, `điện thoại:`, `gọi`, `liên hệ:`, `mã đơn:` or `số tài khoản:`.
+  Natural variants such as `SĐT của tôi là`, `Gọi cho tôi qua số`, `Mã giảm giá:`,
+  `SDT:` and `Số TK:` are supported, including repeated whitespace within labels.
+  A label can carry across a list of complete valid numbers separated by commas,
+  semicolons, `/`, whitespace, `và` or `hoặc`. A numeric expression or unit at the
+  end of the list prevents interpreting an arithmetic operand as a list member.
+  Supported groupings are `091 234 5678`, `0912 345 678` and `0912 34 56 78`,
+  with consistent single spaces (including nonbreaking spaces), dots or hyphens.
+- Explicit `+84` numbers are validated against the corresponding domestic number.
+  `+84912345678`, `+84 912 345 678` and `+84 91 234 5678` are supported; reading
+  preserves the country code: `cộng tám bốn chín một ...`.
+- Quantity labels, units/currencies, arithmetic expressions (including Unicode
+  operators and parentheses), decimal/fraction
+  fragments, longer digit strings, URLs and emails are excluded from this rule.
+  The existing normalization rules still process excluded text.
+  Explicit phone/code labels take priority over ambiguous words in phrases such as
+  `gọi ... ngày mai`, `gọi ... cái đã` or `mã giảm giá: ...`. Physical units and
+  arithmetic remain quantity contexts even when a phone label appears earlier.
+- Invisible format characters cannot delimit a shorter phone inside a longer
+  number. They are handled before downstream token reading can join words to digits.
+- Grouping never joins lines or table columns separated by tabs. Landlines,
+  service numbers, masked numbers and obsolete mobile formats are outside this rule.
+
+Phone recognition runs on the original input in `pre_process()`, before whitespace
+and punctuation changes, and before the generic number/measurement rules. The
+standalone `cores.regrex.normalize()` entry point also performs phone recognition.
+These rules intentionally favor precision: unlabeled grouped numbers are not
+automatically treated as phones, and context-free numeric codes that match a mobile
+number are deliberately read the same way as phones.
+
+Bare `1. 0912345678` and `- 0912345678` remain ambiguous between list markers and
+numeric notation. Add a phone/code label to select a digit reading explicitly.
+The audit runner `scripts/audit_phone_normalization.py` records each processing
+stage using real VnCoreNLP and can compare results with `--baseline <results.json>`.
+
 ## Project Structure
 
 ```

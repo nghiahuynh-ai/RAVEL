@@ -117,12 +117,33 @@ class RomanRegular:
 
 
 class PhoneRegular:
-    REGREX = [
-        r"([^(\w|\d|\.)]|^)((\+\d{1,3})|0)[-\s.]?\d{1,3}[-\s.]?\d{3}[-\s.]?\d{4}\b",
-        r"([^(\w|\d|\.)]|^)((\+\d{1,3})|0)[-\s.]?\d{2,3}[-\s.]?\d{2}[- .]?\d{2}[- .]?\d{2}\b",
-        r"([^(\w|\d|\.)]|^)((\+\d{1,3})|0)[-\s.]?\d{1,3}[-\s.]?\d{1,2}[-\s.]?\d{2,3}[-\s.]?\d{3}\b",
-        r"\b1[89]00[\s\.]?[\d\s\.]{4,8}\b",
-    ]
+    # Domestic mobile numbers only; codes with the same shape share the reading.
+    MOBILE = r"0(?:3[2-9]|5[25689]|7[06789]|8[1-9]|9[0-46-9])[0-9]{7}"
+    # Match whole candidates, then validate the prefix and surrounding context.
+    # Backreferences require consistent separators. Spaces never cross lines/tabs.
+    CANDIDATE = (
+        r"(?<!\w)(?:"
+        r"0[0-9]{9}|"
+        r"0[0-9]{2}(?P<local3>[ .\-\xa0])[0-9]{3}(?P=local3)[0-9]{4}|"
+        r"0[0-9]{3}(?P<local4>[ .\-\xa0])[0-9]{3}(?P=local4)[0-9]{3}|"
+        r"0[0-9]{3}(?P<pairs>[ .\-\xa0])[0-9]{2}(?P=pairs)[0-9]{2}(?P=pairs)[0-9]{2}|"
+        r"\+84[ \xa0]?(?:[0-9]{9}|"
+        r"[0-9]{3}(?P<int3>[ .\-\xa0])[0-9]{3}(?P=int3)[0-9]{3}|"
+        r"[0-9]{2}(?P<int2>[ .\-\xa0])[0-9]{3}(?P=int2)[0-9]{4})"
+        r")(?!\w)"
+    )
+    READING_CONTEXT = (
+        r"(?i)\b(?:(?:số )?(?:điện thoại|liên hệ|tài khoản|tk)|sđt|sdt|đt|hotline|tel|phone|call|"
+        r"gọi(?: cho (?:tôi|mình|anh|chị|em|bạn))?(?: qua)?(?: số| đến)?|"
+        r"liên hệ(?: qua)?(?: số)?|zalo|stk|"
+        r"mã(?: đơn(?: hàng| giá)?| giao dịch| khách hàng| sản phẩm| giảm giá)?)"
+        r"(?: của (?:tôi|mình|anh|chị|em|bạn|khách hàng))?(?: là)?"
+        r" *(?:[:=\-] *)?(?:[(\[] *)?\Z"
+    )
+    QUANTITY_CONTEXT = (
+        r"(?i)\b(?:số lượng|số tiền|giá(?: trị| bán)?|doanh thu|chi phí|khối lượng|diện tích|"
+        r"tổng(?: cộng)?)(?: là)? *(?:[:=] *)?\Z"
+    )
 
 
 class ContinuosRegular:

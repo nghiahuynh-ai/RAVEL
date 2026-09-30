@@ -156,6 +156,36 @@ are what `scripts/extract_speaker_vectors.py` and `scripts/extract_style_vectors
 written, so a later run can name them in a filelist or pass them to `generate_by_metadata.py`
 directly.
 
+### Classifier-free guidance
+
+MoMoVoice conditions on two vectors, and each can be guided on its own at sampling time.
+`--spk-guidance-scale` pushes the sample towards the prompt's voice and `--style-guidance-scale`
+towards its delivery; both default to `1.0`, which leaves the model's own prediction alone. They
+work in `generate.py`, `generate_by_metadata.py`, `generate_long_by_metadata.py` and `momovoice-tts`:
+
+```bash
+python generate.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --output-dir outputs/demo \
+  --speaker-audio prompts/speaker.wav \
+  --style-description "an excited young woman speaking quickly" \
+  --spk-guidance-scale 1.5 \
+  --style-guidance-scale 3.0 \
+  --text "Xin chào, đây là MoMoVoice."
+```
+
+Guidance re-runs the generator under several conditionings per schedule step and extrapolates away
+from the ones that are missing a condition, so it costs forward passes: one per step at `1.0, 1.0`,
+two while the two scales agree, and three when they differ. Raising a scale sharpens adherence to
+that condition but eventually pushes the sample off the data distribution, so treat `1.0` to `3.0`
+as the working range and listen before going further. Durations come from the conditional frontend
+and are settled before the first step, so guidance changes how an utterance sounds, never how long
+it is.
+
+Only a checkpoint trained with condition dropout can be guided; anything else raises an error
+naming the setting to turn on. Sampling such a checkpoint at scale `1.0` is exactly what it was
+before guidance existed, down to the bit.
+
 ## Training
 
 Training is configured through Hydra. The included Vietnamese experiment is `spk00_f_hcm`; it expects data paths and statistics configured in [`configs/data/spk00_f_hcm.yaml`](configs/data/spk00_f_hcm.yaml).
@@ -171,6 +201,32 @@ Before launching a run, update the selected data configuration with the paths to
 ```
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
+
+### Per-speaker text cleaners
+
+Multispeaker data can select a cleaner from the audio and speaker-vector paths
+without changing the four-field file-list format. Set a default pipeline and add
+speaker-specific overrides to the data configuration:
+
+```yaml
+cleaners: [vietnamese_cleaners]
+speaker_cleaners:
+  SPK00: [vietnamese_sgn_cleaners]
+  SPK01: [vietnamese_hn_cleaners]
+  "*/SPK02/*": [vietnamese_sgn_cleaners]
+```
+
+`vietnamese_hn_cleaners` is the Hanoi pipeline and
+`vietnamese_sgn_cleaners` is the Saigon pipeline. The default
+`vietnamese_cleaners` is a hybrid: it preserves Hanoi phonemes except that the
+`d`, `r`, and `tr` onsets use their Saigon pronunciations.
+
+A key can be an exact speaker-vector path, a directory name in either path, or a
+shell-style glob over either full path. Exact speaker-vector paths take priority;
+an unmatched speaker uses `cleaners`. Multiple matching rules are allowed when
+they select the same pipeline and rejected when they disagree. New speakers can
+therefore share an existing dialect pipeline, while a new dialect only requires
+a cleaner function and another configuration entry.
 
 ### Preparing conditioning vectors
 
@@ -204,6 +260,35 @@ python scripts/extract_style_vectors.py \
   --batch-size 8 \
   --device cuda
 ```
+
+### Training for classifier-free guidance
+
+Guidance needs the model to know what it predicts *without* a condition, so training replaces one
+with a learned null vector for part of each batch. Three probabilities in
+[`configs/model/momovoice.yaml`](configs/model/momovoice.yaml) control it:
+
+| Option | Default | Description |
+| --- | ---: | --- |
+| `spk_drop_prob` | `0.1` | Probability of dropping the speaker condition for a training item. |
+| `style_drop_prob` | `0.1` | The same for the style condition, drawn independently. |
+| `joint_drop_prob` | `0.1` | Probability of dropping both at once. |
+
+`joint_drop_prob` earns its place: a guided step extrapolates from the branch with *neither*
+condition, and independent draws would produce that combination only `spk_drop_prob *
+style_drop_prob` of the time — one item in a hundred at the defaults, too few to learn the field
+the guidance is measured against.
+
+A dropped condition is absent everywhere it would otherwise enter: the frontend stops mixing it
+into the phoneme features and the generator stops adding it to the flow-time embedding, each with
+its own learned null vector. The alignment and the duration predictor keep both conditions, because
+a guided sample never drops them either — it takes its frame grid from the conditional frontend and
+guides only the acoustics. Set all three to `0` to train exactly as before; the null vectors are
+only created for a condition a run actually drops, so a model trained that way carries no extra
+weights and its checkpoints keep loading unchanged.
+
+Turning guidance on for an existing checkpoint adds those vectors, which makes it an architecture
+migration rather than a resume: warm-start it with `load_pretrained_weights`, which reports and
+skips what does not match, and fine-tune until the null vectors have settled.
 
 ### Other experiments
 

@@ -3,6 +3,7 @@ from abc import ABC
 import torch
 import torch.nn.functional as F
 
+from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
 from momovoice.utils.pylogger import get_pylogger
 
@@ -16,12 +17,22 @@ class BASECFM(torch.nn.Module, ABC):
         cfm_params,
         spk_emb_dim=0,
         style_emb_dim=0,
+        speaker_dropout=False,
+        style_dropout=False,
     ):
         super().__init__()
         self.n_feats = n_feats
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
         self.solver = cfm_params.solver
+        # The generator is the second place a condition reaches the model, through the
+        # flow-time embedding that modulates every DiT block. It keeps its own null
+        # vectors rather than sharing the frontend's: the two see the condition at
+        # different points and have no reason to represent its absence identically.
+        self.condition_dropout = ConditionDropout(
+            spk_emb_dim if speaker_dropout else 0,
+            style_emb_dim if style_dropout else 0,
+        )
 
         self.estimator = None
 
@@ -35,6 +46,7 @@ class BASECFM(torch.nn.Module, ABC):
         spk_vectors=None,
         style_vectors=None,
         generation_mode=None,
+        guidance=None,
     ):
         """Generate a mel-spectrogram from pure Gaussian noise.
 
@@ -49,6 +61,9 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, spk_emb_dim)
             style_vectors (torch.Tensor, optional): style vectors.
                 shape: (batch_size, style_emb_dim)
+            guidance (list[ConditionBranch], optional): classifier-free guidance
+                branches. Each step's velocity becomes their coefficient-weighted sum
+                instead of a single conditional estimate.
         Returns:
             sample: generated mel-spectrogram
                 shape: (batch_size, n_feats, mel_timesteps)
@@ -72,9 +87,7 @@ class BASECFM(torch.nn.Module, ABC):
             x0,
             t_span=t_span,
             mask=mask,
-            spk_vectors=spk_vectors,
-            style_vectors=style_vectors,
-            cond=cond,
+            branches=self._prepare_branches(cond, spk_vectors, style_vectors, guidance),
         )
 
     @staticmethod
@@ -111,7 +124,56 @@ class BASECFM(torch.nn.Module, ABC):
         if not torch.is_floating_point(vectors):
             raise ValueError(f"{label} must use a floating-point dtype.")
 
-    def solve_euler(self, x, t_span, mask, spk_vectors=None, style_vectors=None, cond=None):
+    def _prepare_branches(self, cond, spk_vectors, style_vectors, guidance):
+        """Resolve a guided step's branches into the arguments each estimator call takes.
+
+        Without guidance there is one branch - the conditioning as it was given,
+        weighted one - so an unguided sample keeps costing exactly one forward pass per
+        step. The null substitution happens here rather than inside the loop because a
+        branch's conditioning does not change along the trajectory.
+        """
+        branches = [ConditionBranch(1.0, cond)] if guidance is None else list(guidance)
+        if not branches:
+            raise ValueError("Guidance must name at least one branch to evaluate.")
+
+        prepared = []
+        for branch in branches:
+            if branch.cond.shape != cond.shape:
+                raise ValueError(
+                    "Every guidance branch must condition on the same frame grid: got "
+                    f"{tuple(branch.cond.shape)} against {tuple(cond.shape)}."
+                )
+            branch_spk, branch_style = self.condition_dropout(
+                spk_vectors, style_vectors, branch.drop_speaker, branch.drop_style
+            )
+            prepared.append((branch.coefficient, branch.cond, branch_spk, branch_style))
+        return prepared
+
+    def _guided_velocity(self, x, mask, t, branches, **estimator_kwargs):
+        """Velocity at ``x``: every branch's estimate, added with its coefficient.
+
+        The branches are evaluated one after another rather than stacked into one
+        batch. The arithmetic is the same either way, and keeping them separate holds
+        the peak activation memory of a step at what an unguided step already costs,
+        which matters because the callers size their batches against a whole
+        utterance's worth of frames.
+        """
+        velocity = None
+        for coefficient, cond, spk_vectors, style_vectors in branches:
+            estimate = self.estimator(
+                x,
+                mask,
+                t,
+                spk_vectors=spk_vectors,
+                style_vectors=style_vectors,
+                cond=cond,
+                **estimator_kwargs,
+            )
+            estimate = estimate * coefficient
+            velocity = estimate if velocity is None else velocity + estimate
+        return velocity
+
+    def solve_euler(self, x, t_span, mask, branches):
         """
         Fixed euler solver for ODEs.
         Args:
@@ -120,24 +182,13 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (n_timesteps + 1,)
             mask (torch.Tensor): output_mask
                 shape: (batch_size, 1, mel_timesteps)
-            spk_vectors (torch.Tensor, optional): speaker vectors.
-                shape: (batch_size, spk_emb_dim)
-            style_vectors (torch.Tensor, optional): style vectors.
-                shape: (batch_size, style_emb_dim)
-            cond (torch.Tensor): frame-aligned phoneme condition.
-                shape: (batch_size, condition_channels, mel_timesteps)
+            branches (list): ``(coefficient, cond, spk_vectors, style_vectors)`` per
+                guidance branch, as returned by :meth:`_prepare_branches`.
         """
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
 
         for step in range(1, len(t_span)):
-            dphi_dt = self.estimator(
-                x,
-                mask,
-                t,
-                spk_vectors=spk_vectors,
-                style_vectors=style_vectors,
-                cond=cond,
-            )
+            dphi_dt = self._guided_velocity(x, mask, t, branches)
 
             x = x + dt * dphi_dt
             t = t + dt
@@ -146,7 +197,7 @@ class BASECFM(torch.nn.Module, ABC):
 
         return x
 
-    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None):
+    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
         """Computes diffusion loss
 
         Args:
@@ -160,6 +211,11 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, spk_emb_dim)
             style_vectors (torch.Tensor, optional): style vectors.
                 shape: (batch_size, style_emb_dim)
+            drop_speaker (torch.Tensor, optional): items whose speaker condition is
+                replaced by the learned null vector, for classifier-free guidance.
+                shape: (batch_size,)
+            drop_style (torch.Tensor, optional): the same for the style condition.
+                shape: (batch_size,)
 
         Returns:
             loss: conditional flow matching loss
@@ -169,6 +225,7 @@ class BASECFM(torch.nn.Module, ABC):
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
+        spk_vectors, style_vectors = self.condition_dropout(spk_vectors, style_vectors, drop_speaker, drop_style)
         if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
             raise ValueError(
                 "Target mel and condition must have the same batch size and frame length: "
@@ -209,12 +266,16 @@ class FlowMatchingGenerator(BASECFM):
         generator_params,
         spk_emb_dim=0,
         style_emb_dim=0,
+        speaker_dropout=False,
+        style_dropout=False,
     ):
         super().__init__(
             n_feats=in_channels,
             cfm_params=cfm_params,
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
+            speaker_dropout=speaker_dropout,
+            style_dropout=style_dropout,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -249,12 +310,16 @@ class CFMForcingGenerator(BASECFM):
         generator_params,
         spk_emb_dim=0,
         style_emb_dim=0,
+        speaker_dropout=False,
+        style_dropout=False,
     ):
         super().__init__(
             n_feats=in_channels,
             cfm_params=cfm_params,
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
+            speaker_dropout=speaker_dropout,
+            style_dropout=style_dropout,
         )
 
         self.inference_mode = getattr(cfm_params, "inference_mode", "parallel")
@@ -348,6 +413,7 @@ class CFMForcingGenerator(BASECFM):
         spk_vectors=None,
         style_vectors=None,
         generation_mode=None,
+        guidance=None,
     ):
         """Generate a mel spectrogram with a parallel or causal CFM schedule."""
         if n_timesteps <= 0:
@@ -371,27 +437,21 @@ class CFMForcingGenerator(BASECFM):
         else:
             schedule = self._causal_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype)
 
+        branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
         for target_time in schedule:
-            velocity = self.estimator(
-                x,
-                mask,
-                current_time,
-                spk_vectors=spk_vectors,
-                style_vectors=style_vectors,
-                cond=cond,
-                causal=mode == "causal",
-            )
+            velocity = self._guided_velocity(x, mask, current_time, branches, causal=mode == "causal")
             dt = (target_time - current_time).unsqueeze(1)
             x = x + dt * velocity
             current_time = target_time
 
         return x * mask
 
-    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None):
+    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
         """Conditional flow-matching loss over independently scheduled frames."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
+        spk_vectors, style_vectors = self.condition_dropout(spk_vectors, style_vectors, drop_speaker, drop_style)
         if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
             raise ValueError(
                 "Target mel and condition must have the same batch size and frame length: "

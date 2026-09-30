@@ -70,10 +70,12 @@ class NumberReader:
     @staticmethod
     def number(istring: str, is_decimal: bool = True) -> str:
         """Đọc số bất kỳ"""
+        istring = istring.strip()
+        if not istring:
+            return ""
         ostring = ""
         if istring.startswith("-"):
-            ostring += " âm "
-            istring = istring[1:]
+            return "âm " + NumberReader.number(istring[1:], is_decimal=is_decimal)
         elif "+" in istring or "-" in istring:
             _string = istring.replace("-", " trừ ").replace("+", " cộng ").split()
             ostring = " ".join(
@@ -120,8 +122,18 @@ class NumberReader:
             else:
                 _string = istring.split("/")
                 ostring = " trên ".join([NumberReader.number(x) for x in _string])
-        else:
+        elif istring.isdecimal():
             ostring += NumberReader.small_number(istring)
+        else:
+            # Mixed identifiers must not be passed to int(). Preserve their digit
+            # sequences and spell letters rather than dropping the unknown token.
+            parts = re.findall(r"\d+|[^\W\d_]+|[^\w\s]|_", istring)
+            ostring = " ".join(
+                NumberReader.digit(part) if part.isdecimal()
+                else WordReader.upper(part.upper(), use_dictionary=False) if part.isalpha()
+                else constants.PunctuationCharset.READER.get(part, part)
+                for part in parts
+            )
 
         return ostring
 
