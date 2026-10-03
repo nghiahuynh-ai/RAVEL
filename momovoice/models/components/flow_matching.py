@@ -1,4 +1,6 @@
 from abc import ABC
+from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
@@ -8,6 +10,18 @@ from momovoice.models.components.generator import Generator
 from momovoice.utils.pylogger import get_pylogger
 
 log = get_pylogger(__name__)
+
+
+@dataclass
+class StreamingMelWindow:
+    mel: torch.Tensor
+    start: int
+    prefix_length: int
+    output_length: int
+
+    @property
+    def output(self):
+        return self.mel[:, :, self.prefix_length : self.prefix_length + self.output_length]
 
 
 class BASECFM(torch.nn.Module, ABC):
@@ -70,18 +84,21 @@ class BASECFM(torch.nn.Module, ABC):
         """
         if generation_mode not in (None, "parallel"):
             raise ValueError(
-                "Causal generation requires cfm.mode=cfm_forcing and a checkpoint trained with that mode."
+                "Streaming generation requires cfm.mode=cfm_forcing and a checkpoint trained with that mode."
             )
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, cond.shape[0])
         self._validate_style_vectors(style_vectors, cond.shape[0])
-        x0 = torch.randn(
-            cond.shape[0],
-            self.n_feats,
-            cond.shape[-1],
-            device=cond.device,
-            dtype=cond.dtype,
-        ) * temperature
+        x0 = (
+            torch.randn(
+                cond.shape[0],
+                self.n_feats,
+                cond.shape[-1],
+                device=cond.device,
+                dtype=cond.dtype,
+            )
+            * temperature
+        )
         t_span = torch.linspace(0, 1, n_timesteps + 1, device=cond.device, dtype=cond.dtype)
         return self.solve_euler(
             x0,
@@ -250,9 +267,7 @@ class BASECFM(torch.nn.Module, ABC):
             ),
             u,
             reduction="sum",
-        ) / (
-            torch.sum(mask) * u.shape[1]
-        )
+        ) / (torch.sum(mask) * u.shape[1])
         return loss, xt
 
 
@@ -289,17 +304,15 @@ class FlowMatchingGenerator(BASECFM):
 
 
 class CFMForcingGenerator(BASECFM):
-    """Schedule-aware CFM model with parallel and causal generation.
+    """CFM with full-sequence or bounded-window, prefix-conditioned generation.
 
-    Each mel frame is conditioned on its own flow time.  CFM interpolates from
-    Gaussian noise at time zero to the target mel at time one.  In causal mode,
-    completed chunks are clean context, the active chunk advances through the
-    flow, and future chunks remain noisy.  The lower-triangular acoustic mask
-    ensures a frame never reads noisy future frames.
+    Streaming freezes the last context frames already emitted at t=1, jointly
+    denoises the current chunk and lookahead, then discards the lookahead. All
+    frames within a window can attend to each other; there is no KV cache.
     """
 
-    _VALID_MODES = {"parallel", "causal"}
-    _VALID_TRAIN_SCHEDULES = {"parallel", "causal", "mixed"}
+    _VALID_MODES = {"parallel", "streaming"}
+    _VALID_TRAIN_SCHEDULES = {"parallel", "streaming", "mixed"}
 
     def __init__(
         self,
@@ -312,6 +325,8 @@ class CFMForcingGenerator(BASECFM):
         style_emb_dim=0,
         speaker_dropout=False,
         style_dropout=False,
+        sample_rate=24000,
+        hop_length=256,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -321,20 +336,33 @@ class CFMForcingGenerator(BASECFM):
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
         )
-
+        self.sample_rate = sample_rate
+        self.hop_length = hop_length
+        if sample_rate <= 0 or hop_length <= 0:
+            raise ValueError("sample_rate and hop_length must be positive.")
         self.inference_mode = getattr(cfm_params, "inference_mode", "parallel")
         self.train_schedule = getattr(cfm_params, "train_schedule", "mixed")
-        self.causal_training_probability = float(getattr(cfm_params, "causal_training_probability", 0.5))
-        self.causal_chunk_size = int(getattr(cfm_params, "causal_chunk_size", 16))
-
+        # Migrate serialized checkpoint settings, but expose only the new mode.
+        if self.inference_mode == "causal" or self.train_schedule == "causal":
+            log.warning("Migrating causal checkpoint settings to streaming; fine-tune with streaming windows.")
+        self.inference_mode = "streaming" if self.inference_mode == "causal" else self.inference_mode
+        self.train_schedule = "streaming" if self.train_schedule == "causal" else self.train_schedule
+        self.streaming_training_probability = float(
+            getattr(
+                cfm_params, "streaming_training_probability", getattr(cfm_params, "causal_training_probability", 0.5)
+            )
+        )
         if self.inference_mode not in self._VALID_MODES:
             raise ValueError(f"Unknown CFM-Forcing inference mode: {self.inference_mode}.")
         if self.train_schedule not in self._VALID_TRAIN_SCHEDULES:
             raise ValueError(f"Unknown CFM-Forcing training schedule: {self.train_schedule}.")
-        if not 0.0 <= self.causal_training_probability <= 1.0:
-            raise ValueError("causal_training_probability must be in [0, 1].")
-        if self.causal_chunk_size <= 0:
-            raise ValueError("causal_chunk_size must be positive.")
+        if not 0.0 <= self.streaming_training_probability <= 1.0:
+            raise ValueError("streaming_training_probability must be in [0, 1].")
+        self.configure_streaming(
+            chunk_duration=getattr(cfm_params, "streaming_chunk_duration", 0.64),
+            context_duration=getattr(cfm_params, "streaming_context_duration", 0.32),
+            lookahead_duration=getattr(cfm_params, "streaming_lookahead_duration", 0.32),
+        )
 
         generator_kwargs = dict(generator_params)
         generator_kwargs["local_time_conditioning"] = True
@@ -346,62 +374,137 @@ class CFMForcingGenerator(BASECFM):
             **generator_kwargs,
         )
 
-    def _sample_times(self, batch_size, length, device, dtype, causal):
-        """Sample local CFM times, matching parallel or causal generation rows."""
-        if not causal:
-            return torch.rand((batch_size, 1), device=device, dtype=dtype).expand(batch_size, length).clone()
-
-        # Completed chunks are clean CFM context (t=1), the active chunk has
-        # independently sampled noise levels, and future chunks remain pure
-        # noise (t=0).  This gives causal training the same information shape
-        # used during left-to-right sampling.
-        times = torch.rand((batch_size, length), device=device, dtype=dtype)
-        n_chunks = (length + self.causal_chunk_size - 1) // self.causal_chunk_size
-        frontier = torch.randint(n_chunks, (batch_size, 1), device=device)
-        chunk_index = (torch.arange(length, device=device) // self.causal_chunk_size).unsqueeze(0)
-        completed = chunk_index < frontier
-        future = chunk_index > frontier
-        times = torch.where(completed, torch.ones_like(times), times)
-        return torch.where(future, torch.zeros_like(times), times)
+    def configure_streaming(self, chunk_duration=None, context_duration=None, lookahead_duration=None):
+        """Set window durations in seconds, rounded to the nearest mel frame."""
+        durations = {
+            "chunk": chunk_duration,
+            "context": context_duration,
+            "lookahead": lookahead_duration,
+        }
+        frames = {}
+        for name, duration in durations.items():
+            if duration is None:
+                duration = getattr(self, f"streaming_{name}_duration")
+            duration = float(duration)
+            if not math.isfinite(duration) or duration < 0 or (name == "chunk" and duration == 0):
+                raise ValueError(
+                    f"streaming_{name}_duration must be finite and {'positive' if name == 'chunk' else 'non-negative'}."
+                )
+            durations[name] = duration
+            frames[name] = max(1 if duration > 0 else 0, round(duration * self.sample_rate / self.hop_length))
+        if durations["context"] > durations["chunk"]:
+            raise ValueError("streaming_context_duration must not exceed streaming_chunk_duration.")
+        for name in durations:
+            setattr(self, f"streaming_{name}_duration", durations[name])
+            setattr(self, f"streaming_{name}_size", frames[name])
 
     def _sample_training_schedule(self, batch_size, length, device, dtype):
-        if self.train_schedule == "parallel":
-            causal = False
-        elif self.train_schedule == "causal":
-            causal = True
-        else:
-            causal = bool(torch.rand((), device=device) < self.causal_training_probability)
-        times = self._sample_times(batch_size, length, device, dtype, causal=causal)
-        return times, causal
+        streaming = self.train_schedule == "streaming" or (
+            self.train_schedule == "mixed" and bool(torch.rand((), device=device) < self.streaming_training_probability)
+        )
+        # All newly generated frames (including lookahead) share one flow time.
+        times = torch.rand((batch_size, 1), device=device, dtype=dtype).expand(batch_size, length).clone()
+        return times, streaming
+
+    def _sample_training_window(self, x1, mask, cond, times):
+        """Sample one inference-shaped window per item; train only its suffix.
+
+        Clean ground-truth prefixes are teacher-forced context. Variable-length
+        items choose their own valid chunk and pad only within the bounded window.
+        """
+        batch, _, length = x1.shape
+        valid_lengths = mask[:, 0].bool().sum(-1)
+        chunk = self.streaming_chunk_size
+        n_chunks = ((valid_lengths + chunk - 1) // chunk).clamp_min(1)
+        starts = (torch.rand(batch, device=x1.device) * n_chunks).long() * chunk
+        left = (starts - self.streaming_context_size).clamp_min(0)
+        right = torch.minimum(starts + chunk + self.streaming_lookahead_size, valid_lengths)
+        width = min(length, self.streaming_context_size + chunk + self.streaming_lookahead_size)
+        indices = left[:, None] + torch.arange(width, device=x1.device)
+        valid = indices < right[:, None]
+        active = indices >= starts[:, None]
+        indices = indices.clamp_max(length - 1)
+
+        def gather(tensor):
+            return tensor.gather(2, indices[:, None].expand(-1, tensor.shape[1], -1))
+
+        window_mask = gather(mask) * valid[:, None]
+        loss_mask = window_mask * active[:, None]
+        times = times[:, :1].expand(-1, width).clone()
+        times = torch.where(active, times, torch.ones_like(times))
+        return gather(x1) * window_mask, window_mask, gather(cond) * window_mask, times, loss_mask
 
     def _parallel_schedule(self, batch_size, length, n_timesteps, device, dtype):
-        schedule = []
         for step in range(1, n_timesteps + 1):
-            target_time = step / n_timesteps
-            schedule.append(torch.full((batch_size, length), target_time, device=device, dtype=dtype))
-        return schedule
-
-    def _causal_schedule(self, batch_size, length, n_timesteps, device, dtype):
-        """Return a strict causal schedule with ``n_timesteps`` updates per chunk."""
-        n_chunks = (length + self.causal_chunk_size - 1) // self.causal_chunk_size
-        chunk_index = torch.arange(length, device=device) // self.causal_chunk_size
-        schedule = []
-        for chunk in range(n_chunks):
-            completed = chunk_index < chunk
-            active = chunk_index == chunk
-            for step in range(1, n_timesteps + 1):
-                active_time = step / n_timesteps
-                target = torch.zeros(length, device=device, dtype=dtype)
-                target = torch.where(completed, torch.ones_like(target), target)
-                target = torch.where(active, torch.full_like(target, active_time), target)
-                schedule.append(target.unsqueeze(0).expand(batch_size, -1))
-        return schedule
+            yield torch.full((batch_size, length), step / n_timesteps, device=device, dtype=dtype)
 
     def _resolve_generation_mode(self, generation_mode):
         mode = generation_mode or self.inference_mode
         if mode not in self._VALID_MODES:
             raise ValueError(f"generation_mode must be one of {sorted(self._VALID_MODES)}, got {mode!r}.")
         return mode
+
+    def _validate_generation(self, cond, mask, n_timesteps, spk_vectors, style_vectors):
+        if n_timesteps <= 0:
+            raise ValueError(f"n_timesteps must be positive, got {n_timesteps}.")
+        self._validate_condition(cond, mask)
+        if cond.shape[-1] == 0:
+            raise ValueError("Generation requires at least one condition frame.")
+        self._validate_speaker_vectors(spk_vectors, cond.shape[0])
+        self._validate_style_vectors(style_vectors, cond.shape[0])
+
+    @torch.inference_mode()
+    def _generate_streaming_window(self, prefix, mask, branches, n_timesteps, temperature):
+        batch, _, width = mask.shape
+        prefix_length = prefix.shape[-1]
+        noise = torch.randn(batch, self.n_feats, width - prefix_length, device=mask.device, dtype=prefix.dtype)
+        x = torch.cat((prefix, noise * temperature), dim=-1) * mask
+        times = torch.zeros((batch, width), device=x.device, dtype=x.dtype)
+        times[:, :prefix_length] = 1
+        for step in range(n_timesteps):
+            times[:, prefix_length:] = step / n_timesteps
+            velocity = self._guided_velocity(x, mask, times, branches)
+            # Slice the update instead of multiplying a prefix velocity by zero:
+            # context is never modified, even if a prefix prediction is nonfinite.
+            x[:, :, prefix_length:] += velocity[:, :, prefix_length:] / n_timesteps
+            x[:, :, prefix_length:] *= mask[:, :, prefix_length:]
+        return x
+
+    def stream(self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None):
+        """Yield normalized mel chunks; only the last emitted context is retained.
+
+        The first window has no prefix. Lookahead is clipped at the utterance end,
+        and the final yielded chunk may be shorter. This does not stream text or
+        decode waveform audio; callers must supply frame-aligned conditioning.
+        """
+        for window in self.stream_windows(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance):
+            # Consumers of mel-only chunks must not retain discarded lookahead through a view.
+            yield window.output.clone()
+
+    def stream_windows(
+        self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None
+    ):
+        """Yield complete windows so a vocoder can use context before it is discarded."""
+        self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
+        with torch.inference_mode():
+            branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
+        prefix = cond.new_empty(cond.shape[0], self.n_feats, 0)
+        length = cond.shape[-1]
+        for start in range(0, length, self.streaming_chunk_size):
+            end = min(start + self.streaming_chunk_size, length)
+            left = start - prefix.shape[-1]
+            right = min(end + self.streaming_lookahead_size, length)
+            window_branches = [(c, b[:, :, left:right], spk, style) for c, b, spk, style in branches]
+            mel = self._generate_streaming_window(
+                prefix, mask[:, :, left:right], window_branches, n_timesteps, temperature
+            )
+            window = StreamingMelWindow(mel, start, prefix.shape[-1], end - start)
+            chunk = window.output
+            # Fresh noise is drawn for the next suffix, including discarded lookahead.
+            prefix = (
+                chunk[:, :, -self.streaming_context_size :].clone() if self.streaming_context_size else chunk[:, :, :0]
+            )
+            yield window
 
     @torch.inference_mode()
     def forward(
@@ -415,39 +518,26 @@ class CFMForcingGenerator(BASECFM):
         generation_mode=None,
         guidance=None,
     ):
-        """Generate a mel spectrogram with a parallel or causal CFM schedule."""
-        if n_timesteps <= 0:
-            raise ValueError(f"n_timesteps must be positive, got {n_timesteps}.")
-        self._validate_condition(cond, mask)
-        self._validate_speaker_vectors(spk_vectors, cond.shape[0])
-        self._validate_style_vectors(style_vectors, cond.shape[0])
-
+        """Return the full mel, collecting chunks when streaming is requested."""
+        self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         mode = self._resolve_generation_mode(generation_mode)
+        if mode == "streaming":
+            return torch.cat(
+                list(self.stream(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance)), dim=-1
+            )
+
         batch_size, length = cond.shape[0], cond.shape[-1]
-        x = torch.randn(
-            batch_size,
-            self.n_feats,
-            length,
-            device=cond.device,
-            dtype=cond.dtype,
-        ) * temperature
+        x = torch.randn(batch_size, self.n_feats, length, device=cond.device, dtype=cond.dtype) * temperature
         current_time = torch.zeros((batch_size, length), device=cond.device, dtype=cond.dtype)
-        if mode == "parallel":
-            schedule = self._parallel_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype)
-        else:
-            schedule = self._causal_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype)
-
         branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
-        for target_time in schedule:
-            velocity = self._guided_velocity(x, mask, current_time, branches, causal=mode == "causal")
-            dt = (target_time - current_time).unsqueeze(1)
-            x = x + dt * velocity
+        for target_time in self._parallel_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype):
+            velocity = self._guided_velocity(x, mask, current_time, branches)
+            x = x + (target_time - current_time).unsqueeze(1) * velocity
             current_time = target_time
-
         return x * mask
 
     def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
-        """Conditional flow-matching loss over independently scheduled frames."""
+        """Train full sequences or streaming windows with a frozen, loss-free prefix."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
@@ -458,9 +548,12 @@ class CFMForcingGenerator(BASECFM):
                 f"got mel={tuple(x1.shape)} and cond={tuple(cond.shape)}."
             )
         batch_size, length = x1.shape[0], x1.shape[-1]
-        times, causal = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
+        times, streaming = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
+        loss_mask = mask
+        if streaming:
+            x1, mask, cond, times, loss_mask = self._sample_training_window(x1, mask, cond, times)
         noise = torch.randn_like(x1)
-        xt = times.unsqueeze(1) * x1 + (1.0 - times.unsqueeze(1)) * noise
+        xt = (times.unsqueeze(1) * x1 + (1.0 - times.unsqueeze(1)) * noise) * mask
         velocity = self.estimator(
             xt,
             mask,
@@ -468,9 +561,8 @@ class CFMForcingGenerator(BASECFM):
             spk_vectors=spk_vectors,
             style_vectors=style_vectors,
             cond=cond,
-            causal=causal,
         )
-        target = noise.neg().add(x1)
-        error = (velocity - target).pow(2) * mask
-        loss = error.sum() / (mask.sum() * x1.shape[1]).clamp_min(1.0)
+        target = x1 - noise
+        error = (velocity - target).pow(2) * loss_mask
+        loss = error.sum() / (loss_mask.sum() * x1.shape[1]).clamp_min(1.0)
         return loss, xt

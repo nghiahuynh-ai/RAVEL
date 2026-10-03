@@ -146,9 +146,13 @@ def _cfm_forcing_generator(chunk_size=2):
             solver="euler",
             inference_mode="parallel",
             train_schedule="parallel",
-            causal_training_probability=0.5,
-            causal_chunk_size=chunk_size,
+            streaming_training_probability=0.5,
+            streaming_chunk_duration=chunk_size / 10,
+            streaming_context_duration=0.1,
+            streaming_lookahead_duration=0.1,
         ),
+        sample_rate=10,
+        hop_length=1,
         generator_params={
             "model_dim": 8,
             "num_layers": 1,
@@ -177,28 +181,6 @@ def test_cfm_forcing_parallel_schedule_uses_uniform_time_rows():
     assert not first_causal and not second_causal
     assert torch.allclose(first_t, torch.zeros_like(first_t))
     assert torch.allclose(second_t, torch.full_like(second_t, 0.5))
-
-
-def test_cfm_forcing_causal_schedule_advances_chunks_left_to_right():
-    generator = _cfm_forcing_generator(chunk_size=2)
-    estimator = _CFMForcingRecordingEstimator()
-    generator.estimator = estimator
-    cond = torch.randn(1, 4, 5)
-    mask = torch.ones(1, 1, 5)
-
-    generator(cond, mask, n_timesteps=3, generation_mode="causal")
-
-    assert len(estimator.calls) == 9  # 3 chunks × 3 CFM integration steps per chunk
-    first_t, first_causal = estimator.calls[0]
-    second_t, second_causal = estimator.calls[1]
-    third_t, third_causal = estimator.calls[2]
-    fourth_t, fourth_causal = estimator.calls[3]
-    assert first_causal and second_causal
-    assert third_causal and fourth_causal
-    assert torch.allclose(first_t, torch.zeros_like(first_t))
-    assert torch.allclose(second_t, torch.tensor([[1 / 3, 1 / 3, 0.0, 0.0, 0.0]]))
-    assert torch.allclose(third_t, torch.tensor([[2 / 3, 2 / 3, 0.0, 0.0, 0.0]]))
-    assert torch.allclose(fourth_t, torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0]]))
 
 
 def test_cfm_forcing_loss_is_finite_for_local_frame_times():
@@ -236,16 +218,6 @@ def test_cfm_forcing_loss_uses_the_standard_cfm_interpolation_and_velocity():
     assert torch.allclose(estimator.calls[-1][0], times)
 
 
-def test_cfm_forcing_causal_training_samples_independent_frame_times():
-    generator = _cfm_forcing_generator(chunk_size=4)
-
-    torch.manual_seed(123)
-    times = generator._sample_times(batch_size=1, length=4, device=torch.device("cpu"), dtype=torch.float32, causal=True)
-
-    assert times.shape == (1, 4)
-    assert not torch.allclose(times, times[:, :1].expand_as(times))
-
-
 def test_causal_position_embedding_does_not_read_future_frames():
     position_embedding = ConvPositionEmbedding(dim=16, groups=16).eval()
     x = torch.randn(1, 6, 16)
@@ -256,3 +228,153 @@ def test_causal_position_embedding_does_not_read_future_frames():
     changed = position_embedding(changed_future, causal=True)
 
     assert torch.allclose(original[:, :4], changed[:, :4])
+
+
+class _WindowEstimator(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def forward(self, x, mask, t, spk_vectors=None, style_vectors=None, cond=None, causal=False):
+        self.calls.append({"x": x.clone(), "mask": mask.clone(), "t": t.clone(), "cond": cond.clone()})
+        assert not causal  # Current frames must be able to read lookahead.
+        assert not torch.is_grad_enabled()
+        return cond[:, :3]
+
+
+def test_streaming_freezes_prefix_regenerates_lookahead_and_emits_each_frame_once():
+    generator = _cfm_forcing_generator()
+    estimator = _WindowEstimator()
+    generator.estimator = estimator
+    cond = torch.arange(1, 6, dtype=torch.float32)[None, None].expand(1, 4, -1)
+    mask = torch.ones(1, 1, 5)
+    chunks = list(generator.stream(cond, mask, n_timesteps=3, temperature=0))
+
+    assert [c.shape[-1] for c in chunks] == [2, 2, 1]
+    torch.testing.assert_close(torch.cat(chunks, -1), cond[:, :3])
+    assert len(estimator.calls) == 9
+    for window, (left, right, prefix) in enumerate(((0, 3, 0), (1, 5, 1), (3, 5, 1))):
+        for step, call in enumerate(estimator.calls[window * 3 : (window + 1) * 3]):
+            torch.testing.assert_close(call["cond"], cond[:, :, left:right])
+            torch.testing.assert_close(call["t"][:, prefix:], torch.full((1, right - left - prefix), step / 3))
+            if prefix:
+                torch.testing.assert_close(call["t"][:, :prefix], torch.ones(1, prefix))
+                torch.testing.assert_close(call["x"][:, :, :prefix], cond[:, :3, left : left + prefix])
+            if step == 0:
+                # Includes the lookahead generated and discarded by the prior window.
+                assert torch.count_nonzero(call["x"][:, :, prefix:]) == 0
+
+
+@pytest.mark.parametrize("length", [1, 2, 3, 4, 7])
+@pytest.mark.parametrize("overlap", [0, 0.1])
+def test_streaming_handles_boundaries_and_zero_overlap(length, overlap):
+    generator = _cfm_forcing_generator()
+    generator.configure_streaming(context_duration=overlap, lookahead_duration=overlap)
+    generator.estimator = _WindowEstimator()
+    cond = torch.randn(2, 4, length)
+    mask = torch.ones(2, 1, length)
+    mask[1, :, length // 2 :] = 0
+    output = generator(cond, mask, n_timesteps=2, temperature=0, generation_mode="streaming")
+    torch.testing.assert_close(output, cond[:, :3] * mask)
+    assert all(call["x"].shape[-1] <= 2 + round(overlap * 20) for call in generator.estimator.calls)
+
+
+def test_stream_iterator_is_lazy_and_does_not_change_caller_grad_mode():
+    generator = _cfm_forcing_generator()
+    generator.estimator = _WindowEstimator()
+    cond = torch.ones(1, 4, 10)
+    iterator = generator.stream(cond, torch.ones(1, 1, 10), 2)
+    assert not generator.estimator.calls
+    next(iterator)
+    assert len(generator.estimator.calls) == 2
+    assert torch.is_grad_enabled()
+    iterator.close()
+    assert torch.is_grad_enabled()
+
+
+def test_streaming_slices_all_guidance_branches():
+    from momovoice.models.components.conditioning import ConditionBranch
+
+    generator = _cfm_forcing_generator()
+    generator.estimator = _WindowEstimator()
+    cond = torch.arange(1, 8, dtype=torch.float32)[None, None].expand(1, 4, -1)
+    guidance = [ConditionBranch(2.0, cond), ConditionBranch(-1.0, cond * 0.5)]
+    output = generator(cond, torch.ones(1, 1, 7), 2, temperature=0, generation_mode="streaming", guidance=guidance)
+    torch.testing.assert_close(output, 1.5 * cond[:, :3])
+    assert len(generator.estimator.calls) == 16
+
+
+def test_streaming_training_samples_valid_windows_and_masks_prefix_loss(monkeypatch):
+    generator = _cfm_forcing_generator()
+    generator.train_schedule = "streaming"
+    # Uniform flow time 0.5 and deterministic selection of a middle chunk.
+    monkeypatch.setattr(
+        torch,
+        "rand",
+        lambda shape, **kwargs: torch.full(shape if isinstance(shape, tuple) else (shape,), 0.5, **kwargs),
+    )
+    monkeypatch.setattr(torch, "randn_like", torch.zeros_like)
+    x1 = torch.arange(1, 10, dtype=torch.float32)[None, None].expand(3, 3, -1)
+    cond = x1[:, :1].expand(-1, 4, -1)
+    mask = torch.zeros(3, 1, 9)
+    mask[0] = 1
+    mask[1, :, :3] = 1
+
+    class PrefixErrorEstimator(torch.nn.Module):
+        def forward(self, x, mask, t, cond=None, **kwargs):
+            assert x.shape[-1] == 4  # Bounded training, too.
+            torch.testing.assert_close(x[0, :, 0], x1[0, :, 3])
+            torch.testing.assert_close(x[1, :, 0], x1[1, :, 1])
+            torch.testing.assert_close(
+                mask[:, 0], torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
+            )
+            assert torch.all(t[:2, 0] == 1)
+            # Wrong predictions on clean prefixes must not contribute to loss.
+            return torch.where(t[:, None] == 1, 1000.0, x / t[:, None])
+
+    generator.estimator = PrefixErrorEstimator()
+    loss, xt = generator.compute_loss(x1, mask, cond)
+    assert loss.item() == 0
+    assert xt.shape == (3, 3, 4)
+
+
+def test_streaming_real_estimator_supports_training_and_generation():
+    generator = _cfm_forcing_generator()
+    generator.train_schedule = "streaming"
+    x = torch.randn(2, 3, 7)
+    cond = torch.randn(2, 4, 7)
+    mask = torch.ones(2, 1, 7)
+    loss, _ = generator.compute_loss(x, mask, cond)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None for p in generator.parameters())
+    output = generator.eval()(cond, mask, 2, generation_mode="streaming")
+    assert output.shape == x.shape
+    assert torch.isfinite(output).all()
+
+
+def test_streaming_duration_defaults_use_audio_frame_rate():
+    generator = _cfm_forcing_generator()
+    generator.sample_rate = 24000
+    generator.hop_length = 256
+    generator.configure_streaming(0.64, 0.32, 0.32)
+    assert (generator.streaming_chunk_size, generator.streaming_context_size, generator.streaming_lookahead_size) == (
+        60,
+        30,
+        30,
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"chunk_duration": 0},
+        {"context_duration": -0.1},
+        {"lookahead_duration": float("nan")},
+        {"chunk_duration": float("inf")},
+        {"context_duration": 0.3},
+    ],
+)
+def test_streaming_rejects_invalid_windows(options):
+    with pytest.raises(ValueError):
+        _cfm_forcing_generator().configure_streaming(**options)

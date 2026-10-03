@@ -261,17 +261,17 @@ class BaseLightningClass(LightningModule, ABC):
 
     def _validation_generation_modes(self):
         """Return every supported evaluation generation schedule."""
-        modes = ("parallel", "causal")
+        modes = ("parallel", "streaming")
         supported_modes = getattr(self.generator, "_VALID_MODES", ())
-        if "causal" in supported_modes:
+        if "streaming" in supported_modes:
             return modes
 
-        if not getattr(self, "_causal_validation_generation_warning_logged", False):
+        if not getattr(self, "_streaming_validation_generation_warning_logged", False):
             log.warning(
-                "Skipping causal validation generation: it requires "
+                "Skipping streaming validation generation: it requires "
                 "model.cfm.mode=cfm_forcing and a CFM-Forcing-trained checkpoint."
             )
-            object.__setattr__(self, "_causal_validation_generation_warning_logged", True)
+            object.__setattr__(self, "_streaming_validation_generation_warning_logged", True)
         return ("parallel",)
 
     def _log_validation_generation(self, mode: str, sample_index: int, output: Dict[str, Any], vocoder) -> None:

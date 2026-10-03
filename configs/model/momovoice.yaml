@@ -10,6 +10,7 @@ _target_: momovoice.models.momovoice.MoMoVoice
 # keep this in sync with momovoice.text.symbols.symbols
 vocoder: ${data.vocoder}
 sample_rate: ${data.sample_rate}
+hop_length: ${data.hop_length}
 n_vocab: 189
 spk_emb_dim: 256
 style_emb_dim: 512

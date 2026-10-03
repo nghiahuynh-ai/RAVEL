@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 # MoMoVoice imports
 from scripts.eval_filelist import build_output_names, metadata_dataset_name
 from scripts.vector_extraction import autocast_for
-from momovoice.cli import load_speaker_vector, load_style_vector
+from momovoice.cli import add_streaming_arguments, configure_streaming, load_speaker_vector, load_style_vector
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
@@ -140,15 +140,16 @@ def build_argument_parser(
         "--n-timesteps",
         type=int,
         default=32,
-        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in streaming mode.",
     )
     parser.add_argument(
         "--generation-mode",
-        choices=("parallel", "causal"),
+        choices=("parallel", "streaming"),
         default="parallel",
-        help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
+        help="CFM-Forcing schedule; streaming uses bounded windows with context and lookahead.",
     )
     parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
+    add_streaming_arguments(parser)
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument(
         "--spk-guidance-scale",
@@ -392,7 +393,7 @@ def synthesise(
     spk_guidance_scale=1.0,
     style_guidance_scale=1.0,
 ):
-    """Generate mels for a batch of texts in one forward pass through the model."""
+    """Generate mel spectrograms for a batch; waveform decoding is a separate step."""
     text_processed = process_texts(texts, device=device, lang=lang)
     start_t = dt.datetime.now()
     output = model.synthesise(
@@ -793,6 +794,7 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    configure_streaming(model, args)
     generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
     per_item_vectors = ["speaker_vector_path" in item for item in texts]
     if any(per_item_vectors) and not all(per_item_vectors):

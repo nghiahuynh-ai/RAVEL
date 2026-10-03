@@ -20,6 +20,27 @@ from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
 SAMPLE_RATE = 24000
 
 
+def add_streaming_arguments(parser):
+    for name, default in (("chunk", 0.64), ("context", 0.32), ("lookahead", 0.32)):
+        parser.add_argument(
+            f"--streaming-{name}-duration",
+            type=float,
+            default=None,
+            help=f"Streaming {name} duration in seconds; checkpoint setting or {default} by default.",
+        )
+
+
+def configure_streaming(model, args):
+    durations = {
+        f"{name}_duration": getattr(args, f"streaming_{name}_duration", None)
+        for name in ("chunk", "context", "lookahead")
+    }
+    if any(value is not None for value in durations.values()):
+        if not hasattr(model.generator, "configure_streaming"):
+            raise ValueError("Streaming window options require a CFM-Forcing checkpoint.")
+        model.generator.configure_streaming(**durations)
+
+
 def get_device(args=None):
     if getattr(args, "cpu", False):
         return "cpu"
@@ -76,9 +97,7 @@ def load_condition_vector(path, device, expected_dim, name, loader):
 
     vector = loader(path)
     if vector.shape[0] != expected_dim:
-        raise ValueError(
-            f"Expected a {name} vector with shape ({expected_dim},), got {tuple(vector.shape)} in {path}."
-        )
+        raise ValueError(f"Expected a {name} vector with shape ({expected_dim},), got {tuple(vector.shape)} in {path}.")
     return vector.unsqueeze(0).to(device)
 
 
@@ -141,15 +160,16 @@ def cli():
         "--steps",
         type=int,
         default=10,
-        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in causal mode.",
+        help="Generator schedule steps; for CFM-Forcing, global rows in parallel mode or steps per chunk in streaming mode.",
     )
     parser.add_argument(
         "--generation-mode",
-        choices=("parallel", "causal"),
+        choices=("parallel", "streaming"),
         default=None,
         help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU inference.")
+    add_streaming_arguments(parser)
     parser.add_argument("--output-folder", default=".", help="Directory for WAV and mel outputs.")
     args = parser.parse_args()
 
@@ -158,6 +178,7 @@ def cli():
 
     device = get_device(args)
     model = load_momovoice("checkpoint", args.checkpoint_path, device)
+    configure_streaming(model, args)
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device)
     speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
     style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)

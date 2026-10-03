@@ -156,6 +156,100 @@ are what `scripts/extract_speaker_vectors.py` and `scripts/extract_style_vectors
 written, so a later run can name them in a filelist or pass them to `generate_by_metadata.py`
 directly.
 
+### Streaming generation
+
+Select `--generation-mode streaming` (formerly `causal`) in any synthesis CLI.
+The defaults are configurable in `configs/model/cfm/default.yaml` or per run:
+
+```bash
+python generate_by_metadata.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --output-dir outputs/streaming \
+  --generation-mode streaming \
+  --streaming-chunk-duration 0.64 \
+  --streaming-context-duration 0.32 \
+  --streaming-lookahead-duration 0.32 \
+  --text "Xin chào, đây là MoMoVoice."
+```
+
+Each interior window contains `[320 ms frozen context | 640 ms output | 320 ms lookahead]`.
+Only the last 960 ms advance from noise to mel; the prefix stays fixed at flow
+time 1. Attention is bidirectional inside this bounded window. The middle 640 ms
+is emitted, and the lookahead is discarded and generated afresh next time. Only
+the last 320 ms of emitted mel is retained as acoustic context; there is no KV
+cache. `--n-timesteps` (CLI: `--steps`) applies to every window.
+
+The first window has no left context. The last window clips unavailable lookahead
+and emits the remaining frames without adding silence. Durations round to the
+nearest mel frame: at 24 kHz / hop 256, the defaults give exactly 60 output frames and 30
+frames on each side (640 ms and 320 ms). Context cannot exceed chunk duration;
+context and lookahead may each be zero.
+
+Train or fine-tune with `model.cfm.mode=cfm_forcing` and
+`model.cfm.train_schedule=streaming` or `mixed`. Streaming training samples the
+same bounded windows, uses clean ground-truth left context, shares a flow time
+across the generated suffix, and excludes the prefix from the loss. `mixed`
+chooses streaming batches with `streaming_training_probability` (default 0.5).
+Old serialized `causal` mode names and training probability migrate on load;
+the old frame-based `causal_chunk_size` is replaced by the duration settings.
+Older weights remain loadable but need evaluation/fine-tuning for this changed
+attention and conditioning pattern.
+
+`CFMForcingGenerator.stream(...)` yields mel chunks lazily from frame-aligned
+conditions. `MoMoVoice.synthesise_stream(...)` yields acoustic dictionaries with
+`mel`, `mel_lengths`, the full `window`, `utterance_lengths`, `sample_offset`,
+`sample_rate`, and `hop_length`. MoMoVoice only generates mels; Vocos is an
+independent consumer in `momovoice/vocos/streaming.py`. The frontend still consumes
+the complete text before the first chunk:
+
+```python
+from momovoice.vocos.streaming import decode_stream
+
+mel_chunks = model.synthesise_stream(
+    x, x_lengths, n_timesteps=32, spk_vectors=speaker, style_vectors=style,
+)
+for chunk in decode_stream(mel_chunks, vocos):
+    audio = chunk["waveforms"][0].float().cpu().numpy()
+    # Send audio to your playback or transport layer here.
+```
+
+The independent decoder adds `waveforms` (one audio tensor per batch item; empty
+for finished items). Vocos decodes the complete generated window, including both context and lookahead,
+before its waveform is cropped to the emitted interval. Context is never emitted
+twice. Centered iSTFT produces `(total_frames - 1) * hop_length` samples; streaming
+applies the one-hop reduction only at the utterance end, preserving that total.
+Zero lookahead uses a replicated boundary frame when necessary to cover an
+interior chunk's last hop. This preserves timing but supplies no real future context.
+Both `center` and `same` ISTFT heads are supported, with model/vocoder hop matching
+checked. Each batch item is vocoded at its own valid length, without batch padding.
+
+The CLIs, demo, and validation logging collect generated mels and then run Vocos
+as a separate stage. For incremental audio delivery, compose `synthesise_stream`
+with `decode_stream` as above. `MoMoVoice.synthesise` returns mels only, and its
+`rtf` measures acoustic generation without vocoding.
+
+The bundled eight-layer Vocos backbone has a 27-frame receptive radius, plus the
+iSTFT overlap. About 29 frames (~310 ms at 24 kHz / hop 256) on each side is a
+conservative context budget for decoding an interior interval from identical
+mels. The 320 ms context and lookahead defaults cover this budget.
+Even sufficient vocoder context cannot eliminate differences caused by regenerating
+the discarded mel lookahead. No crossfade is applied automatically.
+
+This is a reasonable bounded-context baseline. Related work such as
+[StreamFlow](https://arxiv.org/abs/2506.23986) also uses local past/future context,
+although its architecture differs. The exact 320/640/320 ms choice needs listening
+tests: discarded lookahead may disagree with its later regeneration, and a short
+prefix may lose prosodic continuity. An interior window evaluates 2 seconds
+of frames per emitted second (attention cost is not linear). Measure time to first
+chunk and real-time factor; a 640 ms output chunk does not imply 640 ms
+of wall-clock latency.
+
+For a follow-up experiment, compare smaller 320–500 ms output chunks with the
+same context/lookahead and matching training. Test a short waveform crossfade if
+joins remain audible after tuning Vocos context. Compare boundary clicks, intelligibility, speaker
+consistency, first-chunk latency, and real-time factor against parallel synthesis.
+
 ### Classifier-free guidance
 
 MoMoVoice conditions on two vectors, and each can be guided on its own at sampling time.

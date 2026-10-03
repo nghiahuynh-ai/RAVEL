@@ -97,7 +97,6 @@ def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample
         ckpt,
         map_location=device,
         weights_only=False,
-        vocoder=vocoder,
         sample_rate=sample_rate,
     )
     model.eval()
@@ -251,10 +250,10 @@ def render_playground():
         n_timesteps = st.slider("Generator schedule steps", min_value=1, max_value=64, value=32, step=1)
         generation_mode = st.selectbox(
             "Generation mode",
-            options=["parallel", "causal"],
+            options=["parallel", "streaming"],
             help=(
-                "Causal mode requires a checkpoint trained with cfm.mode=cfm_forcing; "
-                "it emits one configured mel chunk at a time, using the selected number of schedule steps per chunk."
+                "Streaming defaults to 640 ms chunks with surrounding context, using the selected steps per chunk. "
+                "It requires a checkpoint trained for streaming. Playback starts after synthesis finishes."
             ),
         )
         length_scale = st.slider(

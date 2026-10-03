@@ -57,6 +57,7 @@ class MoMoVoice(BaseLightningClass):
         spk_drop_prob=0.0,
         style_drop_prob=0.0,
         joint_drop_prob=0.0,
+        hop_length=256,
     ):
         super().__init__()
 
@@ -67,6 +68,7 @@ class MoMoVoice(BaseLightningClass):
 
         self.vocoder = vocoder
         self.sample_rate = sample_rate
+        self.hop_length = hop_length
         self.n_vocab = n_vocab
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
@@ -167,6 +169,7 @@ class MoMoVoice(BaseLightningClass):
             condition_channels=self.frontend.output_channels,
             cfm_params=cfm,
             generator_params=generator,
+            **({"sample_rate": sample_rate, "hop_length": hop_length} if generator_mode == "cfm_forcing" else {}),
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
             speaker_dropout=speaker_dropout,
@@ -545,6 +548,52 @@ class MoMoVoice(BaseLightningClass):
         return branches
 
     @torch.inference_mode()
+    def _prepare_synthesis(
+        self, x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
+    ):
+        spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
+        style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
+        features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
+        durations, mask, lengths = self._get_inference_durations(logw, x_mask, length_scale)
+        length = int(lengths.max())
+        cond = self._expand_by_durations(durations, features, length)
+        guidance = self._guidance_branches(
+            x, x_lengths, spk_vectors, style_vectors, features, durations, length,
+            spk_guidance_scale, style_guidance_scale,
+        )
+        return cond, mask, lengths, durations, x_mask, spk_vectors, style_vectors, guidance
+
+    def synthesise_stream(
+        self, x, x_lengths, n_timesteps, temperature=1.0, spk_vectors=None,
+        length_scale=1.0, style_vectors=None, spk_guidance_scale=1.0, style_guidance_scale=1.0,
+    ):
+        """Yield acoustic windows and emitted mel chunks, without waveform decoding.
+
+        The frontend consumes the complete text before the first chunk. Each item
+        includes the full context/output/lookahead window and utterance lengths so
+        an independent consumer can process the context before it is discarded.
+        No inference-mode context remains active while control is yielded to callers.
+        """
+        if not isinstance(self.generator, CFMForcingGenerator):
+            raise ValueError("Streaming synthesis requires a CFM-Forcing generator.")
+        prepared = self._prepare_synthesis(
+            x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
+        )
+        cond, mask, lengths, _, _, spk_vectors, style_vectors, guidance = prepared
+        for window in self.generator.stream_windows(
+            cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance
+        ):
+            yield {
+                "window": window,
+                "utterance_lengths": lengths,
+                "mel": window.output.clone(),
+                "mel_lengths": (lengths - window.start).clamp(min=0, max=window.output_length),
+                "sample_offset": window.start * self.hop_length,
+                "sample_rate": self.sample_rate,
+                "hop_length": self.hop_length,
+            }
+
+    @torch.inference_mode()
     def synthesise(
         self, 
         x, 
@@ -579,8 +628,9 @@ class MoMoVoice(BaseLightningClass):
             length_scale (float, optional): controls speech pace.
                 Increase value to slow down generated speech and vice versa.
             generation_mode (str, optional): ``parallel`` uses the full mel
-                sequence at each schedule step. ``causal`` uses a left-to-right
-                CFM-Forcing schedule and requires a CFM-Forcing-trained model.
+                sequence at each schedule step. ``streaming`` uses sliding windows
+                with frozen left context and generated, discarded lookahead.
+                Requires a model trained with the streaming CFM-Forcing schedule.
             spk_guidance_scale (float, optional): classifier-free guidance scale on the
                 speaker condition. 1.0 leaves it unamplified and costs one forward pass
                 per step; above 1.0 pushes the sample further towards the prompt's
@@ -609,37 +659,21 @@ class MoMoVoice(BaseLightningClass):
         # For RTF computation
         t = dt.datetime.now()
 
-        spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
-        style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
-        phoneme_features, logw, x_mask = self.frontend(x, x_lengths, spk_vectors, style_vectors)
-        durations, y_mask, y_lengths = self._get_inference_durations(logw, x_mask, length_scale)
-        y_max_length = y_lengths.max()
-        frame_condition = self._expand_by_durations(durations, phoneme_features, int(y_max_length))
-        phoneme_condition = frame_condition[:, :, :y_max_length]
+        prepared = self._prepare_synthesis(
+            x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
+        )
+        frame_condition, y_mask, y_lengths, durations, x_mask, spk_vectors, style_vectors, guidance = prepared
+        y_max_length = int(y_lengths.max())
+        phoneme_condition = frame_condition
         generator_outputs = self.generator(
-            frame_condition,
-            y_mask,
-            n_timesteps,
-            temperature,
-            spk_vectors=spk_vectors,
-            style_vectors=style_vectors,
-            generation_mode=generation_mode,
-            guidance=self._guidance_branches(
-                x,
-                x_lengths,
-                spk_vectors,
-                style_vectors,
-                phoneme_features,
-                durations,
-                int(y_max_length),
-                spk_guidance_scale,
-                style_guidance_scale,
-            ),
+            frame_condition, y_mask, n_timesteps, temperature,
+            spk_vectors=spk_vectors, style_vectors=style_vectors,
+            generation_mode=generation_mode, guidance=guidance,
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 
         t = (dt.datetime.now() - t).total_seconds()
-        rtf = t * self.sample_rate / (generator_outputs.shape[-1] * 256)
+        rtf = t * self.sample_rate / (generator_outputs.shape[-1] * self.hop_length)
 
         attn = self._alignment_path(durations, x_mask, y_mask) if return_alignment else None
 

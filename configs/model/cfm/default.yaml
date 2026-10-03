@@ -1,12 +1,12 @@
 name: CFMForcingGenerator
 solver: euler
-# ``cfm`` preserves compatibility with existing checkpoints. Set to
-# ``cfm_forcing`` when training a new schedule-aware causal CFM model.
+# "cfm" loads legacy full-sequence checkpoints; "cfm_forcing" supports streaming.
 mode: cfm_forcing
-# CFM-Forcing settings. They are ignored by the legacy CFM generator.
-inference_mode: parallel # parallel | causal
-train_schedule: mixed # parallel | causal | mixed
-causal_training_probability: 0.5
-# In parallel mode n_timesteps is the number of global schedule rows. In
-# causal mode it is the number of CFM integration updates per chunk.
-causal_chunk_size: 16
+inference_mode: parallel # parallel | streaming
+train_schedule: mixed # parallel | streaming | mixed
+streaming_training_probability: 0.5
+# Seconds, rounded to mel frames using model.sample_rate / model.hop_length.
+# Streaming uses n_timesteps integration updates per window.
+streaming_chunk_duration: 0.64
+streaming_context_duration: 0.32
+streaming_lookahead_duration: 0.32
