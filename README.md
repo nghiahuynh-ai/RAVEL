@@ -229,6 +229,18 @@ as a separate stage. For incremental audio delivery, compose `synthesise_stream`
 with `decode_stream` as above. `MoMoVoice.synthesise` returns mels only, and its
 `rtf` measures acoustic generation without vocoding.
 
+Streaming runs also report chunk generation latency (CGL): the mean, standard
+deviation, and p95 in milliseconds across successfully generated mel windows.
+CGL measures window setup, noise sampling, all flow steps (including guidance),
+and preparation of the next frozen prefix, with CUDA/MPS synchronization before
+and after timing. It excludes text/frontend processing, Vocos, file I/O, final mel
+concatenation, and time spent by consumers between iterator requests. First and
+short final windows are included. With batching, each timing measures the entire
+batch window and is counted once, without dividing by the number of utterances.
+This is acoustic generation latency, not time to first playable audio.
+`synthesise` exposes a streaming-only `cgl_ms` list; each `synthesise_stream` item
+contains its own scalar `cgl_ms`, which the independent Vocos decoder preserves.
+
 The bundled eight-layer Vocos backbone has a 27-frame receptive radius, plus the
 iSTFT overlap. About 29 frames (~310 ms at 24 kHz / hop 256) on each side is a
 conservative context budget for decoding an interior interval from identical

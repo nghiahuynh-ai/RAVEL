@@ -14,6 +14,7 @@ from momovoice.data.filelist import load_style_vector as load_style_vector_file
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
+from momovoice.utils.generation_metrics import report_cgl
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
 
 
@@ -202,6 +203,7 @@ def cli():
         location = save_to_folder(f"utterance_{index:03d}", output, args.output_folder)
         elapsed = (dt.datetime.now() - started_at).total_seconds()
         print(f"[{index}] Saved {location} ({elapsed:.2f}s)")
+        report_cgl(output.get("cgl_ms", []))
 
 
 if __name__ == "__main__":

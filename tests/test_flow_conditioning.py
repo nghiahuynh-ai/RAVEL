@@ -365,6 +365,26 @@ def test_streaming_duration_defaults_use_audio_frame_rate():
     )
 
 
+def test_cgl_times_completed_windows_and_excludes_consumer_delays(monkeypatch):
+    import momovoice.models.components.flow_matching as flow_matching
+
+    generator = _cfm_forcing_generator()
+    generator.estimator = _WindowEstimator()
+    events = []
+    clock = iter([1.0, 1.01, 3.0, 3.02, 8.0, 8.03])
+
+    def now():
+        events.append("clock")
+        return next(clock)
+
+    monkeypatch.setattr(flow_matching.time, "perf_counter", now)
+    monkeypatch.setattr(flow_matching, "synchronize_device", lambda device: events.append("sync"))
+    latencies = []
+    generator(torch.ones(1, 4, 5), torch.ones(1, 1, 5), 2, generation_mode="streaming", chunk_latencies_ms=latencies)
+    assert latencies == pytest.approx([10.0, 20.0, 30.0])
+    assert events == ["sync", "clock", "sync", "clock"] * 3
+
+
 @pytest.mark.parametrize(
     "options",
     [

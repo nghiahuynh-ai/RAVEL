@@ -11,7 +11,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import momovoice.generate_by_metadata as generate_by_metadata
+import generate_by_metadata
 
 
 def test_generation_output_dir_is_keyed_by_generation_parameters():
@@ -108,6 +108,7 @@ def test_a_batch_that_does_not_fit_is_split_instead_of_dropped(monkeypatch):
                 "start_t": dt.datetime.now(),
                 "waveform": np.zeros(24000, dtype=np.float32),
                 "rtf": 0.5,
+                "cgl_ms": [10.0, 20.0],
             }
             for _ in texts
         ]
@@ -127,6 +128,8 @@ def test_a_batch_that_does_not_fit_is_split_instead_of_dropped(monkeypatch):
     assert attempted == [4, 2, 2]
     assert stats["splits"] == 1
     assert stats["failed"] == 0
+    # Two successful sub-batches, each timed once despite containing two items.
+    assert stats["cgl_ms"] == [10.0, 20.0, 10.0, 20.0]
 
 
 def test_a_single_item_that_never_fits_is_skipped_not_raised(monkeypatch):
@@ -145,3 +148,4 @@ def test_a_single_item_that_never_fits_is_skipped_not_raised(monkeypatch):
 
     assert results == []
     assert stats["failed"] == 1
+    assert not stats.get("cgl_ms")

@@ -527,6 +527,8 @@ def report(stats: dict, device: str, batches: list, n_timesteps: int, batch_size
     if stats["rtfs_w"]:
         print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(stats['rtfs_w']):.6f} ± {np.std(stats['rtfs_w']):.6f}")
 
+    generate_by_metadata.report_cgl(stats.get("cgl_ms", []))
+
 
 def main():
     args = parse_args()

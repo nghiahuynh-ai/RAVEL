@@ -18,7 +18,7 @@ import soundfile as sf
 import torch
 from tqdm.auto import tqdm
 
-import momovoice.generate_by_metadata as generate_by_metadata
+import generate_by_metadata
 from momovoice.cli import load_speaker_vector, load_style_vector
 from momovoice.vocos import load_vocos
 
@@ -340,6 +340,8 @@ def main():
             "Mean RTF Waveform (incl. vocoder):\t"
             f"{np.mean(stats['rtfs_w']):.6f} ± {np.std(stats['rtfs_w']):.6f}"
         )
+
+    generate_by_metadata.report_cgl(stats.get("cgl_ms", []))
 
 
 if __name__ == "__main__":

@@ -591,6 +591,7 @@ class MoMoVoice(BaseLightningClass):
                 "sample_offset": window.start * self.hop_length,
                 "sample_rate": self.sample_rate,
                 "hop_length": self.hop_length,
+                "cgl_ms": window.cgl_ms,
             }
 
     @torch.inference_mode()
@@ -654,6 +655,7 @@ class MoMoVoice(BaseLightningClass):
                 # Lengths of mel spectrograms
                 "rtf": float,
                 # Real-time factor
+                "cgl_ms": list[float],  # Streaming only: latency per batch window, in milliseconds.
             }
         """
         # For RTF computation
@@ -665,10 +667,13 @@ class MoMoVoice(BaseLightningClass):
         frame_condition, y_mask, y_lengths, durations, x_mask, spk_vectors, style_vectors, guidance = prepared
         y_max_length = int(y_lengths.max())
         phoneme_condition = frame_condition
+        mode = generation_mode or getattr(self.generator, "inference_mode", "parallel")
+        cgl_ms = [] if isinstance(self.generator, CFMForcingGenerator) and mode == "streaming" else None
         generator_outputs = self.generator(
             frame_condition, y_mask, n_timesteps, temperature,
             spk_vectors=spk_vectors, style_vectors=style_vectors,
             generation_mode=generation_mode, guidance=guidance,
+            **({"chunk_latencies_ms": cgl_ms} if cgl_ms is not None else {}),
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 
@@ -684,6 +689,7 @@ class MoMoVoice(BaseLightningClass):
             "mel": generator_outputs,
             "mel_lengths": y_lengths,
             "rtf": rtf,
+            **({"cgl_ms": cgl_ms} if cgl_ms is not None else {}),
         }
 
     def forward(

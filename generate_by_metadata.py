@@ -20,6 +20,7 @@ from momovoice.cli import add_streaming_arguments, configure_streaming, load_spe
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
+from momovoice.utils.generation_metrics import report_cgl
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
 
 
@@ -568,6 +569,7 @@ def synthesise_batch(
             "mel": mels[index],
             "mel_lengths": int(mel_lengths[index]),
             "rtf": rtf,
+            **({"cgl_ms": output["cgl_ms"]} if "cgl_ms" in output else {}),
             "waveform": waveform,
         }
         for index, waveform in enumerate(waveforms)
@@ -750,6 +752,9 @@ def synthesise_with_recovery(
     stats["rtfs_w"].append(elapsed * sample_rate / samples)
     if outputs[0]["rtf"] is not None:
         stats["rtfs"].append(outputs[0]["rtf"])
+    # Each timing describes a whole batched window, not an individual item.
+    if outputs[0].get("cgl_ms"):
+        stats.setdefault("cgl_ms", []).extend(outputs[0]["cgl_ms"])
     return list(zip(batch, outputs))
 
 
@@ -889,6 +894,8 @@ def main():
         print(f"Mean RTF:\t\t\t\t{np.mean(stats['rtfs']):.6f} ± {np.std(stats['rtfs']):.6f}")
     if stats["rtfs_w"]:
         print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(stats['rtfs_w']):.6f} ± {np.std(stats['rtfs_w']):.6f}")
+
+    report_cgl(stats.get("cgl_ms", []))
 
 
 if __name__ == "__main__":

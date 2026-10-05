@@ -1,12 +1,14 @@
 from abc import ABC
 from dataclasses import dataclass
 import math
+import time
 
 import torch
 import torch.nn.functional as F
 
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
+from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.pylogger import get_pylogger
 
 log = get_pylogger(__name__)
@@ -18,6 +20,7 @@ class StreamingMelWindow:
     start: int
     prefix_length: int
     output_length: int
+    cgl_ms: float = 0.0
 
     @property
     def output(self):
@@ -491,6 +494,8 @@ class CFMForcingGenerator(BASECFM):
         prefix = cond.new_empty(cond.shape[0], self.n_feats, 0)
         length = cond.shape[-1]
         for start in range(0, length, self.streaming_chunk_size):
+            synchronize_device(cond.device)
+            started = time.perf_counter()
             end = min(start + self.streaming_chunk_size, length)
             left = start - prefix.shape[-1]
             right = min(end + self.streaming_lookahead_size, length)
@@ -504,6 +509,8 @@ class CFMForcingGenerator(BASECFM):
             prefix = (
                 chunk[:, :, -self.streaming_context_size :].clone() if self.streaming_context_size else chunk[:, :, :0]
             )
+            synchronize_device(cond.device)
+            window.cgl_ms = (time.perf_counter() - started) * 1000
             yield window
 
     @torch.inference_mode()
@@ -517,14 +524,18 @@ class CFMForcingGenerator(BASECFM):
         style_vectors=None,
         generation_mode=None,
         guidance=None,
+        chunk_latencies_ms=None,
     ):
         """Return the full mel, collecting chunks when streaming is requested."""
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         mode = self._resolve_generation_mode(generation_mode)
         if mode == "streaming":
-            return torch.cat(
-                list(self.stream(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance)), dim=-1
-            )
+            chunks = []
+            for window in self.stream_windows(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance):
+                chunks.append(window.output.clone())
+                if chunk_latencies_ms is not None:
+                    chunk_latencies_ms.append(window.cgl_ms)
+            return torch.cat(chunks, dim=-1)
 
         batch_size, length = cond.shape[0], cond.shape[-1]
         x = torch.randn(batch_size, self.n_feats, length, device=cond.device, dtype=cond.dtype) * temperature

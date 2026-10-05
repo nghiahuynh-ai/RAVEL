@@ -136,6 +136,7 @@ def test_independent_vocoder_stream_is_lazy_bounded_and_preserves_model_mels(pad
     assert torch.is_grad_enabled()
     chunks = [first, *stream]
     assert len(chunks) >= 2
+    assert all(c["cgl_ms"] >= 0 for c in chunks)
     assert all(mel.shape[-1] <= 8 for mel in calls)
     mel_lengths = torch.stack([c["mel_lengths"] for c in chunks]).sum(0)
     waveforms = [torch.cat([c["waveforms"][i] for c in chunks]) for i in range(2)]
@@ -150,4 +151,8 @@ def test_independent_vocoder_stream_is_lazy_bounded_and_preserves_model_mels(pad
     collected = model.synthesise(x, lengths, 2, generation_mode="streaming")
     assert "waveforms" not in collected
     assert len(calls) == decode_calls
+    assert len(collected["cgl_ms"]) == len(chunks)
+    assert all(value >= 0 for value in collected["cgl_ms"])
     torch.testing.assert_close(collected["mel"], torch.cat([c["mel"] for c in chunks], -1))
+    parallel = model.synthesise(x, lengths, 2, generation_mode="parallel")
+    assert "cgl_ms" not in parallel
