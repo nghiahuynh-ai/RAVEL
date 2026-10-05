@@ -525,8 +525,13 @@ class CFMForcingGenerator(BASECFM):
         generation_mode=None,
         guidance=None,
         chunk_latencies_ms=None,
+        window_end_times=None,
     ):
-        """Return the full mel, collecting chunks when streaming is requested."""
+        """Return the full mel, collecting chunks when streaming is requested.
+
+        ``window_end_times`` receives a ``time.perf_counter()`` stamp as each
+        streaming window completes (device-synchronized), for time-to-first-chunk.
+        """
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         mode = self._resolve_generation_mode(generation_mode)
         if mode == "streaming":
@@ -535,6 +540,8 @@ class CFMForcingGenerator(BASECFM):
                 chunks.append(window.output.clone())
                 if chunk_latencies_ms is not None:
                     chunk_latencies_ms.append(window.cgl_ms)
+                if window_end_times is not None:
+                    window_end_times.append(time.perf_counter())
             return torch.cat(chunks, dim=-1)
 
         batch_size, length = cond.shape[0], cond.shape[-1]

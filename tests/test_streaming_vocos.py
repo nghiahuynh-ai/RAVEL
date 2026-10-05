@@ -153,6 +153,9 @@ def test_independent_vocoder_stream_is_lazy_bounded_and_preserves_model_mels(pad
     assert len(calls) == decode_calls
     assert len(collected["cgl_ms"]) == len(chunks)
     assert all(value >= 0 for value in collected["cgl_ms"])
+    # The first window cannot finish before its own generation time has elapsed.
+    assert collected["ttfc_ms"] >= collected["cgl_ms"][0]
     torch.testing.assert_close(collected["mel"], torch.cat([c["mel"] for c in chunks], -1))
     parallel = model.synthesise(x, lengths, 2, generation_mode="parallel")
     assert "cgl_ms" not in parallel
+    assert "ttfc_ms" not in parallel

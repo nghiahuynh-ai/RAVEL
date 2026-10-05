@@ -20,8 +20,9 @@ from momovoice.cli import add_streaming_arguments, configure_streaming, load_spe
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
-from momovoice.utils.generation_metrics import report_cgl
+from momovoice.utils.generation_metrics import report_cgl, report_ttfc, synchronize_device
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
+from momovoice.vocos.streaming import decode_window
 
 
 DEFAULT_TEXTS_VI = [
@@ -395,7 +396,9 @@ def synthesise(
     style_guidance_scale=1.0,
 ):
     """Generate mel spectrograms for a batch; waveform decoding is a separate step."""
+    text_started = time.perf_counter()
     text_processed = process_texts(texts, device=device, lang=lang)
+    text_ms = (time.perf_counter() - text_started) * 1000
     start_t = dt.datetime.now()
     output = model.synthesise(
         text_processed["x"],
@@ -411,7 +414,35 @@ def synthesise(
         style_guidance_scale=style_guidance_scale,
     )
     output.update({"start_t": start_t, **text_processed})
+    if "ttfc_ms" in output:
+        # A request's first chunk also waits for phonemisation.
+        output["ttfc_ms"] += text_ms
     return output
+
+
+@torch.inference_mode()
+def first_chunk_vocode_ms(mel, model, vocoder, device):
+    """Time vocoding the first streaming window of ``mel``, as a streaming server would.
+
+    Mirrors ``decode_stream`` for window 0: no left context, the emitted chunk
+    plus its lookahead, cropped to the chunk.
+    """
+    generator = model.generator
+    length = mel.shape[-1]
+    output_frames = min(generator.streaming_chunk_size, length)
+    window = mel[None, :, : min(length, output_frames + generator.streaming_lookahead_size)]
+    synchronize_device(device)
+    started = time.perf_counter()
+    decode_window(
+        window,
+        vocoder,
+        prefix_frames=0,
+        output_frames=output_frames,
+        final=output_frames == length,
+        hop_length=model.hop_length,
+    )
+    synchronize_device(device)
+    return (time.perf_counter() - started) * 1000
 
 
 @torch.inference_mode()
@@ -551,6 +582,13 @@ def synthesise_batch(
         )
         mel_lengths = output["mel_lengths"]
         mels = [output["mel"][index, :, : int(length)] for index, length in enumerate(mel_lengths)]
+        ttfc = {}
+        if "ttfc_ms" in output:
+            # Batched windows finish together; the first item's chunk is the first audio out.
+            ttfc = {
+                "ttfc_ms": output["ttfc_ms"],
+                "ttfc_w_ms": output["ttfc_ms"] + first_chunk_vocode_ms(mels[0], model, vocoder, target_device),
+            }
         # Vocode one item at a time even though the generator ran as a batch: Vocos'
         # ConvNeXt stack takes no padding mask, so a padded batch bleeds the fill
         # value into the last ~24 frames of every shorter item. It is also cheap
@@ -570,6 +608,7 @@ def synthesise_batch(
             "mel_lengths": int(mel_lengths[index]),
             "rtf": rtf,
             **({"cgl_ms": output["cgl_ms"]} if "cgl_ms" in output else {}),
+            **ttfc,
             "waveform": waveform,
         }
         for index, waveform in enumerate(waveforms)
@@ -755,6 +794,9 @@ def synthesise_with_recovery(
     # Each timing describes a whole batched window, not an individual item.
     if outputs[0].get("cgl_ms"):
         stats.setdefault("cgl_ms", []).extend(outputs[0]["cgl_ms"])
+    if "ttfc_ms" in outputs[0]:
+        stats.setdefault("ttfc_ms", []).append(outputs[0]["ttfc_ms"])
+        stats.setdefault("ttfc_w_ms", []).append(outputs[0]["ttfc_w_ms"])
     return list(zip(batch, outputs))
 
 
@@ -896,6 +938,7 @@ def main():
         print(f"Mean RTF Waveform (incl. vocoder):\t{np.mean(stats['rtfs_w']):.6f} ± {np.std(stats['rtfs_w']):.6f}")
 
     report_cgl(stats.get("cgl_ms", []))
+    report_ttfc(stats.get("ttfc_ms", []), stats.get("ttfc_w_ms", []))
 
 
 if __name__ == "__main__":

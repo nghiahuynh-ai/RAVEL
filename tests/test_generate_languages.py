@@ -109,6 +109,8 @@ def test_a_batch_that_does_not_fit_is_split_instead_of_dropped(monkeypatch):
                 "waveform": np.zeros(24000, dtype=np.float32),
                 "rtf": 0.5,
                 "cgl_ms": [10.0, 20.0],
+                "ttfc_ms": 30.0,
+                "ttfc_w_ms": 35.0,
             }
             for _ in texts
         ]
@@ -130,6 +132,8 @@ def test_a_batch_that_does_not_fit_is_split_instead_of_dropped(monkeypatch):
     assert stats["failed"] == 0
     # Two successful sub-batches, each timed once despite containing two items.
     assert stats["cgl_ms"] == [10.0, 20.0, 10.0, 20.0]
+    assert stats["ttfc_ms"] == [30.0, 30.0]
+    assert stats["ttfc_w_ms"] == [35.0, 35.0]
 
 
 def test_a_single_item_that_never_fits_is_skipped_not_raised(monkeypatch):
@@ -149,3 +153,4 @@ def test_a_single_item_that_never_fits_is_skipped_not_raised(monkeypatch):
     assert results == []
     assert stats["failed"] == 1
     assert not stats.get("cgl_ms")
+    assert not stats.get("ttfc_ms")

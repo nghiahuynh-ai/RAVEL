@@ -1,0 +1,86 @@
+[
+  {
+    "id": "narrator",
+    "name": "Narrator",
+    "source": "000000144",
+    "text": "Tôi lên thang máy, theo hành lang đến phòng của Catherine nơi tôi để chiếc áo blouse.",
+    "duration": 7.39
+  },
+  {
+    "id": "calm-woman",
+    "name": "Calm Woman",
+    "source": "000000233",
+    "text": "Sau mấy tháng lẩn trốn, rốt cục Khương Thượng đã lưu lạc đến Triều Ca, và lấy nghề mổ bò để sinh sống.",
+    "duration": 4.45
+  },
+  {
+    "id": "reliable-man",
+    "name": "Reliable Man",
+    "source": "000000124",
+    "text": "Người bồi bàn dọn đĩa cải bắp thái nhỏ có thêm miếng dăm bông xúc xích trộn với cải bắp nóng bỏng tẩm rượu chát.",
+    "duration": 5.02
+  },
+  {
+    "id": "confident-woman",
+    "name": "Confident Woman",
+    "source": "000000007",
+    "text": "Một bà ngồi tại bàn giấy vào sổ ghi tên tuổi của Catherine, địa chỉ và tôn giáo của nàng.",
+    "duration": 4.45
+  },
+  {
+    "id": "captivating-storyteller",
+    "name": "Captivating Storyteller",
+    "source": "000000223",
+    "text": "Đầu tiên, sáng nay Hác Ý Phó tổng giám không có nói trước với công ty mà truyền thông sai lầm phát, đối Hác Ý sẽ cho đình chức.",
+    "duration": 5.25
+  },
+  {
+    "id": "wise-scholar",
+    "name": "Wise Scholar",
+    "source": "000000353",
+    "text": "Người chủ lò mổ liền trao cho mỗi người ứng thí một con bò sống, một con dao, bảo họ tự chọc tiết làm thịt con bò để mình quan sát.",
+    "duration": 5.07
+  },
+  {
+    "id": "whimsical-girl",
+    "name": "Whimsical Girl",
+    "source": "000000596",
+    "text": "Xinh đẹp a Đúng vậy, đã sớm biết là cô ấy sẽ tới đây đưa bản thiết kế. Có cảm thấy cô ấy rất xứng đôi với Cố Tổng hay không?",
+    "duration": 7.8
+  },
+  {
+    "id": "energetic-boy",
+    "name": "Energetic Boy",
+    "source": "000000075",
+    "text": "Tôi nghe nàng rên khe khẽ rồi nàng lại đẩy chiếc mặt nạ ra và mỉm cười. Cơn đau này dữ thật, đau lắm.",
+    "duration": 4.47
+  },
+  {
+    "id": "gentle-woman",
+    "name": "Gentle Woman",
+    "source": "000000231",
+    "text": "Căn cứ địa của Lữ Thị là Doanh Khưu, bị Trụ Vương phóng hỏa thiêu hủy thành bình địa.",
+    "duration": 5.14
+  },
+  {
+    "id": "humorous-elder",
+    "name": "Humorous Elder",
+    "source": "000000467",
+    "text": "Phượng hoàng là vua trong bách điểu, cảnh bách điểu triều bái vừa rồi là một cảnh tượng hiếm có.",
+    "duration": 6.9
+  },
+  {
+    "id": "powerful-soldier",
+    "name": "Powerful Soldier",
+    "source": "000000290",
+    "text": "Ba đứa kia nổi giận, mắng: Mày là con không cha đến ở bên ngoại làm phách, chúng tao đánh chết vô tội vạ.",
+    "duration": 5.17
+  },
+  {
+    "id": "santa-claus",
+    "name": "Santa Claus",
+    "source": "000000242",
+    "text": "Kẻ nào dám trái lệnh thì hãy nhìn cây bảo kiếm của nhà vua đây! Đoạn Hoằng Tín hầu rút kiếm giơ cao gọi: Bớ ba quân! Tiếng ba quân dạ ran.",
+    "duration": 8.46
+  }
+]

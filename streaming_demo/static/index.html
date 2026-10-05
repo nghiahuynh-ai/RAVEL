@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MoMoVoice Live · Streaming TTS</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="static/style.css" />
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <div class="blob blob-a"></div>
+    <div class="blob blob-b"></div>
+    <div class="blob blob-c"></div>
+    <div class="grid-fade"></div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+      <div>
+        <div class="brand-name">MoMoVoice <em>Live</em></div>
+        <div class="brand-sub">Streaming text-to-speech</div>
+      </div>
+    </div>
+    <div class="model-pill" id="modelPill">
+      <span class="dot"></span><span id="modelText">Connecting…</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="hero">
+      <h1>Hear it <span class="grad">while it's being made.</span></h1>
+      <p>Each window of speech is generated, vocoded and sent to your browser as soon as it is ready. Press play on the first chunk while the rest is still being written.</p>
+    </section>
+
+    <section class="card composer">
+      <div class="card-head">
+        <h2><span class="step-num">1</span>Write something</h2>
+        <span class="counter" id="charCount">0 / 1200</span>
+      </div>
+      <div class="textarea-wrap">
+        <textarea id="text" spellcheck="false" placeholder="Nhập văn bản tiếng Việt…"></textarea>
+      </div>
+      <div class="chips" id="samples"></div>
+
+      <div class="card-head spaced">
+        <h2><span class="step-num">2</span>Pick a voice</h2>
+        <span class="hint">Tap ▶ to hear the reference</span>
+      </div>
+      <div class="voices" id="voices"></div>
+
+      <details class="advanced" id="advanced">
+        <summary>
+          <span><svg viewBox="0 0 24 24" class="ico"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>Streaming settings</span>
+          <svg viewBox="0 0 24 24" class="ico chevron"><path d="M6 9l6 6 6-6" /></svg>
+        </summary>
+        <div class="window-viz" aria-label="Streaming window layout">
+          <div class="wv-seg wv-context" id="wvContext"><span>context</span><b id="wvContextLabel"></b></div>
+          <div class="wv-seg wv-chunk" id="wvChunk"><span>emitted chunk</span><b id="wvChunkLabel"></b></div>
+          <div class="wv-seg wv-look" id="wvLook"><span>lookahead</span><b id="wvLookLabel"></b></div>
+        </div>
+        <p class="wv-caption">Every window is generated from noise in <b id="wvSteps"></b> steps. Only the middle part is played. The context is copied from the previous output, and the lookahead is discarded and generated again in the next window.</p>
+        <div class="sliders">
+          <label class="slider"><span>Chunk <output id="chunkOut"></output></span><input type="range" id="chunk" min="0.16" max="2.56" step="0.08" /></label>
+          <label class="slider"><span>Context <output id="contextOut"></output></span><input type="range" id="context" min="0" max="1.28" step="0.04" /></label>
+          <label class="slider"><span>Lookahead <output id="lookaheadOut"></output></span><input type="range" id="lookahead" min="0" max="1.28" step="0.04" /></label>
+          <label class="slider"><span>Steps per window <output id="stepsOut"></output></span><input type="range" id="steps" min="2" max="64" step="1" /></label>
+          <label class="slider"><span>Voice guidance <output id="guidanceOut"></output></span><input type="range" id="guidance" min="1" max="4" step="0.1" /></label>
+          <label class="slider"><span>Speed <output id="speedOut"></output></span><input type="range" id="speed" min="0.6" max="1.6" step="0.05" /></label>
+        </div>
+        <label class="toggle" id="normalizeWrap"><input type="checkbox" id="normalize" /><span class="switch"></span><span id="normalizeLabel">Normalize numbers &amp; abbreviations</span></label>
+      </details>
+
+      <div class="actions">
+        <label class="toggle"><input type="checkbox" id="autoplay" checked /><span class="switch"></span>Auto-play first chunk</label>
+        <button class="btn-generate" id="generate">
+          <span class="btn-shine"></span>
+          <svg viewBox="0 0 24 24" class="ico fill"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z" /></svg>
+          <span id="generateLabel">Generate</span>
+        </button>
+      </div>
+      <div class="error" id="error" hidden></div>
+    </section>
+
+    <section class="card player" id="player">
+      <div class="player-head">
+        <div class="now">
+          <div class="avatar big" id="nowAvatar">?</div>
+          <div>
+            <div class="eyebrow" id="nowState">Ready</div>
+            <div class="now-title" id="nowTitle">Nothing streamed yet</div>
+          </div>
+        </div>
+        <div class="eq" id="eq" aria-hidden="true"></div>
+      </div>
+
+      <div class="wave-wrap">
+        <canvas id="wave"></canvas>
+        <div class="wave-empty" id="waveEmpty">The waveform appears here, chunk by chunk.</div>
+      </div>
+
+      <div class="progress" id="progress" role="slider" aria-label="Seek" tabindex="0">
+        <div class="track">
+          <div class="segments" id="segments"></div>
+          <div class="hover-fill" id="hoverFill"></div>
+          <div class="played" id="played"></div>
+          <div class="frontier" id="frontier"></div>
+        </div>
+        <div class="thumb" id="thumb"></div>
+        <div class="tooltip" id="tooltip">0:00</div>
+      </div>
+
+      <div class="controls">
+        <button class="btn-round" id="back" title="Back 5 s (←)"><svg viewBox="0 0 24 24" class="ico"><path d="M11 17l-5-5 5-5M18 17l-5-5 5-5" /></svg></button>
+        <button class="btn-play" id="play" title="Play / pause (space)" disabled>
+          <span class="ring" id="ring"></span>
+          <svg viewBox="0 0 24 24" class="ico fill" id="playIcon"><path d="M8 5.5v13l11-6.5z" /></svg>
+        </button>
+        <button class="btn-round" id="fwd" title="Forward 5 s (→)"><svg viewBox="0 0 24 24" class="ico"><path d="M13 17l5-5-5-5M6 17l5-5-5-5" /></svg></button>
+        <div class="time"><span id="tCur">0:00</span><span class="sep">/</span><span id="tTot">0:00</span></div>
+        <div class="spacer"></div>
+        <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Idle</span></span>
+        <button class="btn-round" id="download" title="Download WAV" disabled><svg viewBox="0 0 24 24" class="ico"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" /></svg></button>
+      </div>
+
+      <div class="legend">
+        <span><i class="sw sw-gray"></i>Not generated</span>
+        <span><i class="sw sw-buffer"></i>Generated</span>
+        <span><i class="sw sw-play"></i>Played</span>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="stat-label">First audio</div><div class="stat-value" id="sTtfa">—</div><div class="stat-sub">time to first chunk</div></div>
+        <div class="stat"><div class="stat-label">Chunks</div><div class="stat-value" id="sChunks">—</div><div class="stat-sub" id="sChunkLen">window output</div></div>
+        <div class="stat"><div class="stat-label">Speed</div><div class="stat-value" id="sRtf">—</div><div class="stat-sub" id="sRtfSub">vs. real time</div></div>
+        <div class="stat"><div class="stat-label">Audio</div><div class="stat-value" id="sAudio">—</div><div class="stat-sub" id="sAudioSub">generated</div></div>
+      </div>
+
+      <div class="timeline-wrap">
+        <div class="timeline-head"><span>Compute time per window, relative to the chunk length</span><span class="hint">below the line = faster than real time</span></div>
+        <div class="timeline" id="timeline"><div class="rt-line"></div></div>
+      </div>
+
+      <div class="transcript" id="transcript" hidden></div>
+    </section>
+  </main>
+
+  <footer class="foot" id="foot">MoMoVoice · CFM-Forcing streaming · Vocos</footer>
+  <script src="static/app.js"></script>
+</body>
+</html>

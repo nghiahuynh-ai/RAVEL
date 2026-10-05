@@ -342,6 +342,7 @@ def main():
         )
 
     generate_by_metadata.report_cgl(stats.get("cgl_ms", []))
+    generate_by_metadata.report_ttfc(stats.get("ttfc_ms", []), stats.get("ttfc_w_ms", []))
 
 
 if __name__ == "__main__":

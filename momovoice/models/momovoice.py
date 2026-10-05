@@ -3,6 +3,7 @@
 import datetime as dt
 import math
 import random
+import time
 from pathlib import Path
 
 import torch
@@ -18,6 +19,7 @@ from momovoice.models.components.conditioning import (
 )
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.text_frontend import TextFrontend
+from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
     duration_loss,
     generate_path,
@@ -656,10 +658,17 @@ class MoMoVoice(BaseLightningClass):
                 "rtf": float,
                 # Real-time factor
                 "cgl_ms": list[float],  # Streaming only: latency per batch window, in milliseconds.
+                "ttfc_ms": float,  # Streaming only: synthesise() call to first mel window, in milliseconds.
             }
         """
         # For RTF computation
         t = dt.datetime.now()
+        mode = generation_mode or getattr(self.generator, "inference_mode", "parallel")
+        streaming = isinstance(self.generator, CFMForcingGenerator) and mode == "streaming"
+        if streaming:
+            # Time-to-first-chunk covers duration prediction plus the first window.
+            synchronize_device(x.device)
+            started = time.perf_counter()
 
         prepared = self._prepare_synthesis(
             x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
@@ -667,13 +676,13 @@ class MoMoVoice(BaseLightningClass):
         frame_condition, y_mask, y_lengths, durations, x_mask, spk_vectors, style_vectors, guidance = prepared
         y_max_length = int(y_lengths.max())
         phoneme_condition = frame_condition
-        mode = generation_mode or getattr(self.generator, "inference_mode", "parallel")
-        cgl_ms = [] if isinstance(self.generator, CFMForcingGenerator) and mode == "streaming" else None
+        cgl_ms = [] if streaming else None
+        window_end_times = [] if streaming else None
         generator_outputs = self.generator(
             frame_condition, y_mask, n_timesteps, temperature,
             spk_vectors=spk_vectors, style_vectors=style_vectors,
             generation_mode=generation_mode, guidance=guidance,
-            **({"chunk_latencies_ms": cgl_ms} if cgl_ms is not None else {}),
+            **({"chunk_latencies_ms": cgl_ms, "window_end_times": window_end_times} if streaming else {}),
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
 
@@ -690,6 +699,7 @@ class MoMoVoice(BaseLightningClass):
             "mel_lengths": y_lengths,
             "rtf": rtf,
             **({"cgl_ms": cgl_ms} if cgl_ms is not None else {}),
+            **({"ttfc_ms": (window_end_times[0] - started) * 1000} if window_end_times else {}),
         }
 
     def forward(
