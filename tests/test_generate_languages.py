@@ -34,6 +34,34 @@ def test_output_vector_index_is_read_from_the_vector_filename():
     assert generate_by_metadata.output_vector_index("vectors/style-000000000.npy", "style") == 0
 
 
+def test_tapered_output_directory_includes_the_schedule_and_power():
+    output_dir = generate_by_metadata.generation_output_dir(
+        "outputs",
+        "/models/step_0579999.ckpt",
+        "vi",
+        10,
+        0,
+        16,
+        1.0,
+        "parallel",
+        sampling_scheduler="tapered",
+        sampling_power=2.0,
+    )
+    assert output_dir.name == "VI_0579999_000000010_000000000_16_1.0_parallel_tapered_p2"
+
+
+def test_generation_parser_exposes_sampling_overrides_and_preserves_checkpoint_defaults():
+    parser = generate_by_metadata.build_argument_parser()
+    required = ["--momovoice-checkpoint", "model.ckpt", "--output-dir", "outputs"]
+    defaults = parser.parse_args(required)
+    assert defaults.sampling_scheduler is None
+    assert defaults.sampling_power is None
+
+    tapered = parser.parse_args(required + ["--sampling-scheduler", "tapered", "--sampling-power", "4"])
+    assert tapered.sampling_scheduler == "tapered"
+    assert tapered.sampling_power == 4.0
+
+
 def test_process_text_selects_the_training_compatible_cleaner(monkeypatch):
     calls = []
 

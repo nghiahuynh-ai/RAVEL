@@ -21,6 +21,28 @@ from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
 SAMPLE_RATE = 24000
 
 
+def add_sampling_arguments(parser):
+    parser.add_argument(
+        "--sampling-scheduler",
+        choices=("uniform", "tapered"),
+        default=None,
+        help="Euler step-size schedule; checkpoint setting or uniform by default.",
+    )
+    parser.add_argument(
+        "--sampling-power",
+        type=float,
+        default=None,
+        help="Tapered step-size exponent p >= 1; checkpoint setting or 2 by default.",
+    )
+
+
+def configure_sampling(model, args):
+    scheduler = getattr(args, "sampling_scheduler", None)
+    power = getattr(args, "sampling_power", None)
+    if scheduler is not None or power is not None:
+        model.generator.configure_sampling(scheduler=scheduler, power=power)
+
+
 def add_streaming_arguments(parser):
     for name, default in (("chunk", 0.64), ("context", 0.32), ("lookahead", 0.32)):
         parser.add_argument(
@@ -170,6 +192,7 @@ def cli():
         help="CFM-Forcing schedule; defaults to the checkpoint configuration.",
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU inference.")
+    add_sampling_arguments(parser)
     add_streaming_arguments(parser)
     parser.add_argument("--output-folder", default=".", help="Directory for WAV and mel outputs.")
     args = parser.parse_args()
@@ -179,6 +202,7 @@ def cli():
 
     device = get_device(args)
     model = load_momovoice("checkpoint", args.checkpoint_path, device)
+    configure_sampling(model, args)
     configure_streaming(model, args)
     vocoder = load_vocos(args.vocos_checkpoint, args.vocos_config, device)
     speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)

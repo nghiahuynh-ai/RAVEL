@@ -156,6 +156,44 @@ are what `scripts/extract_speaker_vectors.py` and `scripts/extract_style_vectors
 written, so a later run can name them in a filelist or pass them to `generate_by_metadata.py`
 directly.
 
+### Sampling step sizes
+
+Euler sampling uses uniform step sizes by default. Select the tapered scheduler
+to take progressively smaller integration steps near the end of generation:
+
+```bash
+python generate_by_metadata.py \
+  --momovoice-checkpoint checkpoints/momovoice-vi.ckpt \
+  --vocos-checkpoint checkpoints/pytorch_model.bin \
+  --output-dir outputs/tapered \
+  --n-timesteps 16 \
+  --sampling-scheduler tapered \
+  --sampling-power 2 \
+  --text "Xin chào, đây là MoMoVoice."
+```
+
+These options also work with `generate.py`, `generate_long_by_metadata.py`, and
+the package CLI (which uses `--steps` for the step count). Both schedules use
+Euler updates and exactly N steps from flow time 0 to 1. The tapered schedule is
+`t_k = 1 - (1 - k / N)**p`, with step size `h_k = t_{k+1} - t_k`.
+The exponent must be finite and at least 1: `p=1` gives uniform steps, and larger
+values make later steps smaller. Step sizes are computed separately from the
+sampling times to preserve small final increments.
+
+Set `model.cfm.sampling_scheduler=tapered` and `model.cfm.sampling_power=2` in
+Hydra configuration, or configure an already loaded checkpoint in Python:
+
+```python
+model.generator.configure_sampling(scheduler="tapered", power=2)
+output = model.synthesise(x, x_lengths, n_timesteps=16, spk_vectors=speaker, style_vectors=style)
+```
+
+The schedule applies to full-sequence generation and every streaming window;
+streaming prefixes stay frozen at flow time 1. Checkpoints without scheduler
+settings retain uniform Euler sampling. Pass `--sampling-scheduler uniform`
+to select that schedule explicitly. Per-run directories for tapered synthesis
+include the schedule and exponent so they do not reuse a uniform run's outputs.
+
 ### Streaming generation
 
 Select `--generation-mode streaming` (formerly `causal`) in any synthesis CLI.

@@ -193,6 +193,8 @@ def _output_directory(args, texts, model, device: str, generation_mode: str):
         args.n_timesteps,
         args.temperature,
         generation_mode,
+        sampling_scheduler=model.generator.sampling_scheduler,
+        sampling_power=model.generator.sampling_power,
     )
     speaker_vector = load_speaker_vector(
         args.speaker_vector, device, model.spk_emb_dim
@@ -231,6 +233,7 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    generate_by_metadata.configure_sampling(model, args)
     generate_by_metadata.configure_streaming(model, args)
     generation_mode = args.generation_mode or getattr(
         model.generator, "inference_mode", "parallel"

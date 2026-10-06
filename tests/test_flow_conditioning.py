@@ -12,7 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 pytest.importorskip("x_transformers")
 
-from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
+from momovoice.models.components.flow_matching import BASECFM, CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.generator import ConvPositionEmbedding, Generator
 
 
@@ -292,10 +292,12 @@ def test_stream_iterator_is_lazy_and_does_not_change_caller_grad_mode():
     assert torch.is_grad_enabled()
 
 
-def test_streaming_slices_all_guidance_branches():
+@pytest.mark.parametrize("scheduler", ["uniform", "tapered"])
+def test_streaming_slices_all_guidance_branches(scheduler):
     from momovoice.models.components.conditioning import ConditionBranch
 
     generator = _cfm_forcing_generator()
+    generator.configure_sampling(scheduler=scheduler, power=4)
     generator.estimator = _WindowEstimator()
     cond = torch.arange(1, 8, dtype=torch.float32)[None, None].expand(1, 4, -1)
     guidance = [ConditionBranch(2.0, cond), ConditionBranch(-1.0, cond * 0.5)]
@@ -338,8 +340,10 @@ def test_streaming_training_samples_valid_windows_and_masks_prefix_loss(monkeypa
     assert xt.shape == (3, 3, 4)
 
 
-def test_streaming_real_estimator_supports_training_and_generation():
+@pytest.mark.parametrize("scheduler", ["uniform", "tapered"])
+def test_streaming_real_estimator_supports_training_and_generation(scheduler):
     generator = _cfm_forcing_generator()
+    generator.configure_sampling(scheduler=scheduler, power=2)
     generator.train_schedule = "streaming"
     x = torch.randn(2, 3, 7)
     cond = torch.randn(2, 4, 7)
@@ -398,3 +402,71 @@ def test_cgl_times_completed_windows_and_excludes_consumer_delays(monkeypatch):
 def test_streaming_rejects_invalid_windows(options):
     with pytest.raises(ValueError):
         _cfm_forcing_generator().configure_streaming(**options)
+
+
+class _TimeDependentEstimator(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def forward(self, x, mask, t, **kwargs):
+        self.calls.append((x.clone(), t.clone()))
+        return torch.ones_like(x) + (t if t.ndim == 0 else t.unsqueeze(1))
+
+
+@pytest.mark.parametrize("mode", ["cfm", "parallel", "streaming"])
+@pytest.mark.parametrize(
+    "scheduler,expected_times,expected_output",
+    [
+        ("uniform", [0.0, 0.25, 0.5, 0.75], 1.375),
+        ("tapered", [0.0, 0.4375, 0.75, 0.9375], 1.3359375),
+    ],
+)
+def test_sampling_uses_scheduled_step_sizes_and_evaluation_times(mode, scheduler, expected_times, expected_output):
+    generator = (
+        BASECFM(n_feats=3, cfm_params=SimpleNamespace(solver="euler")) if mode == "cfm" else _cfm_forcing_generator()
+    )
+    generator.configure_sampling(scheduler=scheduler, power=2)
+    estimator = _TimeDependentEstimator()
+    generator.estimator = estimator
+    cond = torch.ones(2, 4, 5)
+    mask = torch.ones(2, 1, 5)
+
+    output = generator(cond, mask, n_timesteps=4, temperature=0, generation_mode=None if mode == "cfm" else mode)
+
+    torch.testing.assert_close(output, torch.full((2, 3, 5), expected_output), rtol=0, atol=0)
+    assert len(estimator.calls) == (12 if mode == "streaming" else 4)
+    for index, (x, times) in enumerate(estimator.calls):
+        prefix_length = 1 if mode == "streaming" and index >= 4 else 0
+        active_times = times[:, prefix_length:] if times.ndim else times
+        torch.testing.assert_close(active_times, torch.full_like(active_times, expected_times[index % 4]))
+        if prefix_length:
+            torch.testing.assert_close(times[:, :prefix_length], torch.ones_like(times[:, :prefix_length]))
+            torch.testing.assert_close(
+                x[:, :, :prefix_length], torch.full_like(x[:, :, :prefix_length], expected_output)
+            )
+
+
+def test_checkpoint_sampling_settings_and_runtime_overrides():
+    legacy = BASECFM(n_feats=3, cfm_params=SimpleNamespace(solver="euler"))
+    assert legacy.sampling_scheduler == "uniform"
+    assert legacy.step_size_scheduler is None
+
+    configured = BASECFM(
+        n_feats=3,
+        cfm_params=SimpleNamespace(solver="euler", sampling_scheduler="tapered", sampling_power=4),
+    )
+    assert configured.sampling_scheduler == "tapered"
+    assert configured.step_size_scheduler.power == 4
+    keys = set(configured.state_dict())
+    configured.configure_sampling(power=2)
+    assert configured.step_size_scheduler.power == 2
+    configured.configure_sampling(scheduler="uniform")
+    assert configured.step_size_scheduler is None
+    assert configured.sampling_power == 2
+    assert set(configured.state_dict()) == keys == set(legacy.state_dict())
+
+
+def test_unknown_sampling_scheduler_is_rejected():
+    with pytest.raises(ValueError, match="sampling_scheduler"):
+        _cfm_forcing_generator().configure_sampling(scheduler="unknown")

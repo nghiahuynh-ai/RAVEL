@@ -1,5 +1,7 @@
 name: CFMForcingGenerator
 solver: euler
+sampling_scheduler: uniform # uniform | tapered
+sampling_power: 2.0 # Tapered exponent p >= 1; larger values shrink later step sizes more.
 # "cfm" loads legacy full-sequence checkpoints; "cfm_forcing" supports streaming.
 mode: cfm_forcing
 inference_mode: parallel # parallel | streaming

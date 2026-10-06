@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
+from momovoice.models.components.sampling import TaperedStepSizeScheduler
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.pylogger import get_pylogger
 
@@ -42,6 +43,10 @@ class BASECFM(torch.nn.Module, ABC):
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
         self.solver = cfm_params.solver
+        self.configure_sampling(
+            scheduler=getattr(cfm_params, "sampling_scheduler", "uniform"),
+            power=getattr(cfm_params, "sampling_power", 2.0),
+        )
         # The generator is the second place a condition reaches the model, through the
         # flow-time embedding that modulates every DiT block. It keeps its own null
         # vectors rather than sharing the frontend's: the two see the condition at
@@ -52,6 +57,17 @@ class BASECFM(torch.nn.Module, ABC):
         )
 
         self.estimator = None
+
+    def configure_sampling(self, scheduler=None, power=None):
+        """Select uniform or tapered Euler step sizes without changing model weights."""
+        scheduler = scheduler if scheduler is not None else getattr(self, "sampling_scheduler", "uniform")
+        power = power if power is not None else getattr(self, "sampling_power", 2.0)
+        if scheduler not in {"uniform", "tapered"}:
+            raise ValueError(f"sampling_scheduler must be 'uniform' or 'tapered', got {scheduler!r}.")
+        tapered = TaperedStepSizeScheduler(power)
+        self.sampling_scheduler = scheduler
+        self.sampling_power = tapered.power
+        self.step_size_scheduler = tapered if scheduler == "tapered" else None
 
     @torch.inference_mode()
     def forward(
@@ -89,6 +105,8 @@ class BASECFM(torch.nn.Module, ABC):
             raise ValueError(
                 "Streaming generation requires cfm.mode=cfm_forcing and a checkpoint trained with that mode."
             )
+        if n_timesteps <= 0:
+            raise ValueError(f"n_timesteps must be positive, got {n_timesteps}.")
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, cond.shape[0])
         self._validate_style_vectors(style_vectors, cond.shape[0])
@@ -102,12 +120,17 @@ class BASECFM(torch.nn.Module, ABC):
             )
             * temperature
         )
-        t_span = torch.linspace(0, 1, n_timesteps + 1, device=cond.device, dtype=cond.dtype)
+        if self.step_size_scheduler is None:
+            t_span = torch.linspace(0, 1, n_timesteps + 1, device=cond.device, dtype=cond.dtype)
+            step_sizes = None
+        else:
+            t_span, step_sizes = self.step_size_scheduler(n_timesteps, device=cond.device, dtype=cond.dtype)
         return self.solve_euler(
             x0,
             t_span=t_span,
             mask=mask,
             branches=self._prepare_branches(cond, spk_vectors, style_vectors, guidance),
+            step_sizes=step_sizes,
         )
 
     @staticmethod
@@ -193,7 +216,7 @@ class BASECFM(torch.nn.Module, ABC):
             velocity = estimate if velocity is None else velocity + estimate
         return velocity
 
-    def solve_euler(self, x, t_span, mask, branches):
+    def solve_euler(self, x, t_span, mask, branches, step_sizes=None):
         """
         Fixed euler solver for ODEs.
         Args:
@@ -204,7 +227,14 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, 1, mel_timesteps)
             branches (list): ``(coefficient, cond, spk_vectors, style_vectors)`` per
                 guidance branch, as returned by :meth:`_prepare_branches`.
+            step_sizes (torch.Tensor, optional): explicit integration increments,
+                retained separately from rounded sampling times for tapered steps.
         """
+        if step_sizes is not None:
+            for t, dt in zip(t_span[:-1], step_sizes):
+                x = x + dt * self._guided_velocity(x, mask, t, branches)
+            return x
+
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
 
         for step in range(1, len(t_span)):
@@ -464,12 +494,20 @@ class CFMForcingGenerator(BASECFM):
         x = torch.cat((prefix, noise * temperature), dim=-1) * mask
         times = torch.zeros((batch, width), device=x.device, dtype=x.dtype)
         times[:, :prefix_length] = 1
+        schedule = (
+            self.step_size_scheduler(n_timesteps, device=x.device, dtype=x.dtype)
+            if self.step_size_scheduler is not None
+            else None
+        )
         for step in range(n_timesteps):
-            times[:, prefix_length:] = step / n_timesteps
+            times[:, prefix_length:] = step / n_timesteps if schedule is None else schedule[0][step]
             velocity = self._guided_velocity(x, mask, times, branches)
             # Slice the update instead of multiplying a prefix velocity by zero:
             # context is never modified, even if a prefix prediction is nonfinite.
-            x[:, :, prefix_length:] += velocity[:, :, prefix_length:] / n_timesteps
+            if schedule is None:
+                x[:, :, prefix_length:] += velocity[:, :, prefix_length:] / n_timesteps
+            else:
+                x[:, :, prefix_length:] += schedule[1][step] * velocity[:, :, prefix_length:]
             x[:, :, prefix_length:] *= mask[:, :, prefix_length:]
         return x
 
@@ -548,6 +586,14 @@ class CFMForcingGenerator(BASECFM):
         x = torch.randn(batch_size, self.n_feats, length, device=cond.device, dtype=cond.dtype) * temperature
         current_time = torch.zeros((batch_size, length), device=cond.device, dtype=cond.dtype)
         branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
+        if self.step_size_scheduler is not None:
+            t_span, step_sizes = self.step_size_scheduler(n_timesteps, device=cond.device, dtype=cond.dtype)
+            for t, dt in zip(t_span[:-1], step_sizes):
+                current_time = t.to(dtype=cond.dtype).expand(batch_size, length)
+                velocity = self._guided_velocity(x, mask, current_time, branches)
+                x = x + dt * velocity
+            return x * mask
+
         for target_time in self._parallel_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype):
             velocity = self._guided_velocity(x, mask, current_time, branches)
             x = x + (target_time - current_time).unsqueeze(1) * velocity

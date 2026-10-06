@@ -548,6 +548,7 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    generate_by_metadata.configure_sampling(model, args)
     generate_by_metadata.configure_streaming(model, args)
     generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
 

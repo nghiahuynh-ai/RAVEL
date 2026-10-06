@@ -16,7 +16,14 @@ from tqdm.auto import tqdm
 # MoMoVoice imports
 from scripts.eval_filelist import build_output_names, metadata_dataset_name
 from scripts.vector_extraction import autocast_for
-from momovoice.cli import add_streaming_arguments, configure_streaming, load_speaker_vector, load_style_vector
+from momovoice.cli import (
+    add_sampling_arguments,
+    add_streaming_arguments,
+    configure_sampling,
+    configure_streaming,
+    load_speaker_vector,
+    load_style_vector,
+)
 from momovoice.models.momovoice import MoMoVoice
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
@@ -66,6 +73,8 @@ def generation_output_dir(
     n_timesteps: int,
     temperature: float,
     generation_mode: str,
+    sampling_scheduler: str = "uniform",
+    sampling_power: float = 2.0,
 ) -> Path:
     """Return the per-run directory used for generated audio files."""
     checkpoint_stem = Path(checkpoint_path).stem
@@ -87,6 +96,8 @@ def generation_output_dir(
             generation_mode,
         )
     )
+    if sampling_scheduler != "uniform":
+        run_name += f"_{sampling_scheduler}_p{sampling_power:g}"
     return Path(output_dir) / run_name
 
 
@@ -151,6 +162,7 @@ def build_argument_parser(
         help="CFM-Forcing schedule; streaming uses bounded windows with context and lookahead.",
     )
     parser.add_argument("--length-scale", type=float, default=1.0, help="Length scale for synthesis.")
+    add_sampling_arguments(parser)
     add_streaming_arguments(parser)
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
     parser.add_argument(
@@ -841,6 +853,7 @@ def main():
         vocoder="vocos",
         sample_rate=args.sample_rate,
     )
+    configure_sampling(model, args)
     configure_streaming(model, args)
     generation_mode = args.generation_mode or getattr(model.generator, "inference_mode", "parallel")
     per_item_vectors = ["speaker_vector_path" in item for item in texts]
@@ -866,6 +879,8 @@ def main():
             args.n_timesteps,
             args.temperature,
             generation_mode,
+            sampling_scheduler=model.generator.sampling_scheduler,
+            sampling_power=model.generator.sampling_power,
         )
         speaker_vector = load_speaker_vector(args.speaker_vector, device, model.spk_emb_dim)
         style_vector = load_style_vector(args.style_vector, device, model.style_emb_dim)
