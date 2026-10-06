@@ -315,6 +315,7 @@ const state = {
 };
 const player = new StreamPlayer();
 const wave = new Waveform($("wave"));
+const mel = new MelSpectrogram($("mel"));
 const previewAudio = new Audio();
 const sliderIds = ["chunk", "context", "lookahead", "steps", "guidance", "speed"];
 
@@ -494,6 +495,7 @@ function startGeneration() {
   player.reset(sampleRate);
   player.ensureContext(sampleRate); // inside the click gesture, so autoplay is allowed
   wave.reset();
+  mel.reset(sampleRate, state.info ? state.info.hop_length : 256);
   $("segments").innerHTML = "";
   $("timeline").querySelectorAll(".tl-bar").forEach((el) => el.remove());
   $("waveEmpty").classList.remove("hide");
@@ -568,6 +570,7 @@ function onChunk(run, h, pcm) {
     run.nChunks = h.n_chunks;
     player.setTotal(h.total);
     wave.setTotal(h.total, player);
+    mel.setTotal(h.total);
     $("waveEmpty").classList.add("hide");
     $("tTot").textContent = fmt(h.total / h.sample_rate);
     setStat("sTtfa", `${Math.round(h.elapsed_ms)} ms`);
@@ -575,6 +578,7 @@ function onChunk(run, h, pcm) {
   }
   player.append(h.start, pcm);
   wave.add(h.start, h.start + pcm.length);
+  mel.append(pcm);
   run.chunks += 1;
   addSegment(run, h.start, pcm.length);
   addTimelineBar(h, pcm.length, run.chunkMs);
@@ -591,10 +595,12 @@ function onChunk(run, h, pcm) {
 function onDone(run, msg) {
   run.done = true;
   player.finish(msg.samples);
+  mel.finish();
   if (msg.samples !== run.total && msg.samples > 0) {
     run.total = msg.samples;
     player.setTotal(msg.samples);
     wave.setTotal(msg.samples, player);
+    mel.setTotal(msg.samples);
     layoutSegments(run);
     $("tTot").textContent = fmt(msg.samples / player.sr);
   }
@@ -609,9 +615,11 @@ function finishRun(run, interrupted) {
   if (run.done) return;
   run.done = true;
   player.finish(player.buffered);
+  mel.finish();
   $("download").disabled = player.buffered === 0;
   if (interrupted && run.chunks === 0) {
     $("waveEmpty").textContent = "Generation stopped.";
+    if (!mel.failed) $("melEmpty").textContent = "Generation stopped.";
   }
   setGenerating(false);
 }
@@ -727,7 +735,7 @@ function bindPlayer() {
   bar.addEventListener("pointercancel", release);
   bar.dragState = () => (dragging ? dragFrac : null);
 
-  $("wave").addEventListener("click", (e) => {
+  for (const id of ["wave", "mel"]) $(id).addEventListener("click", (e) => {
     if (!player.total) return;
     const r = e.currentTarget.getBoundingClientRect();
     player.seek(((e.clientX - r.left) / r.width) * player.total);
@@ -763,6 +771,7 @@ function frame() {
   frontier.style.left = `${total ? (player.buffered / total) * 100 : 0}%`;
 
   wave.draw(pos, player.buffered);
+  mel.draw(pos);
 
   const playBtn = $("play");
   playBtn.classList.toggle("playing", player.playing);

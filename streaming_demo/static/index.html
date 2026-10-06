@@ -102,6 +102,18 @@
         <div class="wave-empty" id="waveEmpty">The waveform appears here, chunk by chunk.</div>
       </div>
 
+      <div class="mel-section">
+        <div class="mel-head"><span>Mel-spectrogram</span><span class="mel-scale"><span>Quiet</span><i aria-hidden="true"></i><span>Loud</span></span></div>
+        <div class="mel-plot">
+          <div class="mel-axis" id="melAxis" aria-label="Frequency in Hz"></div>
+          <div class="mel-wrap">
+            <canvas id="mel" role="img" aria-label="Mel-spectrogram of generated audio, time from left to right and frequency from bottom to top"></canvas>
+            <div class="wave-empty" id="melEmpty" role="status">The mel-spectrogram appears as audio arrives.</div>
+          </div>
+        </div>
+        <div class="mel-time"><span>0:00</span><span id="melDuration">0:00</span></div>
+      </div>
+
       <div class="progress" id="progress" role="slider" aria-label="Seek" tabindex="0">
         <div class="track">
           <div class="segments" id="segments"></div>
@@ -149,6 +161,7 @@
   </main>
 
   <footer class="foot" id="foot">MoMoVoice · CFM-Forcing streaming · Vocos</footer>
+  <script src="static/spectrogram.js"></script>
   <script src="static/app.js"></script>
 </body>
 </html>

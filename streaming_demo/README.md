@@ -20,6 +20,13 @@ with VS Code's *Ports* panel or `coder port-forward <workspace> --tcp 7860:7860`
   as a translucent red segment sized to its audio length. Played audio is solid
   red. Click or drag to seek within the generated part, and hover to see the time.
 - **Waveform**: bars grow in chunk by chunk and turn red as they play.
+- **Mel-spectrogram**: a heatmap of the generated PCM appears as chunks arrive,
+  including when playback is paused. Low frequencies are at the bottom; brighter
+  colors mean more energy. The white cursor follows playback; click the plot to
+  seek. Analysis runs in a browser worker using a 1024-sample Hann window, the
+  model's hop length, and 100 triangular HTK mel bands up to Nyquist. The fixed
+  color range spans −80 to 0 dB relative to a full-scale sinusoid. Overlapping
+  windows span chunk boundaries, and the final window is zero-padded.
 - **Stats**: time to first chunk, chunks received, speed compared with real time,
   and compute time per window, where green means faster than real time.
 - **Streaming settings**: chunk, context, lookahead, steps per window, voice
