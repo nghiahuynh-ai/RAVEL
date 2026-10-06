@@ -8,6 +8,8 @@ class MelSpectrogram {
     this.image.height = 100;
     this.imageContext = this.image.getContext("2d");
     this.id = 0;
+    this.enabled = false;
+    this.worker = null;
     this.colors = this.makeColors();
     this.reset(24000, 256);
     new ResizeObserver(() => this.resize()).observe(canvas);
@@ -22,6 +24,24 @@ class MelSpectrogram {
     });
   }
 
+  setEnabled(enabled, player, hop) {
+    if (enabled === this.enabled) return;
+    this.enabled = enabled;
+    if (!enabled) {
+      this.id++; // Ignore any results already queued by the terminated worker.
+      if (this.worker) this.worker.terminate();
+      this.worker = null;
+      this.frames = 0;
+      this.image.width = 1;
+      return;
+    }
+    this.reset(player.sr, hop);
+    this.setTotal(player.total);
+    this.append(player.data.subarray(0, player.buffered));
+    if (player.complete) this.finish();
+    this.resize();
+  }
+
   reset(sampleRate, hop) {
     this.id++;
     this.sampleRate = sampleRate;
@@ -32,6 +52,7 @@ class MelSpectrogram {
     this.dirty = true;
     this.lastPosition = -1;
     this.failed = false;
+    if (!this.enabled) return;
     document.getElementById("melEmpty").classList.remove("hide");
     document.getElementById("melEmpty").textContent = "The mel-spectrogram appears as audio arrives.";
     document.getElementById("melDuration").textContent = "0:00";
@@ -76,6 +97,7 @@ class MelSpectrogram {
   }
 
   setTotal(samples) {
+    if (!this.enabled) return;
     this.total = samples;
     const width = Math.max(1, Math.ceil(samples / this.hop));
     if (width !== this.image.width) {
@@ -93,7 +115,7 @@ class MelSpectrogram {
   }
 
   append(pcm) {
-    if (!this.worker || this.failed) return;
+    if (!this.enabled || !this.worker || this.failed) return;
     // Playback owns the original PCM; transfer a copy to the analysis worker.
     const copy = pcm.slice();
     this.worker.postMessage({ type: "append", id: this.id, pcm: copy }, [copy.buffer]);
@@ -104,7 +126,7 @@ class MelSpectrogram {
   }
 
   addFrames({ id, first, count, values }) {
-    if (id !== this.id || this.failed) return;
+    if (!this.enabled || id !== this.id || this.failed) return;
     const pixels = this.imageContext.createImageData(count, 100);
     for (let frame = 0; frame < count; frame++) {
       for (let band = 0; band < 100; band++) {
@@ -121,7 +143,7 @@ class MelSpectrogram {
   }
 
   draw(position) {
-    if (!this.w) return;
+    if (!this.enabled || !this.w) return;
     const x = this.total ? position / this.total * this.w : 0;
     if (!this.dirty && Math.abs(x - this.lastPosition) < 0.5) return;
     this.dirty = false;

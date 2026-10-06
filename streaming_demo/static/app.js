@@ -324,6 +324,12 @@ async function init() {
   buildEq();
   bindSliders();
   bindPlayer();
+  $("showMel").checked = false;
+  $("showMel").addEventListener("change", () => {
+    const enabled = $("showMel").checked;
+    $("melSection").hidden = !enabled;
+    mel.setEnabled(enabled, player, state.info ? state.info.hop_length : 256);
+  });
   $("text").value = SAMPLE_TEXTS[0].text;
   updateCount();
   $("text").addEventListener("input", updateCount);

@@ -102,7 +102,9 @@
         <div class="wave-empty" id="waveEmpty">The waveform appears here, chunk by chunk.</div>
       </div>
 
-      <div class="mel-section">
+      <label class="toggle mel-toggle"><input type="checkbox" id="showMel" aria-controls="melSection" autocomplete="off" /><span class="switch"></span>Show mel-spectrogram</label>
+
+      <div class="mel-section" id="melSection" hidden>
         <div class="mel-head"><span>Mel-spectrogram</span><span class="mel-scale"><span>Quiet</span><i aria-hidden="true"></i><span>Loud</span></span></div>
         <div class="mel-plot">
           <div class="mel-axis" id="melAxis" aria-label="Frequency in Hz"></div>

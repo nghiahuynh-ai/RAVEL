@@ -20,7 +20,10 @@ with VS Code's *Ports* panel or `coder port-forward <workspace> --tcp 7860:7860`
   as a translucent red segment sized to its audio length. Played audio is solid
   red. Click or drag to seek within the generated part, and hover to see the time.
 - **Waveform**: bars grow in chunk by chunk and turn red as they play.
-- **Mel-spectrogram**: a heatmap of the generated PCM appears as chunks arrive,
+- **Mel-spectrogram**: off by default; turn on **Show mel-spectrogram** below the
+  waveform to enable it. Turning it off stops analysis. You can enable it during
+  or after generation to visualize audio already received. When enabled, a
+  heatmap of the generated PCM appears as chunks arrive,
   including when playback is paused. Low frequencies are at the bottom; brighter
   colors mean more energy. The white cursor follows playback; click the plot to
   seek. Analysis runs in a browser worker using a 1024-sample Hann window, the
