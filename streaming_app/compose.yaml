@@ -1,0 +1,64 @@
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: streaming_app/Dockerfile
+      target: api
+    environment: &service-env
+      MOMOVOICE_DATA_DIR: /app/streaming_app/data
+      MOMOVOICE_MODEL_DIR: /models
+      MOMOVOICE_API_KEY: ${MOMOVOICE_API_KEY:-}
+      MOMOVOICE_MAX_PENDING: ${MOMOVOICE_MAX_PENDING:-128}
+      MOMOVOICE_MAX_RUNNING: ${MOMOVOICE_MAX_RUNNING:-8}
+      MOMOVOICE_JOB_TIMEOUT: ${MOMOVOICE_JOB_TIMEOUT:-300}
+      MOMOVOICE_LEASE_SECONDS: ${MOMOVOICE_LEASE_SECONDS:-30}
+      MOMOVOICE_RETENTION_SECONDS: ${MOMOVOICE_RETENTION_SECONDS:-86400}
+      MOMOVOICE_MAX_AUDIO_SECONDS: ${MOMOVOICE_MAX_AUDIO_SECONDS:-60}
+    volumes:
+      - jobs:/app/streaming_app/data
+      - ${MOMOVOICE_MODEL_DIR:-./onnx}:/models:ro
+    ports:
+      - "127.0.0.1:50051:50051"
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: streaming_app/Dockerfile
+      target: worker
+    environment: *service-env
+    volumes:
+      - jobs:/app/streaming_app/data
+      - ${MOMOVOICE_MODEL_DIR:-./onnx}:/models:ro
+    gpus: all
+    shm_size: 1gb
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: streaming_app/Dockerfile
+      target: api
+    command: ["python", "-m", "streaming_app.server", "--host", "0.0.0.0", "--grpc-target", "api:50051"]
+    environment:
+      MOMOVOICE_API_KEY: ${MOMOVOICE_API_KEY:-}
+    ports:
+      - "127.0.0.1:7860:7860"
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
+volumes:
+  jobs:

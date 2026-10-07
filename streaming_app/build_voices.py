@@ -1,4 +1,4 @@
-"""Copy a curated set of dolly-audio voices into ``voices/`` for the streaming demo.
+"""Copy a curated set of dolly-audio voices into ``voices/`` for the streaming app.
 
 Each preset keeps the speaker/style vectors the model is conditioned on and the
 source clip, so the UI can preview a voice before synthesising with it.

@@ -1,0 +1,99 @@
+"""Explicit configuration shared by API processes and the inference worker."""
+
+import json
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parents[1]
+LIMITS = {
+    "steps": (1, 64),
+    "chunk": (0.08, 4.0),
+    "context": (0.0, 4.0),
+    "lookahead": (0.0, 2.0),
+    "guidance": (1.0, 4.0),
+    "speed": (0.5, 2.0),
+    "temperature": (0.1, 1.5),
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    data_dir: Path = Path("streaming_app/data")
+    model_dir: Path = Path("streaming_app/onnx")
+    voices_dir: Path = APP_ROOT / "voices"
+    max_pending: int = 128
+    max_running: int = 8
+    job_timeout: float = 300
+    lease_seconds: float = 30
+    retention_seconds: float = 86400
+    max_audio_seconds: float = 60
+    max_text_chars: int = 1200
+    api_key: str = ""
+
+    @classmethod
+    def from_env(cls):
+        defaults = cls()
+        values = {}
+        for name in cls.__dataclass_fields__:
+            raw = os.getenv("MOMOVOICE_" + name.upper())
+            default = getattr(defaults, name)
+            values[name] = type(default)(raw) if raw is not None else default
+        config = cls(**values)
+        for name in (
+            "max_pending",
+            "max_running",
+            "job_timeout",
+            "lease_seconds",
+            "retention_seconds",
+            "max_audio_seconds",
+            "max_text_chars",
+        ):
+            value = getattr(config, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"MOMOVOICE_{name.upper()} must be positive and finite")
+        return config
+
+    def manifest(self):
+        manifest = json.loads((self.model_dir / "manifest.json").read_text())
+        if manifest.get("format_version") != 1:
+            raise ValueError("Unsupported ONNX bundle format; re-export the checkpoint")
+        return manifest
+
+    def voices(self):
+        voices = json.loads((self.voices_dir / "voices.json").read_text(encoding="utf-8"))
+        if not voices or len({v["id"] for v in voices}) != len(voices):
+            raise ValueError("Voice catalog must contain unique voices")
+        return voices
+
+
+def validate_request(payload, config, manifest, voices):
+    if not isinstance(payload, dict):
+        raise TypeError("Request must be an object")
+    text = payload.get("text", "")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Please enter some text")
+    if len(text) > config.max_text_chars:
+        raise ValueError(f"Text is limited to {config.max_text_chars} characters")
+    voice = payload.get("voice")
+    if voice not in {v["id"] for v in voices}:
+        raise ValueError("Unknown voice")
+    settings = {}
+    for name, (low, high) in LIMITS.items():
+        value = payload.get(name, manifest["defaults"][name])
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number")
+        if not low <= value <= high or (name == "steps" and int(value) != value):
+            raise ValueError(f"{name} must be in [{low}, {high}]" + (" and an integer" if name == "steps" else ""))
+        settings[name] = int(value) if name == "steps" else float(value)
+    if settings["context"] > settings["chunk"]:
+        raise ValueError("context must not exceed chunk")
+    if settings["guidance"] != 1 and not manifest["guidance_supported"]:
+        raise ValueError("This checkpoint was not trained for classifier-free guidance; use guidance=1")
+    normalize = payload.get("normalize", False)
+    if not isinstance(normalize, bool):
+        raise TypeError("normalize must be a boolean")
+    if normalize:
+        raise ValueError("Normalization is unavailable in this service; submit normalized text")
+    return {"text": text.strip(), "voice": voice, **settings, "normalize": False}

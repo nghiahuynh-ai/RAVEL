@@ -1,0 +1,596 @@
+# Linux x86_64, Python 3.12; resolved from requirements-worker.txt.
+# Regenerate: uv pip compile streaming_app/requirements-worker.txt --python-platform x86_64-manylinux_2_34 --python-version 3.12 -o streaming_app/requirements-worker.lock.txt
+aiohappyeyeballs==2.7.1
+    # via aiohttp
+aiohttp==3.14.4
+    # via
+    #   datasets
+    #   fsspec
+    #   sglang
+aiosignal==1.4.0
+    # via aiohttp
+airportsdata==20260905
+    # via outlines
+annotated-doc==0.0.5
+    # via fastapi
+annotated-types==0.8.0
+    # via pydantic
+anthropic==1.11.0
+    # via sglang
+anyio==4.15.1
+    # via
+    #   anthropic
+    #   httpx
+    #   httpx2
+    #   openai
+    #   starlette
+    #   watchfiles
+apache-tvm-ffi==0.1.14.post1
+    # via
+    #   flashinfer-python
+    #   quack-kernels
+    #   sglang
+asttokens==3.0.2
+    # via stack-data
+attrs==26.1.0
+    # via
+    #   aiohttp
+    #   jsonschema
+    #   phonemizer
+    #   referencing
+blobfile==3.0.0
+    # via sglang
+build==1.6.1
+    # via sglang
+certifi==2026.7.22
+    # via
+    #   httpcore
+    #   httpx
+    #   requests
+cffi==2.1.1
+    # via
+    #   cryptography
+    #   soundfile
+charset-normalizer==3.5.2
+    # via requests
+click==8.5.0
+    # via
+    #   flashinfer-python
+    #   uvicorn
+cloudpickle==3.1.2
+    # via
+    #   joblib
+    #   outlines
+compressed-tensors==0.15.0.1
+    # via sglang
+cryptography==50.0.2
+    # via modelscope-hub
+cuda-bindings==12.9.9
+    # via cuda-python
+cuda-pathfinder==1.8.3
+    # via cuda-bindings
+cuda-python==12.9.0
+    # via
+    #   nvidia-cutlass-dsl
+    #   sglang
+datasets==2.14.4
+    # via sglang
+decord2==3.4.0
+    # via sglang
+dill==0.3.7
+    # via
+    #   datasets
+    #   multiprocess
+diskcache==5.6.3
+    # via outlines
+distro==1.9.0
+    # via openai
+dlinfo==2.0.0
+    # via phonemizer
+docstring-parser==0.18.0
+    # via anthropic
+einops==0.8.2
+    # via
+    #   flashinfer-python
+    #   sglang
+executing==2.2.1
+    # via stack-data
+fastapi==0.142.2
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   sglang
+filelock==4.0.12
+    # via
+    #   blobfile
+    #   huggingface-hub
+    #   modelscope
+    #   modelscope-hub
+    #   torch
+    #   transformers
+flashinfer-cubin==0.6.3
+    # via sglang
+flashinfer-python==0.6.3
+    # via sglang
+flatbuffers==25.12.19
+    # via onnxruntime-gpu
+frozenlist==1.8.0
+    # via
+    #   aiohttp
+    #   aiosignal
+fsspec==2026.9.0
+    # via
+    #   datasets
+    #   huggingface-hub
+    #   torch
+gguf==0.19.0
+    # via sglang
+grpcio==1.84.0
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   grpcio-health-checking
+    #   grpcio-reflection
+    #   sglang
+    #   smg-grpc-proto
+grpcio-health-checking==1.84.0
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   sglang
+grpcio-reflection==1.84.0
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   sglang
+h11==0.16.0
+    # via
+    #   httpcore
+    #   httpcore2
+    #   uvicorn
+hf-transfer==0.1.9
+    # via sglang
+hf-xet==1.7.0
+    # via huggingface-hub
+httpcore==1.0.9
+    # via httpx
+httpcore2==2.13.1
+    # via httpx2
+httptools==0.8.0
+    # via uvicorn
+httpx==0.28.1
+    # via openai
+httpx2==2.13.1
+    # via anthropic
+huggingface-hub==0.36.2
+    # via
+    #   datasets
+    #   sglang
+    #   timm
+    #   tokenizers
+    #   transformers
+idna==3.20
+    # via
+    #   anyio
+    #   httpx
+    #   httpx2
+    #   requests
+    #   yarl
+inflect==7.5.0
+    # via -r streaming_app/requirements-worker.txt
+interegular==0.3.3
+    # via
+    #   outlines
+    #   outlines-core
+    #   sglang
+ipython==9.17.1
+    # via sglang
+ipython-pygments-lexers==1.1.1
+    # via ipython
+jedi==0.20.0
+    # via ipython
+jinja2==3.1.6
+    # via
+    #   outlines
+    #   torch
+jiter==0.17.0
+    # via
+    #   anthropic
+    #   openai
+joblib==1.6.0
+    # via phonemizer
+jsonschema==4.26.0
+    # via
+    #   outlines
+    #   outlines-core
+jsonschema-specifications==2025.9.1
+    # via jsonschema
+lark==1.3.1
+    # via outlines
+llguidance==0.7.30
+    # via sglang
+loguru==0.7.3
+    # via compressed-tensors
+lxml==6.1.3
+    # via blobfile
+markupsafe==3.0.4
+    # via jinja2
+matplotlib-inline==0.2.2
+    # via ipython
+modelscope==1.40.1
+    # via sglang
+modelscope-hub==0.4.5
+    # via modelscope
+more-itertools==11.1.0
+    # via inflect
+mpmath==1.3.0
+    # via sympy
+msgspec==0.22.0
+    # via sglang
+multidict==6.9.1
+    # via
+    #   aiohttp
+    #   yarl
+multiprocess==0.70.15
+    # via datasets
+nest-asyncio==1.6.0
+    # via outlines
+networkx==3.7
+    # via torch
+ninja==1.13.2
+    # via
+    #   flashinfer-python
+    #   sglang
+    #   xgrammar
+numpy==2.5.3
+    # via
+    #   -r streaming_app/requirements-worker.txt
+    #   datasets
+    #   decord2
+    #   flashinfer-python
+    #   gguf
+    #   nvidia-cutlass-dsl
+    #   onnxruntime-gpu
+    #   outlines
+    #   pandas
+    #   scipy
+    #   sglang
+    #   soundfile
+    #   torchvision
+    #   transformers
+    #   xgrammar
+nvidia-cublas-cu12==12.8.4.1
+    # via
+    #   nvidia-cudnn-cu12
+    #   nvidia-cusolver-cu12
+    #   torch
+nvidia-cuda-cupti-cu12==12.8.90
+    # via torch
+nvidia-cuda-nvrtc-cu12==12.8.93
+    # via torch
+nvidia-cuda-runtime-cu12==12.8.90
+    # via torch
+nvidia-cudnn-cu12==9.10.2.21
+    # via torch
+nvidia-cudnn-frontend==1.28.0
+    # via flashinfer-python
+nvidia-cufft-cu12==11.3.3.83
+    # via torch
+nvidia-cufile-cu12==1.13.1.3
+    # via torch
+nvidia-curand-cu12==10.3.9.90
+    # via torch
+nvidia-cusolver-cu12==11.7.3.90
+    # via torch
+nvidia-cusparse-cu12==12.5.8.93
+    # via
+    #   nvidia-cusolver-cu12
+    #   torch
+nvidia-cusparselt-cu12==0.7.1
+    # via torch
+nvidia-cutlass-dsl==4.3.5
+    # via
+    #   flashinfer-python
+    #   quack-kernels
+    #   sglang
+nvidia-ml-py==13.615.71
+    # via
+    #   flashinfer-python
+    #   sglang
+nvidia-nccl-cu12==2.27.5
+    # via torch
+nvidia-nvjitlink-cu12==12.8.93
+    # via
+    #   nvidia-cufft-cu12
+    #   nvidia-cusolver-cu12
+    #   nvidia-cusparse-cu12
+    #   torch
+nvidia-nvshmem-cu12==3.3.20
+    # via torch
+nvidia-nvtx-cu12==12.8.90
+    # via torch
+onnxruntime-gpu==1.26.0
+    # via -r streaming_app/requirements-worker.txt
+openai==2.6.1
+    # via sglang
+openai-harmony==0.0.4
+    # via sglang
+opentelemetry-api==1.45.1
+    # via fastapi
+orjson==3.12.0
+    # via sglang
+outlines==0.1.11
+    # via sglang
+outlines-core==0.1.26
+    # via outlines
+packaging==26.3
+    # via
+    #   build
+    #   datasets
+    #   flashinfer-python
+    #   huggingface-hub
+    #   modelscope
+    #   onnxruntime-gpu
+    #   sglang
+    #   transformers
+pandas==3.0.6
+    # via datasets
+parso==0.8.7
+    # via jedi
+partial-json-parser==0.2.1.1.post7
+    # via sglang
+pexpect==4.9.0
+    # via ipython
+phonemizer==3.4.0
+    # via -r streaming_app/requirements-worker.txt
+pillow==12.3.0
+    # via
+    #   sglang
+    #   torchvision
+prometheus-client==0.26.0
+    # via sglang
+prompt-toolkit==3.0.53
+    # via ipython
+propcache==0.5.4
+    # via
+    #   aiohttp
+    #   yarl
+protobuf==7.36.2
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   grpcio-health-checking
+    #   grpcio-reflection
+    #   onnxruntime-gpu
+    #   smg-grpc-proto
+psutil==7.2.2
+    # via
+    #   ipython
+    #   sglang
+ptyprocess==0.7.0
+    # via pexpect
+pure-eval==0.2.4
+    # via stack-data
+py-spy==0.4.2
+    # via sglang
+pyarrow==25.0.1
+    # via datasets
+pybase64==1.5.1
+    # via sglang
+pycountry==26.2.16
+    # via outlines
+pycparser==3.0
+    # via cffi
+pycryptodomex==3.24.0
+    # via blobfile
+pydantic==2.13.5
+    # via
+    #   anthropic
+    #   compressed-tensors
+    #   fastapi
+    #   openai
+    #   openai-harmony
+    #   outlines
+    #   sglang
+    #   xgrammar
+pydantic-core==2.46.5
+    # via pydantic
+pygments==2.21.0
+    # via
+    #   ipython
+    #   ipython-pygments-lexers
+pyproject-hooks==1.3.3
+    # via build
+python-dateutil==2.9.0.post0
+    # via pandas
+python-dotenv==1.2.4
+    # via uvicorn
+python-multipart==0.0.32
+    # via sglang
+pyyaml==6.0.3
+    # via
+    #   datasets
+    #   gguf
+    #   huggingface-hub
+    #   timm
+    #   transformers
+    #   uvicorn
+pyzmq==27.2.0
+    # via sglang
+quack-kernels==0.2.4
+    # via sglang
+referencing==0.37.0
+    # via
+    #   jsonschema
+    #   jsonschema-specifications
+    #   outlines
+regex==2026.9.29
+    # via
+    #   tiktoken
+    #   transformers
+requests==2.34.2
+    # via
+    #   datasets
+    #   flashinfer-python
+    #   gguf
+    #   huggingface-hub
+    #   modelscope
+    #   modelscope-hub
+    #   outlines
+    #   sglang
+    #   tiktoken
+    #   transformers
+rpds-py==2026.9.1
+    # via
+    #   jsonschema
+    #   referencing
+safetensors==0.8.0
+    # via
+    #   timm
+    #   transformers
+scipy==1.18.1
+    # via sglang
+sentencepiece==0.2.2
+    # via sglang
+setproctitle==1.3.8
+    # via sglang
+setuptools==84.0.0
+    # via
+    #   modelscope
+    #   torch
+sgl-kernel==0.3.21
+    # via sglang
+sglang==0.5.9
+    # via -r streaming_app/requirements-worker.txt
+six==1.17.0
+    # via python-dateutil
+smg-grpc-proto==0.4.22
+    # via sglang
+sniffio==1.3.1
+    # via
+    #   anthropic
+    #   openai
+soundfile==0.13.1
+    # via sglang
+stack-data==0.6.3
+    # via ipython
+starlette==1.7.0
+    # via fastapi
+sympy==1.14.0
+    # via torch
+tabulate==0.10.0
+    # via flashinfer-python
+tiktoken==0.14.0
+    # via sglang
+timm==1.0.16
+    # via sglang
+tokenizers==0.22.2
+    # via transformers
+torch==2.9.1
+    # via
+    #   compressed-tensors
+    #   flashinfer-python
+    #   outlines
+    #   quack-kernels
+    #   sglang
+    #   timm
+    #   torch-c-dlpack-ext
+    #   torchaudio
+    #   torchvision
+    #   xgrammar
+torch-c-dlpack-ext==0.1.5
+    # via quack-kernels
+torch-memory-saver==0.0.9
+    # via sglang
+torchao==0.9.0
+    # via sglang
+torchaudio==2.9.1
+    # via sglang
+torchcodec==0.8.0
+    # via sglang
+torchvision==0.24.1
+    # via
+    #   sglang
+    #   timm
+tqdm==4.70.1
+    # via
+    #   datasets
+    #   flashinfer-python
+    #   gguf
+    #   huggingface-hub
+    #   modelscope
+    #   modelscope-hub
+    #   openai
+    #   outlines
+    #   sglang
+    #   transformers
+traitlets==5.16.1
+    # via
+    #   ipython
+    #   matplotlib-inline
+transformers==4.57.1
+    # via
+    #   compressed-tensors
+    #   sglang
+    #   xgrammar
+triton==3.5.1
+    # via
+    #   torch
+    #   xgrammar
+truststore==0.10.4
+    # via
+    #   httpcore2
+    #   httpx2
+typeguard==4.6.0
+    # via inflect
+typing-extensions==4.16.0
+    # via
+    #   aiohttp
+    #   aiosignal
+    #   anthropic
+    #   anyio
+    #   apache-tvm-ffi
+    #   fastapi
+    #   grpcio
+    #   httpx2
+    #   huggingface-hub
+    #   nvidia-cutlass-dsl
+    #   openai
+    #   opentelemetry-api
+    #   outlines
+    #   phonemizer
+    #   pydantic
+    #   pydantic-core
+    #   referencing
+    #   starlette
+    #   torch
+    #   typeguard
+    #   typing-inspection
+    #   xgrammar
+typing-inspection==0.4.4
+    # via
+    #   fastapi
+    #   pydantic
+unidecode==1.4.0
+    # via -r streaming_app/requirements-worker.txt
+urllib3==2.8.0
+    # via
+    #   blobfile
+    #   modelscope
+    #   modelscope-hub
+    #   requests
+uvicorn==0.54.0
+    # via
+    #   -r streaming_app/requirements-api.txt
+    #   sglang
+uvloop==0.23.0
+    # via
+    #   sglang
+    #   uvicorn
+watchfiles==1.3.0
+    # via uvicorn
+wcwidth==0.9.2
+    # via prompt-toolkit
+websockets==17.2
+    # via uvicorn
+xgrammar==0.1.27
+    # via sglang
+xxhash==4.0.1
+    # via datasets
+yarl==1.25.1
+    # via aiohttp

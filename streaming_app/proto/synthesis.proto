@@ -1,0 +1,52 @@
+syntax = "proto3";
+package momovoice.v1;
+
+service SynthesisService {
+  rpc SubmitJob(SubmitJobRequest) returns (Job);
+  rpc GetJob(JobRequest) returns (Job);
+  rpc CancelJob(JobRequest) returns (Job);
+  // Separate result retrieval. Fails with FAILED_PRECONDITION until success.
+  rpc GetResult(JobRequest) returns (stream AudioBlock);
+  // Used by the unchanged browser gateway to retrieve persisted partial audio.
+  rpc GetChunks(ChunksRequest) returns (ChunksReply);
+  rpc GetInfo(Empty) returns (InfoReply);
+}
+
+message Empty {}
+message SubmitJobRequest {
+  string text = 1;
+  string voice = 2;
+  optional int32 steps = 3;
+  optional double chunk = 4;
+  optional double context = 5;
+  optional double lookahead = 6;
+  optional double guidance = 7;
+  optional double speed = 8;
+  optional double temperature = 9;
+  bool normalize = 10;
+  string idempotency_key = 11;
+}
+message JobRequest { string job_id = 1; }
+message Job {
+  string job_id = 1;
+  string status = 2;
+  double created_at = 3;
+  double updated_at = 4;
+  double deadline = 5;
+  int32 chunks = 6;
+  int64 samples = 7;
+  int64 total_samples = 8;
+  string error = 9;
+  double elapsed_ms = 10;
+  double rtf = 11;
+  string request_json = 12;
+}
+message AudioBlock {
+  bytes data = 1;
+  string content_type = 2;
+  int32 sample_rate = 3;
+}
+message ChunksRequest { string job_id = 1; int32 after_index = 2; }
+message Chunk { string header_json = 1; bytes pcm_f32le = 2; }
+message ChunksReply { repeated Chunk chunks = 1; Job job = 2; }
+message InfoReply { string json = 1; }

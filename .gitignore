@@ -161,3 +161,9 @@ synth_output/
 /data
 
 # /text_normalization/exps
+
+# Local serving environments, exported graphs and durable job artifacts
+.venv-service/
+.venv-serving/
+streaming_app/onnx/
+streaming_app/data/

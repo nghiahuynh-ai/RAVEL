@@ -1,0 +1,10 @@
+**
+!streaming_app/
+!streaming_app/**
+!momovoice/
+!momovoice/**
+streaming_app/data/
+streaming_app/onnx/
+**/__pycache__/
+**/*.pyc
+momovoice/vocos/checkpoints/
