@@ -13,7 +13,7 @@ CMD ["python", "-m", "streaming_app.service.grpc_server", "--listen", "0.0.0.0:5
 FROM api AS worker
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends espeak-ng libgomp1 \
+    && apt-get install -y --no-install-recommends espeak-ng libgomp1 libnuma1 \
     && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir -r /app/streaming_app/requirements-worker.lock.txt
 COPY momovoice /app/momovoice

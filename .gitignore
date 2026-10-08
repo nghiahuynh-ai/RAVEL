@@ -167,3 +167,4 @@ synth_output/
 .venv-serving/
 streaming_app/onnx/
 streaming_app/data/
+streaming_app/run/

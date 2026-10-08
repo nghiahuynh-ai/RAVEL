@@ -5,6 +5,7 @@
 !momovoice/**
 streaming_app/data/
 streaming_app/onnx/
+streaming_app/run/
 **/__pycache__/
 **/*.pyc
 momovoice/vocos/checkpoints/

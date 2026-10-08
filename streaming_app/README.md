@@ -29,6 +29,70 @@ serving environment separate from the training environment: SGLang pins its own
 PyTorch version. SGLang is pinned to **0.5.9**; the adapter uses its external-model
 registry and prefill/decode interfaces.
 
+### Deploy with Make
+
+After exporting the model and activating the Python 3.12 serving environment,
+start the gRPC API, GPU worker and browser gateway with one command:
+
+```bash
+conda activate serve
+make deploy
+```
+
+`make deploy` starts the services in the background and waits up to 180 seconds
+for `/health/ready`. The browser opens at `http://127.0.0.1:7860/`; gRPC listens
+on `127.0.0.1:50051`. GPU 0 is selected by default. Repeating the command keeps
+healthy managed processes running. Startup failure stops only processes started
+by that invocation. Logs and process records are under `streaming_app/run/`.
+
+```bash
+make status
+make logs          # Ctrl-C exits log viewing; services continue running
+make smoke         # Synthesize "Xin chào!" through gRPC
+make restart
+make stop          # Keeps ONNX models, jobs, results and logs
+make help
+```
+
+To override the interpreter, GPU or ports:
+
+```bash
+make deploy PYTHON=/path/to/serve/bin/python GPU=0 HTTP_PORT=7861 GRPC_PORT=50052
+```
+
+Use the same overrides for subsequent commands, including `restart`, `status`
+and `smoke`. `RUN_DIR`, `MOMOVOICE_DATA_DIR`, `MOMOVOICE_MODEL_DIR` and
+`MOMOVOICE_VOICES_DIR` are also configurable. Existing `MOMOVOICE_*` environment
+settings, including the API key, are passed to all three services. Stop any
+manually launched processes using the selected ports before `make deploy`;
+`make stop` only signals processes recorded by this manager. Configuration
+changes to a running managed stack require `make restart`.
+
+For a fresh machine, create a separate Python 3.12 environment and run
+`make setup` to install the system libraries and pinned serving dependencies.
+The default interpreter is `.venv-serving/bin/python` when that environment
+exists, otherwise `python` from the active environment. Model export can use
+the training environment independently:
+
+```bash
+make export EXPORT_PYTHON=/path/to/training/bin/python \
+  CHECKPOINT=/path/to/model.ckpt VOCOS_CHECKPOINT=/path/to/pytorch_model.bin
+make deploy
+```
+
+The exporter requires a new output directory. To re-export, select a new
+`MOMOVOICE_MODEL_DIR` for both export and deployment. `make check` checks the
+environment and model files without starting services. `make install-test test-services`
+installs test tools and runs the service, worker and deployment tests.
+
+For Docker deployment, use `make docker-deploy`, `make docker-status`,
+`make docker-logs` and `make docker-stop`. This requires Docker Compose
+[2.30+](https://docs.docker.com/reference/compose-file/services/#gpus)
+and NVIDIA Container Toolkit. The same `GPU`, port and model-directory
+overrides apply. Compose selects one GPU and waits for gateway readiness;
+containers use `restart: unless-stopped`. Local background processes require
+`make deploy` again after a host reboot.
+
 First export the model **in the existing training environment**:
 
 ```bash
@@ -49,10 +113,18 @@ must be new, so an existing bundle cannot be accidentally replaced.
 Create the serving environment on the GPU machine:
 
 ```bash
+sudo apt-get update
+sudo apt-get install -y espeak-ng libgomp1 libnuma1
 python3.12 -m venv .venv-serving
 source .venv-serving/bin/activate
 pip install -r streaming_app/requirements-worker.lock.txt
 ```
+
+The worker disables DeepGEMM JIT, since learned inference runs through ONNX.
+When no CUDA toolkit is configured, it locates the CUDA runtime installed by
+the NVIDIA Python wheel for SGLang 0.5.9's import-time initialization. An existing
+`CUDA_HOME`, `CUDA_PATH`, or toolkit discovered through `nvcc` is respected.
+`libnuma1` supplies the `libnuma.so.1` dependency required by `sgl-kernel`.
 
 Start the three processes in separate terminals with that environment active:
 
@@ -224,10 +296,11 @@ python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. \
 Tests exercise actual ONNX sessions with small dynamic graphs, concurrent queue
 admission, persistence, lease expiry, cancellation, idempotency, gRPC authentication
 and result retrieval, and the browser protocol. Full model parity is checked by
-the exporter when checkpoint weights are supplied. Full SGLang/CUDA qualification
-requires running the client smoke test on the target GPU; it has not been executed
-in the current macOS workspace. Docker deployment also requires a running Docker
-daemon and NVIDIA Container Toolkit.
+the exporter when checkpoint weights are supplied. Worker startup and a real
+synthesis job have been verified on an H100 with the CUDA ONNX provider.
+Validate concurrent jobs on the target GPU with the client smoke test above.
+Docker deployment also requires a running Docker daemon and NVIDIA Container
+Toolkit.
 
 The adapter follows SGLang's [external model registry](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/models/registry.py)
 and [engine API](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/entrypoints/engine.py).

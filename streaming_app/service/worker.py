@@ -3,12 +3,15 @@
 import argparse
 import asyncio
 import importlib.metadata
+import importlib.util
 import logging
 import math
 import os
+import shutil
 import signal
 import time
 import uuid
+from pathlib import Path
 
 from streaming_app.service.config import LIMITS, Config
 from streaming_app.service.store import JobStore
@@ -17,9 +20,32 @@ LOG = logging.getLogger(__name__)
 SGLANG_VERSION = "0.5.9"
 
 
+def configure_cuda_environment():
+    # All learned inference is ONNX; the scheduler never needs DeepGEMM JIT.
+    os.environ["SGLANG_ENABLE_JIT_DEEPGEMM"] = "0"
+    if os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH"):
+        return
+    if shutil.which("nvcc") or Path("/usr/local/cuda").exists():
+        return
+    # SGLang 0.5.9 imports its bundled DeepGEMM before checking the flag above.
+    # Its import-time initialization requires a CUDA root even with JIT off.
+    # Use the real wheel's headers/runtime; no compiler is used by this adapter.
+    try:
+        runtime = importlib.util.find_spec("nvidia.cuda_runtime")
+    except ModuleNotFoundError:
+        runtime = None
+    if runtime is not None:
+        for location in runtime.submodule_search_locations or ():
+            root = Path(location)
+            if (root / "include" / "cuda.h").is_file() and (root / "lib" / "libcudart.so.12").is_file():
+                os.environ["CUDA_HOME"] = str(root)
+                return
+
+
 def build_engine(config):
     if importlib.metadata.version("sglang") != SGLANG_VERSION:
         raise RuntimeError(f"This adapter requires sglang=={SGLANG_VERSION}; install requirements-worker.txt")
+    configure_cuda_environment()
     os.environ["SGLANG_EXTERNAL_MODEL_PACKAGE"] = "streaming_app.sglang_model"
     # Ensure children see the same absolute model and data directories.
     for name in ("data_dir", "model_dir", "voices_dir"):

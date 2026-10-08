@@ -18,7 +18,7 @@ services:
       - jobs:/app/streaming_app/data
       - ${MOMOVOICE_MODEL_DIR:-./onnx}:/models:ro
     ports:
-      - "127.0.0.1:50051:50051"
+      - "${GRPC_HOST:-127.0.0.1}:${GRPC_PORT:-50051}:50051"
     restart: unless-stopped
     stop_grace_period: 15s
 
@@ -31,7 +31,9 @@ services:
     volumes:
       - jobs:/app/streaming_app/data
       - ${MOMOVOICE_MODEL_DIR:-./onnx}:/models:ro
-    gpus: all
+    gpus:
+      - driver: nvidia
+        device_ids: ["${GPU:-0}"]
     shm_size: 1gb
     depends_on:
       api:
@@ -48,7 +50,7 @@ services:
     environment:
       MOMOVOICE_API_KEY: ${MOMOVOICE_API_KEY:-}
     ports:
-      - "127.0.0.1:7860:7860"
+      - "${HTTP_HOST:-127.0.0.1}:${HTTP_PORT:-7860}:7860"
     depends_on:
       api:
         condition: service_started

@@ -44,6 +44,51 @@ def export_bundle(checkpoint, vocos_checkpoint, vocos_config, output):
         for name in ("null_speaker", "null_style")
     )
 
+    class ExportSelfAttention(nn.Module):
+        """ONNX-friendly equivalent of the prenet's batch-first self attention.
+
+        The legacy exporter bakes the example sequence length into
+        ``nn.MultiheadAttention``'s internal ``view`` operations.  Keeping the
+        projection weights but spelling out the self-attention makes batch and
+        sequence dimensions come from tensor shapes in the exported graph.
+        """
+
+        def __init__(self, attention):
+            super().__init__()
+            self.in_proj_weight = attention.in_proj_weight
+            self.in_proj_bias = attention.in_proj_bias
+            self.out_proj = attention.out_proj
+            self.num_heads = attention.num_heads
+            self.head_dim = attention.head_dim
+            self.scale = attention.head_dim**-0.5
+
+        def forward(self, query, _key, _value, key_padding_mask=None, need_weights=False):
+            batch = query.size(0)
+            sequence = query.size(1)
+            projected = nn.functional.linear(query, self.in_proj_weight, self.in_proj_bias)
+            query_projection, key_projection, value_projection = projected.chunk(3, dim=-1)
+
+            def heads(value):
+                return value.reshape(batch, sequence, self.num_heads, self.head_dim).transpose(1, 2)
+
+            query_projection = heads(query_projection)
+            key_projection = heads(key_projection)
+            value_projection = heads(value_projection)
+            scores = torch.matmul(query_projection, key_projection.transpose(-2, -1)) * self.scale
+            if key_padding_mask is not None:
+                scores = scores.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+            probabilities = torch.softmax(scores, dim=-1)
+            attended = torch.matmul(probabilities, value_projection)
+            attended = attended.transpose(1, 2).reshape(batch, sequence, -1)
+            return self.out_proj(attended), None
+
+    # ``nn.MultiheadAttention`` is retained for training and normal inference.
+    # Replace instances only on the model loaded by this export process.
+    for module in model.frontend.modules():
+        attention = getattr(module, "self_attn", None)
+        if isinstance(attention, nn.MultiheadAttention):
+            module.self_attn = ExportSelfAttention(attention)
+
     class Frontend(nn.Module):
         def __init__(self):
             super().__init__()
