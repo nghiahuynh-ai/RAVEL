@@ -36,6 +36,7 @@ start the gRPC API, GPU worker and browser gateway with one command:
 
 ```bash
 conda activate serve
+make optimize  # Once per exported bundle, on the target GPU
 make deploy
 ```
 
@@ -84,6 +85,72 @@ The exporter requires a new output directory. To re-export, select a new
 `MOMOVOICE_MODEL_DIR` for both export and deployment. `make check` checks the
 environment and model files without starting services. `make install-test test-services`
 installs test tools and runs the service, worker and deployment tests.
+
+### Low-latency CUDA inference
+
+`make optimize` creates a verified `cuda/` bundle inside the exported model
+directory. The worker selects it automatically while retaining the original
+FP32 export. The optimizer fuses all velocity attention blocks into ONNX
+`MultiHeadAttention`, casts only attention Q/K/V to FP16 to enable FlashAttention,
+and fuses residual LayerNorm and GELU. Durations, conditioning, flow updates and
+Vocos stay FP32. Full-network FP16 was rejected after numerical checks produced
+NaNs. Optimization verifies different batch sizes, window widths and frozen-prefix
+times against the original graph, rejecting relative RMS error above 0.5%.
+The CUDA bundle is intended only for the service's equal-width, unpadded windows;
+the original export retains its general padding semantics. Unsupported attention
+layouts, including extra QK normalization or rotary transforms, are rejected.
+
+Frontend outputs are expanded into duration conditioning on the host once per
+job. Flow state, conditioning, velocity outputs, vocoder spectra and iSTFT then
+remain on the GPU through ONNX I/O binding. Torch provides storage, arithmetic
+and FFTs; all learned networks execute in ONNX. Generation windows transfer
+completed PCM to the host. The worker warms the frontend and common guided batch/window shapes before
+readiness, uses heuristic convolution tuning, and caches up to eight specialized
+velocity CUDA graph sessions. Other shapes use dynamic CUDA I/O binding.
+Captured sessions own persistent buffers; dynamic calls synchronize before
+temporary buffers are released. Each cached session keeps its own weights and
+workspace, so reduce the cache size when GPU memory is limited.
+
+The scheduler advances four solver steps per turn by default, checking
+cancellation at each step. This amortizes control-token sampling and IPC while
+admitting new jobs between bounded turns. Guidance branches share one frontend
+call; phonemization has a bounded cache. Diagnostic batching counters persist
+once per completed window, while job and audio chunk writes retain their durable
+transactions. The gateway follows a gRPC chunk stream instead of polling every
+50 ms, and WebSocket PCM compression is disabled.
+
+Run the actual browser transport benchmark at the desired concurrency:
+
+```bash
+python -m streaming_app.benchmark --runs 5 --output /tmp/latency.json
+python -m streaming_app.benchmark --concurrency 4 --runs 5 --output /tmp/latency-c4.json
+```
+
+These measurements include WebSocket connection, queue admission and PCM arrival.
+They keep the checkpoint, sampling steps, guidance and chunk geometry fixed.
+Recorded H100 results and numerical comparisons are in
+[`benchmarks/h100-2026-10-08.json`](benchmarks/h100-2026-10-08.json).
+
+On this H100, five warm timed rounds with the same 16-step request produced:
+
+| Concurrent requests | First PCM before → after | Total time before → after |
+| --- | --- | --- |
+| 1 | 377 → 139 ms | 1.70 → 0.78 s |
+| 4 | 445 → 180 ms | 2.23 → 1.03 s |
+
+All 36 service tests passed, including GPU binding/replay and iSTFT parity.
+Forty staggered runtime jobs and native gRPC runs at four and eight simultaneous
+jobs completed. Seeded mel comparisons against the original service differed by
+at most 0.035% in relative L2 across three checked requests and matched sample
+counts. These numerical checks do not replace perceptual MOS/WER evaluation.
+
+Optimizing requires a new destination. To rebuild an existing CUDA bundle, move
+`cuda/` aside before running `make optimize` again, then restart the services.
+The worker verifies the original velocity graph's SHA256 and manifest before
+loading the accelerated bundle. A stale bundle fails startup with a rebuild
+instruction. To use the original FP32 graph, set
+`MOMOVOICE_CUDA_OPTIMIZED=false`; to disable graph caching, set
+`MOMOVOICE_CUDA_GRAPHS=false`. Apply settings with `make restart`.
 
 For Docker deployment, use `make docker-deploy`, `make docker-status`,
 `make docker-logs` and `make docker-stop`. This requires Docker Compose
@@ -167,6 +234,7 @@ from the same contract.
 | `GetResult` | Download a completed mono PCM16 WAV in bounded 64 KiB blocks |
 | `CancelJob` | Cancel queued or running work; safe to repeat |
 | `GetChunks` | Fetch at most eight persisted float32 chunks from an index |
+| `StreamChunks` | Follow chunk/state updates; at most eight chunks per reply; resume with `after_index` |
 | `GetInfo` | Voice catalog, defaults, readiness, queue and batching counters |
 
 Statuses are `queued`, `running`, `succeeded`, `failed`, and `cancelled`.
@@ -211,8 +279,11 @@ python -m streaming_app.client --voice narrator --text 'Xin chào!'
 python -m streaming_app.client --concurrency 4 --verify-batching
 ```
 
-The browser gateway internally submits a job, then retrieves its persisted
-chunks through `GetChunks`. It translates them into the existing
+The browser gateway internally submits a job, then follows its persisted
+chunks through `StreamChunks`. The API checks for changes at 10 ms intervals,
+drains existing backlog without waiting, and ends after terminal state and all
+remaining chunks. Disconnecting a native gRPC stream leaves the job running.
+The gateway translates replies into the existing
 `queued / accepted / chunk / done / error` WebSocket protocol. No model executes
 inside a browser connection.
 
@@ -220,7 +291,7 @@ inside a browser connection.
 
 SGLang does not provide a stock MoMoVoice ONNX model. Our external model adapter
 encodes only the job and attempt IDs into its prompt. Each SGLang decode iteration
-advances one Euler integration step per active job through ONNX Runtime. Internal
+advances a bounded number of Euler integration steps per active job through ONNX Runtime. Internal
 control tokens indicate continuation or completion; clients receive audio through
 the result API. SGLang admits new prefills between decode iterations and removes
 finished requests. Jobs with equal current window widths share a velocity call,
@@ -231,8 +302,10 @@ lookahead is resampled in the next window, matching the existing flow generator.
 `config.json` supplies scheduler geometry. `load_format="dummy"` skips HF weight
 discovery for this parameterless adapter; ONNX Runtime loads all learned weights
 from the exported graphs. There is no dummy synthesis or PyTorch model fallback.
-CUDA graph capture, overlap scheduling, prefix caching and split prefill are
+SGLang CUDA graph capture, overlap scheduling, prefix caching and split prefill are
 disabled because the adapter holds per-request flow state outside the KV cache.
+The velocity network captures separate ONNX CUDA graphs with fixed shapes and
+buffer addresses. Request bookkeeping and flow updates remain outside those graphs.
 
 The queue uses atomic transactions and worker leases. Admission includes both
 queued and running jobs. Deadlines start at submission, including queue time.
@@ -267,6 +340,10 @@ Use the same values in both:
 | `MOMOVOICE_MAX_AUDIO_SECONDS` | 60 seconds per job |
 | `MOMOVOICE_MAX_TEXT_CHARS` | 1200 |
 | `MOMOVOICE_API_KEY` | Empty for local development |
+| `MOMOVOICE_CUDA_OPTIMIZED` | `true`; select verified `cuda/` bundle when present |
+| `MOMOVOICE_CUDA_GRAPHS` | `true`; cache common velocity shapes |
+| `MOMOVOICE_CUDA_GRAPH_CACHE_SIZE` | 8 specialized sessions |
+| `MOMOVOICE_SOLVER_STEPS_PER_DECODE` | 4, configurable from 1 to 8 |
 
 Set `MOMOVOICE_API_KEY` to require `authorization: Bearer <key>` on synthesis RPCs
 and HTTP job endpoints. The gateway passes this key to gRPC. The unchanged browser
@@ -301,6 +378,16 @@ synthesis job have been verified on an H100 with the CUDA ONNX provider.
 Validate concurrent jobs on the target GPU with the client smoke test above.
 Docker deployment also requires a running Docker daemon and NVIDIA Container
 Toolkit.
+
+Optimization choices follow ONNX Runtime's
+[CUDA graph and shared stream requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html),
+[I/O binding guidance](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html),
+and the pinned runtime's
+[FlashAttention dispatch constraints](https://github.com/microsoft/onnxruntime/blob/rel-1.26.0/onnxruntime/contrib_ops/cuda/bert/multihead_attention.cc).
+The [FlashAttention implementation](https://github.com/Dao-AILab/flash-attention)
+also provides Hopper-specific FlashAttention-3 and newer GPU kernels; this service
+uses the implementation bundled with its pinned ONNX Runtime. `torch.compile`
+applies to Torch learned networks and does not optimize this ONNX serving path.
 
 The adapter follows SGLang's [external model registry](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/models/registry.py)
 and [engine API](https://github.com/sgl-project/sglang/blob/v0.5.9/python/sglang/srt/entrypoints/engine.py).

@@ -21,7 +21,7 @@ export PYTHON EXPORT_PYTHON GPU GRPC_HOST GRPC_PORT HTTP_HOST HTTP_PORT
 export STARTUP_TIMEOUT STOP_TIMEOUT RUN_DIR CHECKPOINT VOCOS_CHECKPOINT VOCOS_CONFIG
 export MOMOVOICE_MODEL_DIR MOMOVOICE_DATA_DIR MOMOVOICE_VOICES_DIR
 
-.PHONY: help setup install-system install install-test export check deploy up stop down restart status logs logs-once test-services smoke docker-deploy docker-stop docker-status docker-logs
+.PHONY: help setup install-system install install-test export optimize check deploy up stop down restart status logs logs-once test-services smoke docker-deploy docker-stop docker-status docker-logs
 .PHONY: clean clean-logs create-package format sync test test-full model-size train-ljspeech train-ljspeech-min start_app
 
 help:
@@ -35,6 +35,7 @@ help:
 	  'make setup          Install Ubuntu/Debian system libraries and serving dependencies' \
 	  'make install        Install serving dependencies in PYTHON environment' \
 	  'make export         Export model; requires CHECKPOINT and VOCOS_CHECKPOINT' \
+	  'make optimize       Verify fused attention CUDA bundle; run once after export' \
 	  'make check          Check environment, model bundle and voice catalog' \
 	  'make smoke          Submit a real synthesis job over gRPC' \
 	  'make install-test   Install test dependencies without replacing the GPU runtime' \
@@ -65,6 +66,9 @@ export:
 	@test -n "$${CHECKPOINT}" -a -n "$${VOCOS_CHECKPOINT}" || { printf '%s\n' 'Set CHECKPOINT=/path/to/model.ckpt and VOCOS_CHECKPOINT=/path/to/pytorch_model.bin'; exit 1; }
 	"$${EXPORT_PYTHON}" -m streaming_app.export_onnx --checkpoint "$${CHECKPOINT}" --vocos-checkpoint "$${VOCOS_CHECKPOINT}" --vocos-config "$${VOCOS_CONFIG}" --output "$${MOMOVOICE_MODEL_DIR}"
 
+optimize:
+	CUDA_VISIBLE_DEVICES="$${GPU}" "$${PYTHON}" -m streaming_app.optimize_onnx --source "$${MOMOVOICE_MODEL_DIR}" --output "$${MOMOVOICE_MODEL_DIR}/cuda"
+
 check:
 	"$${PYTHON}" -m streaming_app.manage check
 
@@ -87,7 +91,7 @@ logs-once:
 	"$${PYTHON}" -m streaming_app.manage logs
 
 test-services:
-	"$${PYTHON}" -m pytest tests/test_streaming_service.py tests/test_streaming_worker.py tests/test_streaming_manage.py -o addopts='' -q
+	"$${PYTHON}" -m pytest tests/test_streaming_service.py tests/test_streaming_worker.py tests/test_streaming_manage.py tests/test_streaming_optimization.py -o addopts='' -q
 
 smoke:
 	"$${PYTHON}" -m streaming_app.client --target "127.0.0.1:$${GRPC_PORT}" --text 'Xin chào!' --output "$${RUN_DIR}/smoke"

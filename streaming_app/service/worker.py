@@ -57,27 +57,30 @@ def build_engine(config):
     min_chunk = max(1, round(LIMITS["chunk"][0] * manifest["sample_rate"] / manifest["hop_length"]))
     max_steps = math.ceil(frames / min_chunk) * LIMITS["steps"][1] + 2
     context = max_steps + 256
-    return Engine(
-        model_path=str(config.model_dir.resolve()),
-        skip_tokenizer_init=True,
-        # This disables HF weight discovery only. The adapter has no PyTorch
-        # parameters to randomize; all real weights are loaded from ONNX files.
-        load_format="dummy",
-        dtype="float32",
-        tp_size=1,
-        context_length=context,
-        max_running_requests=config.max_running,
-        max_total_tokens=context * config.max_running,
-        mem_fraction_static=0.8,
-        attention_backend="triton",
-        sampling_backend="pytorch",
-        disable_cuda_graph=True,
-        disable_overlap_schedule=True,
-        disable_radix_cache=True,
-        chunked_prefill_size=-1,
-        enable_mixed_chunk=False,
-        log_level="info",
-    ), max_steps
+    return (
+        Engine(
+            model_path=str(config.model_dir.resolve()),
+            skip_tokenizer_init=True,
+            # This disables HF weight discovery only. The adapter has no PyTorch
+            # parameters to randomize; all real weights are loaded from ONNX files.
+            load_format="dummy",
+            dtype="float32",
+            tp_size=1,
+            context_length=context,
+            max_running_requests=config.max_running,
+            max_total_tokens=context * config.max_running,
+            mem_fraction_static=0.8,
+            attention_backend="triton",
+            sampling_backend="pytorch",
+            disable_cuda_graph=True,
+            disable_overlap_schedule=True,
+            disable_radix_cache=True,
+            chunked_prefill_size=-1,
+            enable_mixed_chunk=False,
+            log_level="info",
+        ),
+        max_steps,
+    )
 
 
 async def run_worker(config, engine, max_steps, stopped):
@@ -121,7 +124,14 @@ async def run_worker(config, engine, max_steps, stopped):
 
     async def maintain():
         while not stopped.is_set():
-            await asyncio.to_thread(store.worker_heartbeat, worker_id)
+            heartbeat = asyncio.create_task(asyncio.to_thread(store.worker_heartbeat, worker_id))
+            try:
+                await asyncio.shield(heartbeat)
+            except asyncio.CancelledError:
+                # A cancelled to_thread await does not stop its SQLite write.
+                # Drain it before shutdown removes the readiness record.
+                await heartbeat
+                raise
             await asyncio.to_thread(store.maintenance)
             for identity in list(claimed):
                 await asyncio.to_thread(store.heartbeat, *identity)

@@ -31,6 +31,10 @@ class Config:
     max_audio_seconds: float = 60
     max_text_chars: int = 1200
     api_key: str = ""
+    cuda_graphs: bool = True
+    cuda_optimized: bool = True
+    cuda_graph_cache_size: int = 8
+    solver_steps_per_decode: int = 4
 
     @classmethod
     def from_env(cls):
@@ -39,7 +43,12 @@ class Config:
         for name in cls.__dataclass_fields__:
             raw = os.getenv("MOMOVOICE_" + name.upper())
             default = getattr(defaults, name)
-            values[name] = type(default)(raw) if raw is not None else default
+            if isinstance(default, bool) and raw is not None:
+                if raw.lower() not in ("0", "1", "true", "false"):
+                    raise ValueError(f"MOMOVOICE_{name.upper()} must be true/false or 1/0")
+                values[name] = raw.lower() in ("1", "true")
+            else:
+                values[name] = type(default)(raw) if raw is not None else default
         config = cls(**values)
         for name in (
             "max_pending",
@@ -49,10 +58,14 @@ class Config:
             "retention_seconds",
             "max_audio_seconds",
             "max_text_chars",
+            "cuda_graph_cache_size",
+            "solver_steps_per_decode",
         ):
             value = getattr(config, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"MOMOVOICE_{name.upper()} must be positive and finite")
+        if config.solver_steps_per_decode > 8:
+            raise ValueError("MOMOVOICE_SOLVER_STEPS_PER_DECODE must be in [1, 8]")
         return config
 
     def manifest(self):

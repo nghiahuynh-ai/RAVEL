@@ -9,6 +9,9 @@ service SynthesisService {
   rpc GetResult(JobRequest) returns (stream AudioBlock);
   // Used by the unchanged browser gateway to retrieve persisted partial audio.
   rpc GetChunks(ChunksRequest) returns (ChunksReply);
+  // Follow persisted chunks and state changes without repeated client polling.
+  // Disconnecting the stream leaves its durable job running.
+  rpc StreamChunks(ChunksRequest) returns (stream ChunksReply);
   rpc GetInfo(Empty) returns (InfoReply);
 }
 

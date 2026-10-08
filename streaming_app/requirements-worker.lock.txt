@@ -246,6 +246,7 @@ numpy==2.5.3
     #   flashinfer-python
     #   gguf
     #   nvidia-cutlass-dsl
+    #   onnx
     #   onnxruntime-gpu
     #   outlines
     #   pandas
@@ -305,6 +306,8 @@ nvidia-nvshmem-cu12==3.3.20
     # via torch
 nvidia-nvtx-cu12==12.8.90
     # via torch
+onnx==1.23.2
+    # via -r streaming_app/requirements-worker.txt
 onnxruntime-gpu==1.26.0
     # via -r streaming_app/requirements-worker.txt
 openai==2.6.1
@@ -356,6 +359,7 @@ protobuf==7.36.2
     #   -r streaming_app/requirements-api.txt
     #   grpcio-health-checking
     #   grpcio-reflection
+    #   onnx
     #   onnxruntime-gpu
     #   smg-grpc-proto
 psutil==7.2.2
@@ -551,6 +555,7 @@ typing-extensions==4.16.0
     #   huggingface-hub
     #   nvidia-cutlass-dsl
     #   openai
+    #   onnx
     #   opentelemetry-api
     #   outlines
     #   phonemizer

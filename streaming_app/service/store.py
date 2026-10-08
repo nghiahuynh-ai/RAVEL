@@ -30,7 +30,8 @@ class JobStore:
         self.db = self.root / "jobs.sqlite3"
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript("""
+            db.executescript(
+                """
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
                     idempotency_key TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'queued',
@@ -52,7 +53,8 @@ class JobStore:
                     multi_job_batches INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO batching(id,batches,job_steps,max_jobs) VALUES(1,0,0,0);
-            """)
+            """
+            )
         with self.connection(write=True) as db:
             if "multi_job_batches" not in {row["name"] for row in db.execute("PRAGMA table_info(batching)")}:
                 db.execute("ALTER TABLE batching ADD COLUMN multi_job_batches INTEGER NOT NULL DEFAULT 0")
@@ -195,6 +197,35 @@ class JobStore:
                 )
             ]
 
+    def chunk_snapshot(self, job_id, after=0, limit=8):
+        """Read state and chunks from one consistent SQLite snapshot."""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            job = self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+            chunks = [
+                (json.loads(row["header"]), row["pcm"])
+                for row in db.execute(
+                    "SELECT header,pcm FROM chunks WHERE job_id=? AND chunk_index>=? ORDER BY chunk_index LIMIT ?",
+                    (job_id, after, limit),
+                )
+            ]
+            return job, chunks
+
+    def active_attempts(self, identities):
+        if not identities:
+            return set()
+        now = time.time()
+        ids = [identity[0] for identity in identities]
+        with self.connection() as db:
+            return {
+                (row["id"], row["attempt"])
+                for row in db.execute(
+                    f"SELECT id,attempt FROM jobs WHERE id IN ({','.join('?' for _ in ids)}) "
+                    "AND state='running' AND deadline>? AND lease_until>?",
+                    (*ids, now, now),
+                )
+            }
+
     def finish(
         self,
         job_id,
@@ -312,9 +343,12 @@ class JobStore:
         return {"ready": ready, "jobs": counts, "batching": batching}
 
     def record_batch(self, size):
+        self.record_batches(1, size, size, int(size > 1))
+
+    def record_batches(self, batches, job_steps, max_jobs, multi_job_batches):
         with self.connection(write=True) as db:
             db.execute(
-                """UPDATE batching SET batches=batches+1,job_steps=job_steps+?,max_jobs=max(max_jobs,?),
+                """UPDATE batching SET batches=batches+?,job_steps=job_steps+?,max_jobs=max(max_jobs,?),
                           multi_job_batches=multi_job_batches+? WHERE id=1""",
-                (size, size, int(size > 1)),
+                (batches, job_steps, max_jobs, multi_job_batches),
             )

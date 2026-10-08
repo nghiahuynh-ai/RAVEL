@@ -18,6 +18,10 @@ class Service:
 
     def info(self):
         health = self.store.health()
+        optimized = self.config.model_dir / "cuda" / "manifest.json"
+        optimization = {}
+        if self.config.cuda_optimized and optimized.is_file():
+            optimization = json.loads(optimized.read_text()).get("optimization", {})
         return {
             "checkpoint": self.manifest["checkpoint"],
             "step": self.manifest.get("step"),
@@ -36,6 +40,9 @@ class Service:
             "serving": "sglang",
             "model_format": "onnx",
             "batching": health["batching"],
+            "optimization": optimization,
+            "cuda_graphs": self.config.cuda_graphs,
+            "solver_steps_per_decode": self.config.solver_steps_per_decode,
         }
 
 

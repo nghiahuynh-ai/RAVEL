@@ -16,7 +16,7 @@ from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.service.api import Service, public_job
 from streaming_app.service.config import Config
-from streaming_app.service.store import Conflict, QueueFull
+from streaming_app.service.store import TERMINAL, Conflict, QueueFull
 
 LOG = logging.getLogger(__name__)
 SERVICE_NAME = "momovoice.v1.SynthesisService"
@@ -78,12 +78,35 @@ class SynthesisService(rpc.SynthesisServiceServicer):
     async def GetChunks(self, request, context):
         if request.after_index < 0:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "after_index must be non-negative")
-        job = await self.call(context, self.service.store.get, request.job_id)
-        chunks = await self.call(context, self.service.store.read_chunks, request.job_id, request.after_index)
+        job, chunks = await self.call(context, self.service.store.chunk_snapshot, request.job_id, request.after_index)
+        return self.chunks_reply(job, chunks)
+
+    @staticmethod
+    def chunks_reply(job, chunks):
         return pb.ChunksReply(
             job=pb.Job(**public_job(job)),
             chunks=[pb.Chunk(header_json=json.dumps(header), pcm_f32le=pcm) for header, pcm in chunks],
         )
+
+    async def StreamChunks(self, request, context):
+        if request.after_index < 0:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "after_index must be non-negative")
+        await self.authorize(context)
+        index, previous = request.after_index, None
+        while True:
+            job, chunks = await self.call(context, self.service.store.chunk_snapshot, request.job_id, index)
+            if chunks or job["state"] != previous:
+                yield self.chunks_reply(job, chunks)
+                previous = job["state"]
+            if chunks:
+                index = chunks[-1][0]["index"] + 1
+                # Drain backlog immediately, including terminal jobs with more
+                # than one bounded reply of audio still to deliver.
+                if index < job["chunks"]:
+                    continue
+            if job["state"] in TERMINAL and index >= job["chunks"]:
+                return
+            await asyncio.sleep(0.01)
 
     async def GetInfo(self, request, context):
         return pb.InfoReply(json=json.dumps(await self.call(context, self.service.info)))

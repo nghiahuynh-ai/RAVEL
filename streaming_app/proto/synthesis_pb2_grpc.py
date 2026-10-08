@@ -59,6 +59,11 @@ class SynthesisServiceStub:
                 request_serializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.SerializeToString,
                 response_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.FromString,
                 _registered_method=True)
+        self.StreamChunks = channel.unary_stream(
+                '/momovoice.v1.SynthesisService/StreamChunks',
+                request_serializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.SerializeToString,
+                response_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.FromString,
+                _registered_method=True)
         self.GetInfo = channel.unary_unary(
                 '/momovoice.v1.SynthesisService/GetInfo',
                 request_serializer=streaming__app_dot_proto_dot_synthesis__pb2.Empty.SerializeToString,
@@ -101,6 +106,14 @@ class SynthesisServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def StreamChunks(self, request, context):
+        """Follow persisted chunks and state changes without repeated client polling.
+        Disconnecting the stream leaves its durable job running.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetInfo(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -132,6 +145,11 @@ def add_SynthesisServiceServicer_to_server(servicer, server):
             ),
             'GetChunks': grpc.unary_unary_rpc_method_handler(
                     servicer.GetChunks,
+                    request_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.FromString,
+                    response_serializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.SerializeToString,
+            ),
+            'StreamChunks': grpc.unary_stream_rpc_method_handler(
+                    servicer.StreamChunks,
                     request_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.FromString,
                     response_serializer=streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.SerializeToString,
             ),
@@ -274,6 +292,33 @@ class SynthesisService:
             request,
             target,
             '/momovoice.v1.SynthesisService/GetChunks',
+            streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.SerializeToString,
+            streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def StreamChunks(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/momovoice.v1.SynthesisService/StreamChunks',
             streaming__app_dot_proto_dot_synthesis__pb2.ChunksRequest.SerializeToString,
             streaming__app_dot_proto_dot_synthesis__pb2.ChunksReply.FromString,
             options,

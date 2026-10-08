@@ -1,8 +1,9 @@
-"""ONNX-only learned inference. NumPy handles duration expansion and Euler updates.
+"""ONNX-only learned inference with GPU-resident flow state and audio reconstruction.
 
 Each call to ``step`` advances every active request once, batching compatible
 windows even when their sampling steps differ. Vocos is decoded per unpadded
-window because its convolutions have no padding mask.
+window because its convolutions have no padding mask. CPU execution uses NumPy;
+CUDA execution uses Torch storage and arithmetic around the ONNX networks.
 """
 
 import math
@@ -10,11 +11,14 @@ import os
 import time
 import wave
 from collections import defaultdict
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import numpy as np
 
 
+@lru_cache(maxsize=128)
 def phonemize(text):
     from momovoice.text import text_to_sequence
 
@@ -23,6 +27,7 @@ def phonemize(text):
         raise ValueError("Text contains no supported phonemes")
     tokens = np.zeros(2 * len(sequence) + 1, dtype=np.int64)
     tokens[1::2] = sequence
+    tokens.flags.writeable = False
     return tokens
 
 
@@ -78,12 +83,34 @@ class OnnxRuntime:
 
         self.config, self.store = config, store
         self.manifest = config.manifest()
+        self.batch_stats = [0, 0, 0, 0]
         self.tokenizer = tokenizer
         if provider not in ort.get_available_providers():
             raise RuntimeError(
                 f"Required ONNX provider {provider} is unavailable; installed: {ort.get_available_providers()}"
             )
-        providers = [(provider, {"device_id": device_id})] if provider == "CUDAExecutionProvider" else [provider]
+        self.cuda = None
+        if provider == "CUDAExecutionProvider":
+            from streaming_app.service.cuda_runtime import CudaRuntime
+
+            ort.preload_dlls()
+            cuda_config = config
+            optimized = config.model_dir / "cuda"
+            if config.cuda_optimized and (optimized / "optimization.json").is_file():
+                import hashlib
+                import json
+
+                cuda_config = replace(config, model_dir=optimized)
+                optimized_manifest = cuda_config.manifest()
+                base_manifest = {k: v for k, v in optimized_manifest.items() if k != "optimization"}
+                with (config.model_dir / "velocity.onnx").open("rb") as handle:
+                    digest = hashlib.file_digest(handle, "sha256").hexdigest()
+                report = json.loads((optimized / "optimization.json").read_text())
+                if base_manifest != self.manifest or report.get("source_velocity_sha256") != digest:
+                    raise ValueError("Optimized CUDA bundle is stale; rebuild with streaming_app.optimize_onnx")
+                self.manifest = optimized_manifest
+            self.cuda = CudaRuntime(cuda_config, self.manifest, device_id)
+        providers = self.cuda.providers if self.cuda else [provider]
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         self.sessions = {
@@ -92,8 +119,10 @@ class OnnxRuntime:
                 sess_options=options,
                 providers=providers,
             )
-            for name in ("frontend", "velocity", "vocoder")
+            for name in (("frontend",) if self.cuda else ("frontend", "velocity", "vocoder"))
         }
+        if self.cuda:
+            self.sessions.update(self.cuda.sessions)
         for name, session in self.sessions.items():
             if provider not in session.get_providers():
                 raise RuntimeError(f"{name} failed to initialize required provider {provider}")
@@ -114,11 +143,34 @@ class OnnxRuntime:
         (store.root / "results").mkdir(exist_ok=True)
 
     def run(self, name, feed):
+        if self.cuda and name in ("velocity", "vocoder"):
+            return self.cuda.run(name, feed)
         session = self.sessions[name]
         needed = {x.name for x in session.get_inputs()}
         return session.run(None, {k: np.ascontiguousarray(v) for k, v in feed.items() if k in needed})
 
+    def warmup(self):
+        if not self.cuda:
+            return
+        self.cuda.warmup()
+        tokens = self.tokenizer("Xin chào!")
+        speaker, style = next(iter(self.voices.values()))
+        self.run(
+            "frontend",
+            {
+                "tokens": np.repeat(tokens[None], 2, axis=0),
+                "lengths": np.full(2, len(tokens), np.int64),
+                "speaker": np.repeat(speaker, 2, axis=0),
+                "style": np.repeat(style, 2, axis=0),
+                "drop": np.array([False, True]),
+            },
+        )
+
     def prepare(self, job_id, attempt):
+        with self.cuda.context() if self.cuda else nullcontext():
+            return self._prepare(job_id, attempt)
+
+    def _prepare(self, job_id, attempt):
         job = self.store.get(job_id)
         if not self.store.active(job_id, attempt):
             return None
@@ -133,17 +185,18 @@ class OnnxRuntime:
             scales.append((1 - request["guidance"], True))
         counts = None
         frames = None
-        for coefficient, dropped in scales:
-            features, logw, mask, branch_speaker, branch_style = self.run(
-                "frontend",
-                {
-                    "tokens": tokens[None],
-                    "lengths": np.array([len(tokens)], np.int64),
-                    "speaker": speaker,
-                    "style": style,
-                    "drop": np.array([dropped], dtype=bool),
-                },
-            )
+        batch = len(scales)
+        features, logw, mask, branch_speaker, branch_style = self.run(
+            "frontend",
+            {
+                "tokens": np.repeat(tokens[None], batch, axis=0),
+                "lengths": np.full(batch, len(tokens), np.int64),
+                "speaker": np.repeat(speaker, batch, axis=0),
+                "style": np.repeat(style, batch, axis=0),
+                "drop": np.array([dropped for _, dropped in scales], dtype=bool),
+            },
+        )
+        for index, (coefficient, _) in enumerate(scales):
             if counts is None:
                 durations = np.ceil(np.exp(logw[0, 0])) * mask[0, 0] / request["speed"]
                 total = float(durations.sum())
@@ -154,11 +207,16 @@ class OnnxRuntime:
                     raise ValueError("Predicted audio exceeds the configured duration limit")
                 frames = max(1, int(total))
                 counts = durations.astype(np.int64)
-            condition = np.repeat(features[0], counts, axis=-1)[:, :frames]
+            condition = np.repeat(features[index], counts, axis=-1)[:, :frames]
             condition = np.pad(condition, ((0, 0), (0, frames - condition.shape[-1])))
-            branches.append((coefficient, condition, branch_speaker[0], branch_style[0]))
+            values = (condition, branch_speaker[index], branch_style[index])
+            if self.cuda:
+                values = tuple(self.cuda.tensor(value) for value in values)
+            branches.append((coefficient, *values))
         state = State(job_id, attempt, request, branches, frames, np.random.default_rng(), started=started)
         state.prefix = np.empty((self.manifest["n_feats"], 0), np.float32)
+        if self.cuda:
+            state.prefix = self.cuda.tensor(state.prefix)
         self.new_window(state)
         return state
 
@@ -174,7 +232,12 @@ class OnnxRuntime:
             self.frame_count(state, "chunk") + self.frame_count(state, "lookahead"),
         )
         noise = state.rng.standard_normal((self.manifest["n_feats"], width), dtype=np.float32)
-        state.x = np.concatenate((state.prefix, noise * state.request["temperature"]), axis=-1)
+        noise *= state.request["temperature"]
+        state.x = (
+            self.cuda.torch.cat((state.prefix, self.cuda.tensor(noise)), dim=-1)
+            if self.cuda
+            else np.concatenate((state.prefix, noise), axis=-1)
+        )
         state.step_index = 0
         state.window_started = time.perf_counter()
 
@@ -188,16 +251,25 @@ class OnnxRuntime:
         return np.float32(step / steps), np.float32(1 / steps)
 
     def step(self, states):
+        with self.cuda.context() if self.cuda else nullcontext():
+            return self._step(states)
+
+    def _step(self, states):
         groups = defaultdict(list)
         finished = set()
+        live = self.store.active_attempts([(state.job_id, state.attempt) for state in states])
         for state in states:
-            if self.store.active(state.job_id, state.attempt):
+            if (state.job_id, state.attempt) in live:
                 groups[state.x.shape[-1]].append(state)
             else:
                 finished.add(state.job_id)
         for width, group in groups.items():
             try:
-                self.store.record_batch(len(group))
+                size = len(group)
+                self.batch_stats[0] += 1
+                self.batch_stats[1] += size
+                self.batch_stats[2] = max(self.batch_stats[2], size)
+                self.batch_stats[3] += int(size > 1)
                 xs, times, conds, speakers, styles, rows = [], [], [], [], [], []
                 for state in group:
                     t, dt = self.sampling_time(state)
@@ -212,24 +284,26 @@ class OnnxRuntime:
                         speakers.append(speaker)
                         styles.append(style)
                         rows.append((state, coefficient, dt))
+                stack = self.cuda.torch.stack if self.cuda else np.stack
                 velocities = self.run(
                     "velocity",
                     {
-                        "x": np.stack(xs),
+                        "x": stack(xs),
                         "mask": np.ones((len(xs), 1, width), np.float32),
                         "times": np.stack(times),
-                        "condition": np.stack(conds),
-                        "speaker": np.stack(speakers),
-                        "style": np.stack(styles),
+                        "condition": stack(conds),
+                        "speaker": stack(speakers),
+                        "style": stack(styles),
                     },
                 )[0]
                 # Sum before updating x: all CFG branches evaluate the same original state.
-                summed = {state.job_id: np.zeros_like(state.x) for state in group}
+                zeros_like = self.cuda.torch.zeros_like if self.cuda else np.zeros_like
+                summed = {state.job_id: zeros_like(state.x) for state in group}
                 for velocity, (state, coefficient, dt) in zip(velocities, rows):
                     summed[state.job_id] += coefficient * velocity
                 for state in group:
                     prefix = state.prefix.shape[-1]
-                    state.x[:, prefix:] += self.sampling_time(state)[1] * summed[state.job_id][:, prefix:]
+                    state.x[:, prefix:] += float(self.sampling_time(state)[1]) * summed[state.job_id][:, prefix:]
                     state.step_index += 1
                     if state.step_index == state.request["steps"] and self.complete_window(state):
                         finished.add(state.job_id)
@@ -245,9 +319,18 @@ class OnnxRuntime:
                         error="ONNX inference failed; check worker logs",
                     )
                     finished.add(state.job_id)
+        if finished:
+            self.flush_batch_stats()
         return finished
 
+    def flush_batch_stats(self):
+        if self.batch_stats[0]:
+            self.store.record_batches(*self.batch_stats)
+            self.batch_stats = [0, 0, 0, 0]
+
     def complete_window(self, state):
+        if self.cuda:
+            self.cuda.stream.synchronize()
         generated_at = time.perf_counter()
         count = min(self.frame_count(state, "chunk"), state.frames - state.start)
         prefix = state.prefix.shape[-1]
@@ -257,20 +340,34 @@ class OnnxRuntime:
         mel = state.x
         stop = prefix * self.manifest["hop_length"] + samples
         if stop > (mel.shape[-1] - int(center)) * self.manifest["hop_length"]:
-            mel = np.pad(mel, ((0, 0), (0, 1)), mode="edge")
+            mel = (
+                self.cuda.torch.cat((mel, mel[:, -1:]), dim=-1)
+                if self.cuda
+                else np.pad(mel, ((0, 0), (0, 1)), mode="edge")
+            )
         if samples:
             real, imag = self.run("vocoder", {"mel": mel[None]})
-            pcm = istft(
-                real[0],
-                imag[0],
-                self.manifest["n_fft"],
-                self.manifest["hop_length"],
-                self.manifest["vocoder_padding"],
+            pcm = (
+                self.cuda.istft(real[0], imag[0], self.manifest["vocoder_padding"])
+                if self.cuda
+                else istft(
+                    real[0],
+                    imag[0],
+                    self.manifest["n_fft"],
+                    self.manifest["hop_length"],
+                    self.manifest["vocoder_padding"],
+                )
             )[prefix * self.manifest["hop_length"] : stop]
+            if self.cuda:
+                pcm = pcm.cpu().numpy()
         else:
             pcm = np.empty(0, np.float32)
-        if len(pcm) != samples or not np.isfinite(pcm).all() or not np.isfinite(state.x).all():
-            raise ValueError("Invalid synthesized audio")
+        finite_mel = bool(self.cuda.torch.isfinite(state.x).all()) if self.cuda else np.isfinite(state.x).all()
+        if len(pcm) != samples or not np.isfinite(pcm).all() or not finite_mel:
+            raise ValueError(
+                f"Invalid synthesized audio: samples={len(pcm)}/{samples}, "
+                f"finite_pcm={bool(np.isfinite(pcm).all())}, finite_mel={bool(finite_mel)}"
+            )
         pcm = np.asarray(pcm, dtype="<f4")
         now = time.perf_counter()
         header = {
@@ -285,6 +382,7 @@ class OnnxRuntime:
             "step_ms": round((now - state.window_started) * 1000, 1),
             "elapsed_ms": round((now - state.started) * 1000, 1),
         }
+        self.flush_batch_stats()
         if not self.store.append_chunk(state.job_id, state.attempt, header, pcm.tobytes()):
             return True
         state.emitted += samples
@@ -322,7 +420,8 @@ class OnnxRuntime:
             return True
         output = state.x[:, prefix : prefix + count]
         context = self.frame_count(state, "context")
-        state.prefix = output[:, -context:].copy() if context else output[:, :0].copy()
+        prefix = output[:, -context:] if context else output[:, :0]
+        state.prefix = prefix.clone() if self.cuda else prefix.copy()
         state.start += count
         self.new_window(state)
         return False

@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import grpc
+import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -183,7 +184,7 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
             await websocket.close(code=1008)
             return
         await websocket.accept()
-        job_id, completed, receiver = None, False, None
+        job_id, completed, receiver, stream, pending = None, False, None, None, None
         try:
             message = submit_message(await asyncio.wait_for(websocket.receive_json(), timeout=10))
             job = await call("SubmitJob", message)
@@ -198,8 +199,16 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
             index, accepted = 0, False
             if job.status == "queued":
                 await websocket.send_json({"type": "queued", "job_id": job_id})
+            stream = app.state.stub.StreamChunks(pb.ChunksRequest(job_id=job_id), metadata=metadata)
             while not receiver.done():
-                reply = await call("GetChunks", pb.ChunksRequest(job_id=job_id, after_index=index))
+                pending = asyncio.create_task(stream.read())
+                done, _ = await asyncio.wait((pending, receiver), return_when=asyncio.FIRST_COMPLETED)
+                if receiver in done:
+                    break
+                reply = pending.result()
+                pending = None
+                if reply is grpc.aio.EOF:
+                    break
                 job = reply.job
                 if not accepted and job.status != "queued":
                     request = json.loads(job.request_json)
@@ -238,10 +247,6 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
                     )
                     completed = True
                     break
-                try:
-                    await asyncio.wait_for(asyncio.shield(receiver), timeout=0.05)
-                except asyncio.TimeoutError:
-                    pass
         except (WebSocketDisconnect, RuntimeError):
             pass
         except (
@@ -250,20 +255,30 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
             OverflowError,
             asyncio.TimeoutError,
             HTTPException,
+            grpc.aio.AioRpcError,
         ) as error:
             try:
-                await websocket.send_json({"type": "error", "message": str(getattr(error, "detail", error))})
+                detail = error.details() if isinstance(error, grpc.aio.AioRpcError) else getattr(error, "detail", error)
+                await websocket.send_json({"type": "error", "message": str(detail)})
             except (WebSocketDisconnect, RuntimeError):
                 pass
         finally:
-            if receiver:
-                receiver.cancel()
-                await asyncio.gather(receiver, return_exceptions=True)
-            if job_id and not completed:
-                try:
-                    await call("CancelJob", pb.JobRequest(job_id=job_id))
-                except HTTPException:
-                    pass
+            # ASGI teardown cancels the surrounding AnyIO scope. Shield the
+            # durable cancellation and transport cleanup from that teardown.
+            with anyio.CancelScope(shield=True):
+                if stream:
+                    stream.cancel()
+                if pending:
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                if receiver:
+                    receiver.cancel()
+                    await asyncio.gather(receiver, return_exceptions=True)
+                if job_id and not completed:
+                    try:
+                        await call("CancelJob", pb.JobRequest(job_id=job_id))
+                    except HTTPException:
+                        pass
             try:
                 await websocket.close()
             except (RuntimeError, WebSocketDisconnect):
@@ -292,6 +307,7 @@ def main():
         host=args.host,
         port=args.port,
         ws_max_size=65536,
+        ws_per_message_deflate=False,
     )
 
 

@@ -64,6 +64,7 @@ def config(tmp_path):
         voices_dir=voices,
         max_pending=8,
         max_running=4,
+        solver_steps_per_decode=1,
     )
 
 
@@ -228,6 +229,25 @@ class Stub:
             ],
         )
 
+    def StreamChunks(self, message, **kwargs):
+        stub = self
+
+        class Stream:
+            def __init__(self):
+                self.index = message.after_index
+
+            async def read(self):
+                reply = await stub.GetChunks(pb.ChunksRequest(job_id=message.job_id, after_index=self.index))
+                self.index += len(reply.chunks)
+                if not reply.chunks:
+                    await asyncio.sleep(0.01)
+                return reply
+
+            def cancel(self):
+                pass
+
+        return Stream()
+
 
 def test_http_submission_and_frontend_protocol(config):
     service = Service(config)
@@ -263,6 +283,82 @@ def test_browser_disconnect_cancels_only_browser_job(config):
         browser_job = ws.receive_json()["job_id"]
     assert service.store.get(browser_job)["state"] == "cancelled"
     assert service.store.get(api_job["id"])["state"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_chunk_stream_auth_resume_backlog_and_disconnect(config):
+    config = replace(config, api_key="secret")
+    service = Service(config)
+    server, _, port = await create_server(service, "127.0.0.1:0")
+    metadata = (("authorization", "Bearer secret"),)
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = rpc.SynthesisServiceStub(channel)
+            job = service.submit({"text": "xin chào", "voice": "voice"})
+            unauthenticated = stub.StreamChunks(pb.ChunksRequest(job_id=job["id"]))
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await unauthenticated.read()
+            assert caught.value.code() == grpc.StatusCode.UNAUTHENTICATED
+            stream = stub.StreamChunks(pb.ChunksRequest(job_id=job["id"]), metadata=metadata)
+            assert (await asyncio.wait_for(stream.read(), 2)).job.status == "queued"
+            claimed = service.store.claim()
+            assert (await asyncio.wait_for(stream.read(), 2)).job.status == "running"
+            # A native API stream disconnect never cancels durable synthesis.
+            stream.cancel()
+            assert service.store.active(claimed["id"], claimed["attempt"])
+            for index in range(12):
+                header = {"type": "chunk", "index": index, "samples": 1, "total": 12}
+                assert service.store.append_chunk(claimed["id"], claimed["attempt"], header, b"\0" * 4)
+            service.store.finish(claimed["id"], claimed["attempt"], result_path="result.wav")
+            # Terminal backlog must drain immediately across bounded replies.
+            replies = [
+                reply
+                async for reply in stub.StreamChunks(
+                    pb.ChunksRequest(job_id=job["id"], after_index=2),
+                    metadata=metadata,
+                )
+            ]
+            assert [len(reply.chunks) for reply in replies] == [8, 2]
+            assert [json.loads(chunk.header_json)["index"] for reply in replies for chunk in reply.chunks] == list(
+                range(2, 12)
+            )
+            assert replies[-1].job.status == "succeeded"
+            invalid = stub.StreamChunks(pb.ChunksRequest(job_id=job["id"], after_index=-1), metadata=metadata)
+            with pytest.raises(grpc.aio.AioRpcError) as caught:
+                await invalid.read()
+            assert caught.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        await server.stop(0)
+
+
+def test_cuda_binding_graph_replay_and_gpu_istft(config):
+    torch = pytest.importorskip("torch")
+    import onnxruntime as ort
+
+    if not torch.cuda.is_available() or "CUDAExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("CUDA ONNX Runtime and a GPU are required")
+    from streaming_app.service.cuda_runtime import CudaRuntime
+    from streaming_app.service.onnx_runtime import istft
+
+    make_graphs(config)
+    graph = onnx.load(config.model_dir / "velocity.onnx")
+    graph.graph.initializer[0].CopyFrom(numpy_helper.from_array(np.array(2, np.float32), "zero"))
+    onnx.save(graph, config.model_dir / "velocity.onnx")
+    manifest = config.manifest()
+    manifest["optimization"] = {"unpadded_velocity": True}
+    cuda = CudaRuntime(replace(config, cuda_graph_cache_size=1), manifest, 0)
+    for batch, width, magnitude in ((1, 6, 1), (1, 6, 3), (2, 6, 2), (1, 5, 4)):
+        result = cuda.run("velocity", {"x": np.full((batch, 2, width), magnitude, np.float32)})[0]
+        with cuda.context():
+            np.testing.assert_allclose(result.cpu().numpy(), 2 * magnitude + 0.25)
+    assert len(cuda.graphs) == 1
+    rng = np.random.default_rng(123)
+    real, imag = (rng.standard_normal((5, 9), dtype=np.float32) for _ in range(2))
+    with cuda.context():
+        for padding in ("center", "same"):
+            expected = istft(real, imag, 8, 2, padding)
+            actual = cuda.istft(cuda.tensor(real), cuda.tensor(imag), padding).cpu().numpy()
+            np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
 
 
 def save_graph(path, nodes, inputs, outputs, constants=()):
@@ -482,3 +578,50 @@ async def test_worker_dispatches_concurrently_and_fails_on_shutdown(config):
         status = store.get(job["id"])
         assert status["state"] == "failed" and "shut down" in status["error"]
     assert not store.health()["ready"]
+
+
+def test_sglang_microsteps_cross_windows_and_cancel_at_next_step(config, monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sys
+    from types import SimpleNamespace
+    from streaming_app.sglang_model import model
+
+    config = replace(config, solver_steps_per_decode=4)
+    make_graphs(config)
+    store = JobStore(config)
+    runtime = OnnxRuntime(config, store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(9))
+    monkeypatch.setattr(model.Config, "from_env", lambda: config)
+    monkeypatch.setattr(model, "OnnxRuntime", lambda *args, **kwargs: runtime)
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.layers.logits_processor", SimpleNamespace(LogitsProcessorOutput=SimpleNamespace)
+    )
+    adapter = model.MoMoVoiceOnnxForCausalLM(SimpleNamespace(vocab_size=258))
+
+    def forward(tokens=None):
+        extend = tokens is not None
+        batch = SimpleNamespace(
+            req_pool_indices=torch.tensor([0]),
+            forward_mode=SimpleNamespace(is_extend=lambda: extend, is_decode=lambda: not extend),
+            extend_seq_lens_cpu=[len(tokens)] if extend else None,
+        )
+        return adapter(torch.tensor(tokens or [], dtype=torch.long), None, batch).next_token_logits.argmax(-1).item()
+
+    store.submit(request(config, steps=5))
+    job = store.claim()
+    assert forward(model.encode_attempt(job["id"], job["attempt"])) == 0
+    identity = (job["id"], job["attempt"])
+    assert forward() == 0
+    assert adapter.states[identity].step_index == 4
+    assert forward() == 0
+    assert adapter.states[identity].index == 1
+    assert adapter.states[identity].step_index == 3
+    assert forward() == 0
+    assert forward() == 1
+    assert store.get(job["id"])["state"] == "succeeded"
+    assert store.health()["batching"]["job_steps"] == 15
+    store.submit(request(config, steps=5))
+    cancelled = store.claim()
+    assert forward(model.encode_attempt(cancelled["id"], cancelled["attempt"])) == 0
+    store.cancel(cancelled["id"])
+    assert forward() == 1
+    assert not store.read_chunks(cancelled["id"])

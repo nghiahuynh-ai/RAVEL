@@ -1,7 +1,7 @@
 """Adapt CFM integration to SGLang's continuous prefill/decode scheduler.
 
-Prompt bytes identify a durable inference attempt. Token 0 means another Euler
-step, token 1 means finished. These are internal control tokens, never speech
+Prompt bytes identify a durable inference attempt. Token 0 means more solver
+work, token 1 means finished. These are internal control tokens, never speech
 tokens or public results. The learned frontend, velocity and vocoder execute
 exclusively through ONNX Runtime. This model has no PyTorch learned weights.
 """
@@ -42,6 +42,7 @@ class MoMoVoiceOnnxForCausalLM(nn.Module):
         # CUDA_VISIBLE_DEVICES establishes the device namespace for both runtimes.
         provider = os.getenv("MOMOVOICE_ONNX_PROVIDER", "CUDAExecutionProvider")
         self.runtime = OnnxRuntime(self.service_config, self.store, provider=provider)
+        self.runtime.warmup()
         self.states = {}
         self.slots = {}
 
@@ -82,13 +83,21 @@ class MoMoVoiceOnnxForCausalLM(nn.Module):
                 for slot in slots
                 if slot in self.slots and self.slots[slot] in self.states
             ]
-            finished = self.runtime.step(active)
-            for identity in list(self.states):
-                if identity[0] in finished:
-                    del self.states[identity]
+            # The solver is not autoregressive token decoding. Amortize
+            # SGLang's sampling/IPC overhead over a bounded number of Euler
+            # steps while still admitting new prefills between short turns.
+            for _ in range(self.service_config.solver_steps_per_decode):
+                if not active:
+                    break
+                finished = self.runtime.step(active)
+                for identity in list(self.states):
+                    if identity[0] in finished:
+                        del self.states[identity]
+                active = [state for state in active if state.job_id not in finished]
         # Drop cancelled/expired states even when a request has been retracted.
+        live = self.store.active_attempts(self.states)
         for identity in list(self.states):
-            if not self.store.active(*identity):
+            if identity not in live:
                 del self.states[identity]
         logits = torch.full(
             (len(slots), self.config.vocab_size),
