@@ -1,7 +1,7 @@
-from abc import ABC
-from dataclasses import dataclass
 import math
 import time
+from abc import ABC
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -339,8 +339,9 @@ class FlowMatchingGenerator(BASECFM):
 class CFMForcingGenerator(BASECFM):
     """CFM with full-sequence or bounded-window, prefix-conditioned generation.
 
-    Streaming freezes the last context frames already emitted at t=1, jointly
-    denoises the current chunk and lookahead, then discards the lookahead. All
+    Streaming freezes emitted context at t=1 and denoises the entire current
+    chunk and lookahead, matching the training schedule. Lookahead is revised
+    in subsequent windows; waveform consumers buffer finalized mel separately. All
     frames within a window can attend to each other; there is no KV cache.
     """
 
@@ -488,6 +489,7 @@ class CFMForcingGenerator(BASECFM):
 
     @torch.inference_mode()
     def _generate_streaming_window(self, prefix, mask, branches, n_timesteps, temperature):
+        """Freeze emitted context and denoise the current chunk plus lookahead."""
         batch, _, width = mask.shape
         prefix_length = prefix.shape[-1]
         noise = torch.randn(batch, self.n_feats, width - prefix_length, device=mask.device, dtype=prefix.dtype)
@@ -503,7 +505,7 @@ class CFMForcingGenerator(BASECFM):
             times[:, prefix_length:] = step / n_timesteps if schedule is None else schedule[0][step]
             velocity = self._guided_velocity(x, mask, times, branches)
             # Slice the update instead of multiplying a prefix velocity by zero:
-            # context is never modified, even if a prefix prediction is nonfinite.
+            # Committed frames never change, even if their velocity is nonfinite.
             if schedule is None:
                 x[:, :, prefix_length:] += velocity[:, :, prefix_length:] / n_timesteps
             else:
@@ -512,41 +514,43 @@ class CFMForcingGenerator(BASECFM):
         return x
 
     def stream(self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None):
-        """Yield normalized mel chunks; only the last emitted context is retained.
+        """Yield normalized mel chunks, retaining only emitted acoustic context.
 
         The first window has no prefix. Lookahead is clipped at the utterance end,
         and the final yielded chunk may be shorter. This does not stream text or
         decode waveform audio; callers must supply frame-aligned conditioning.
         """
         for window in self.stream_windows(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance):
-            # Consumers of mel-only chunks must not retain discarded lookahead through a view.
+            # Yield independently owned output rather than a view of the full window.
             yield window.output.clone()
 
     def stream_windows(
         self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None
     ):
-        """Yield complete windows so a vocoder can use context before it is discarded."""
+        """Yield bounded windows with frozen past and revisable lookahead."""
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         with torch.inference_mode():
             branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
         prefix = cond.new_empty(cond.shape[0], self.n_feats, 0)
+        context_length = 0
         length = cond.shape[-1]
         for start in range(0, length, self.streaming_chunk_size):
             synchronize_device(cond.device)
             started = time.perf_counter()
             end = min(start + self.streaming_chunk_size, length)
-            left = start - prefix.shape[-1]
+            left = start - context_length
             right = min(end + self.streaming_lookahead_size, length)
             window_branches = [(c, b[:, :, left:right], spk, style) for c, b, spk, style in branches]
             mel = self._generate_streaming_window(
                 prefix, mask[:, :, left:right], window_branches, n_timesteps, temperature
             )
-            window = StreamingMelWindow(mel, start, prefix.shape[-1], end - start)
-            chunk = window.output
-            # Fresh noise is drawn for the next suffix, including discarded lookahead.
-            prefix = (
-                chunk[:, :, -self.streaming_context_size :].clone() if self.streaming_context_size else chunk[:, :, :0]
-            )
+            window = StreamingMelWindow(mel, start, context_length, end - start)
+            next_context_length = min(self.streaming_context_size, end - start)
+            # Keep only emitted context. Future predictions must remain revisable.
+            prefix = mel[
+                :, :, context_length + end - start - next_context_length : context_length + end - start
+            ].clone()
+            context_length = next_context_length
             synchronize_device(cond.device)
             window.cgl_ms = (time.perf_counter() - started) * 1000
             yield window
@@ -574,7 +578,9 @@ class CFMForcingGenerator(BASECFM):
         mode = self._resolve_generation_mode(generation_mode)
         if mode == "streaming":
             chunks = []
-            for window in self.stream_windows(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance):
+            for window in self.stream_windows(
+                cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance
+            ):
                 chunks.append(window.output.clone())
                 if chunk_latencies_ms is not None:
                     chunk_latencies_ms.append(window.cgl_ms)

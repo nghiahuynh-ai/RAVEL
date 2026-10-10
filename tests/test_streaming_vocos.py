@@ -13,10 +13,14 @@ if str(PROJECT_ROOT) not in sys.path:
 pytest.importorskip("x_transformers")
 
 from momovoice.models.momovoice import MoMoVoice
-from momovoice.vocos.pretrained import Vocos
-from momovoice.vocos.models import VocosBackbone
 from momovoice.vocos.heads import ISTFTHead
-from momovoice.vocos.streaming import decode_stream, decode_window
+from momovoice.vocos.models import VocosBackbone
+from momovoice.vocos.pretrained import Vocos
+from momovoice.vocos.streaming import (
+    decode_stream,
+    decode_window,
+    vocoder_context_frames,
+)
 
 
 def tiny_vocos(padding="center"):
@@ -82,6 +86,44 @@ def test_rejects_mismatched_vocoder_hop():
         decode_window(torch.ones(1, 4, 5), tiny_vocos(), prefix_frames=1, output_frames=2, final=False, hop_length=256)
 
 
+@pytest.mark.parametrize("padding", ["center", "same"])
+@pytest.mark.parametrize("model_context,model_lookahead", [(0.0, 0.0), (0.20, 0.20)])
+@pytest.mark.parametrize("lengths", [[37, 13], [13, 37]])
+def test_buffered_generated_stream_matches_full_vocos_with_revised_lookahead(
+    padding, model_context, model_lookahead, lengths
+):
+    torch.manual_seed(42)
+    model, vocoder = tiny_model(), tiny_vocos(padding)
+    # Ten frames cover this real Vocos backbone and its iSTFT overlap.
+    model.generator.configure_streaming(
+        chunk_duration=0.24, context_duration=model_context, lookahead_duration=model_lookahead
+    )
+    condition = torch.randn(2, 4, 37)
+    lengths = torch.tensor(lengths)
+    mask = (torch.arange(37)[None] < lengths[:, None]).float()[:, None]
+    windows = list(model.generator.stream_windows(condition, mask, 3))
+    mel = torch.cat([window.output for window in windows], dim=-1)
+    chunks = [
+        {
+            "window": window,
+            "utterance_lengths": lengths,
+            "mel": window.output,
+            "mel_lengths": (lengths - window.start).clamp(min=0, max=window.output_length),
+            "sample_offset": window.start * 2,
+            "sample_rate": 100,
+            "hop_length": 2,
+        }
+        for window in windows
+    ]
+    decoded = list(decode_stream(chunks, vocoder))
+    assert len(decoded) == 4
+    for i, length in enumerate(lengths.tolist()):
+        streamed = torch.cat([chunk["waveforms"][i] for chunk in decoded])
+        continuous = vocoder.decode(mel[i : i + 1, :, :length])[0]
+        assert streamed.numel() == (length - int(padding == "center")) * 2
+        torch.testing.assert_close(streamed, continuous, atol=1e-6, rtol=1e-5)
+
+
 def tiny_model():
     return MoMoVoice(
         n_vocab=16,
@@ -132,17 +174,21 @@ def test_independent_vocoder_stream_is_lazy_bounded_and_preserves_model_mels(pad
     assert "waveforms" not in first_mel
     stream = decode_stream(chain([first_mel], mel_stream), vocoder)
     first = next(stream)
-    assert 1 <= len(calls) <= 2
+    assert len(calls) <= 2  # Tiny chunks can await finalized future before any decode.
     assert torch.is_grad_enabled()
     chunks = [first, *stream]
     assert len(chunks) >= 2
     assert all(c["cgl_ms"] >= 0 for c in chunks)
-    assert all(mel.shape[-1] <= 8 for mel in calls)
+    assert all(mel.shape[-1] <= 2 * vocoder_context_frames(vocoder, 2) + 4 for mel in calls)
     mel_lengths = torch.stack([c["mel_lengths"] for c in chunks]).sum(0)
     waveforms = [torch.cat([c["waveforms"][i] for c in chunks]) for i in range(2)]
     assert [w.numel() for w in waveforms] == [(int(n) - int(padding == "center")) * 2 for n in mel_lengths]
     assert all(torch.isfinite(w).all() for w in waveforms)
-    assert [c["sample_offset"] for c in chunks] == list(range(0, len(chunks) * 8, 8))
+    emitted = 0
+    for index, chunk in enumerate(chunks):
+        assert chunk["sample_offset"] == emitted
+        assert chunk["mel_sample_offset"] == index * 8
+        emitted += chunk["waveforms"][0].numel()
     # Finished shorter items must not be vocoded as padded full windows.
     assert chunks[-1]["waveforms"][1].numel() == 0
 

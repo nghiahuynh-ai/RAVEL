@@ -3,39 +3,58 @@
 import torch
 import torch.nn.functional as F
 
+from momovoice.streaming_audio import StreamingAudioBuffer, context_frames
+
+
+def vocoder_context_frames(vocoder, hop_length):
+    validate_streaming_vocoder(vocoder, hop_length)
+    kernels = []
+    for module in vocoder.backbone.modules():
+        if isinstance(module, torch.nn.Conv1d):
+            if module.stride != (1,):
+                raise ValueError("Streaming Vocos requires stride-one temporal convolutions.")
+            kernels.append((module.kernel_size[0], module.dilation[0]))
+    return context_frames(kernels, vocoder.head.istft.n_fft, hop_length)
+
 
 def decode_stream(chunks, vocoder):
     """Independently decode an iterator of acoustic windows into waveform chunks.
 
     Accepts the dictionaries yielded by ``MoMoVoice.synthesise_stream``. Each
-    window is decoded before the iterator advances, preserving generated
-    lookahead without retaining acoustic history. Output includes a ``waveforms``
-    list with one tensor per batch item; finished items have empty audio.
+    Only finalized output mels are vocoded. A bounded buffer retains enough past
+    and future mel for consistent complex predictions across audio boundaries.
+    ``sample_offset`` refers to emitted audio; ``mel_sample_offset`` retains the
+    acoustic chunk's position. Finished items have empty audio.
     """
+    buffers = None
     for chunk in chunks:
         hop_length = chunk["hop_length"]
-        validate_streaming_vocoder(vocoder, hop_length)
+        padding = validate_streaming_vocoder(vocoder, hop_length)
         window = chunk["window"]
+        if buffers is None:
+            context = vocoder_context_frames(vocoder, hop_length)
+            buffers = [StreamingAudioBuffer(context, hop_length, padding) for _ in chunk["utterance_lengths"]]
+        lengths = chunk["utterance_lengths"].tolist()
+        # The longest item defines the shared timeline, even when the first
+        # batch item has already finished.
+        offset = buffers[max(range(len(lengths)), key=lengths.__getitem__)].emitted_samples
         waveforms = []
-        for i, length in enumerate(chunk["utterance_lengths"].tolist()):
+        for i, length in enumerate(lengths):
             count = min(window.output_length, max(0, length - window.start))
-            if count == 0:
+            if count == 0 or buffers[i].finished:
                 waveforms.append(window.mel.new_empty(0))
                 continue
-            left = window.start - window.prefix_length
-            # Vocos has no padding mask: never decode the batch's padding.
-            mel = window.mel[i : i + 1, :, : length - left]
-            waveform = decode_window(
-                mel,
-                vocoder,
-                prefix_frames=window.prefix_length,
-                output_frames=count,
-                final=window.start + count == length,
-                hop_length=hop_length,
-            )
-            waveforms.append(waveform[0])
+            with torch.inference_mode():
+                audio = buffers[i].push(
+                    window.output[i, :, :count],
+                    lambda mel: vocoder.decode(mel[None])[0],
+                    final=window.start + count == length,
+                )
+            waveforms.append(audio)
         yield {
             **{key: value for key, value in chunk.items() if key not in ("window", "utterance_lengths")},
+            "mel_sample_offset": chunk["sample_offset"],
+            "sample_offset": offset,
             "waveforms": waveforms,
         }
 

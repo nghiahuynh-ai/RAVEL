@@ -9,6 +9,7 @@ train_schedule: mixed # parallel | streaming | mixed
 streaming_training_probability: 0.5
 # Seconds, rounded to mel frames using model.sample_rate / model.hop_length.
 # Streaming uses n_timesteps integration updates per window.
+# Only emitted context is frozen; current output and lookahead remain revisable.
 streaming_chunk_duration: 0.64
 streaming_context_duration: 0.32
 streaming_lookahead_duration: 0.32

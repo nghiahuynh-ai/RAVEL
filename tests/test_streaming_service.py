@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+import unicodedata
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -22,7 +23,7 @@ from streaming_app.service.api import Service, public_job
 from streaming_app.service.config import Config, validate_request
 from streaming_app.service.grpc_server import create_server
 from streaming_app.service.onnx_runtime import OnnxRuntime
-from streaming_app.service.store import Conflict, JobStore, QueueFull
+from streaming_app.service.store import Conflict, JobStore
 
 
 @pytest.fixture
@@ -62,7 +63,6 @@ def config(tmp_path):
         data_dir=tmp_path / "data",
         model_dir=model,
         voices_dir=voices,
-        max_pending=8,
         max_running=4,
         solver_steps_per_decode=1,
     )
@@ -77,23 +77,22 @@ def request(config, **values):
     )
 
 
-def test_queue_admission_is_atomic_and_persistent(config):
-    config = replace(config, max_pending=4)
+def test_job_submission_is_uncapped_and_persistent(config):
+    config = replace(config, max_running=1)
     store = JobStore(config)
 
     def submit(_):
-        try:
-            return store.submit(request(config))["id"]
-        except QueueFull:
-            return None
+        return store.submit(request(config))["id"]
 
     with ThreadPoolExecutor(max_workers=12) as pool:
-        jobs = [job for job in pool.map(submit, range(24)) if job]
-    assert len(set(jobs)) == 4
+        jobs = list(pool.map(submit, range(140)))
+    assert len(set(jobs)) == 140
     assert JobStore(config).get(jobs[0])["state"] == "queued"
-    claimed = store.claim()
+    pending = store.get(jobs[0])
+    claimed = store.start(pending["id"], pending["attempt"])
     assert claimed["state"] == "running"
-    assert JobStore(config).claim()["id"] != claimed["id"]
+    other = store.get(jobs[1])
+    assert JobStore(config).start(other["id"], other["attempt"])["id"] != claimed["id"]
 
 
 def test_idempotency_cancellation_and_attempt_fencing(config):
@@ -102,7 +101,7 @@ def test_idempotency_cancellation_and_attempt_fencing(config):
     assert store.submit(request(config), "unique")["id"] == job["id"]
     with pytest.raises(Conflict):
         store.submit(request(config, speed=2), "unique")
-    job = store.claim()
+    job = store.start(job["id"], job["attempt"])
     assert not store.finish(job["id"], "wrong-attempt", result_path="wrong.wav")
     assert not store.append_chunk(job["id"], "wrong-attempt", {}, b"")
     store.cancel(job["id"])
@@ -114,7 +113,7 @@ def test_idempotency_cancellation_and_attempt_fencing(config):
 def test_worker_crash_deadline_and_retention(config):
     store = JobStore(config)
     job = store.submit(request(config))
-    job = store.claim()
+    job = store.start(job["id"], job["attempt"])
     with store.connection(write=True) as db:
         db.execute("UPDATE jobs SET lease_until=? WHERE id=?", (time.time() - 1, job["id"]))
     assert not store.heartbeat(job["id"], job["attempt"])
@@ -156,10 +155,33 @@ def test_invalid_requests_are_rejected(config, values):
         request(config, **values)
 
 
+@pytest.mark.parametrize("normalize", [None, False])
+@pytest.mark.asyncio
+async def test_grpc_preserves_prepared_text(config, normalize):
+    dispatched = []
+    service = Service(
+        config,
+        dispatch=dispatched.append,
+    )
+    server, _, port = await create_server(service, "127.0.0.1:0")
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = rpc.SynthesisServiceStub(channel)
+            options = {} if normalize is None else {"normalize": normalize}
+            job = await stub.SubmitJob(pb.SubmitJobRequest(text="Có 12 món.", voice="voice", **options))
+            expected = "Có 12 món."
+            assert json.loads(job.request_json)["text"] == expected
+            assert dispatched[0]["request"]["text"] == expected
+            assert dispatched[0]["request"]["normalize"] is False
+            assert service.store.get(job.job_id)["request"]["text"] == expected
+    finally:
+        await server.stop(0)
+
+
 @pytest.mark.asyncio
 async def test_real_grpc_job_lifecycle_and_auth(config):
     config = replace(config, api_key="secret")
-    service = Service(config)
+    service = Service(config, dispatch=lambda job: None)
     server, _health, port = await create_server(service, "127.0.0.1:0")
     try:
         async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
@@ -174,7 +196,8 @@ async def test_real_grpc_job_lifecycle_and_auth(config):
             with pytest.raises(grpc.aio.AioRpcError) as caught:
                 await stub.GetResult(pb.JobRequest(job_id=job.job_id), metadata=metadata).read()
             assert caught.value.code() == grpc.StatusCode.FAILED_PRECONDITION
-            claimed = service.store.claim()
+            pending = service.store.get(job.job_id)
+            claimed = service.store.start(pending["id"], pending["attempt"])
             result = service.store.root / "test.wav"
             data = b"RIFF" + b"x" * 100000
             result.write_bytes(data)
@@ -216,7 +239,8 @@ class Stub:
     async def GetChunks(self, message, **kwargs):
         store = self.service.store
         if self.complete and store.get(message.job_id)["state"] == "queued":
-            job = store.claim()
+            pending = store.get(message.job_id)
+            job = store.start(pending["id"], pending["attempt"])
             header = {"type": "chunk", "index": 0, "samples": 2, "total": 2}
             store.append_chunk(job["id"], job["attempt"], header, b"\0" * 8)
             store.finish(job["id"], job["attempt"], result_path="test.wav")
@@ -249,31 +273,71 @@ class Stub:
         return Stream()
 
 
-def test_http_submission_and_frontend_protocol(config):
-    service = Service(config)
+@pytest.mark.parametrize(
+    "text, expected_text",
+    [
+        ("xin chào", "xin chào"),
+        ("trường", "trường"),
+        ("truẵng", "Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab"),
+        ("Xin chào, TRUẴNG nhé!", "Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab"),
+        (
+            unicodedata.normalize("NFD", "truẵng"),
+            "Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab",
+        ),
+        (
+            "Dòng đầu.\ntruẵng\nDòng cuối.",
+            "Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab",
+        ),
+    ],
+)
+def test_http_submission_and_frontend_protocol(config, text, expected_text):
+    service = Service(config, dispatch=lambda job: None)
     app = build_app(voices_dir=config.voices_dir, stub=Stub(service, complete=True))
     with TestClient(app) as client:
-        response = client.post("/api/jobs", json={"text": "xin chào", "voice": "voice"})
+        response = client.post("/api/jobs", json={"text": text, "voice": "voice", "normalize": False})
         assert response.status_code == 202
         assert response.json()["status"] == "queued"
         assert "data" not in response.json()
         job_id = response.json()["job_id"]
+        assert service.store.get(job_id)["request"]["text"] == expected_text
         assert client.get(response.headers["Location"]).json()["job_id"] == job_id
         assert client.delete(f"/api/jobs/{job_id}").json()["status"] == "cancelled"
         assert client.post("/api/jobs", json={"steps": True}).status_code == 422
         assert client.post("/api/jobs", json={"text": "a" * 70000, "voice": "voice"}).status_code == 413
         assert client.get("/").status_code == 200
         with client.websocket_connect("/ws") as ws:
-            ws.send_json({"text": "xin chào", "voice": "voice"})
+            ws.send_json({"text": text, "voice": "voice", "normalize": False})
             assert ws.receive_json()["type"] == "queued"
-            assert ws.receive_json()["type"] == "accepted"
+            accepted = ws.receive_json()
+            assert accepted["type"] == "accepted"
+            assert accepted["text"] == expected_text
+            assert ws.receive_json()["type"] == "chunk"
+            assert ws.receive_bytes() == b"\0" * 8
+            assert ws.receive_json()["type"] == "done"
+
+
+def test_browser_preserves_prepared_text(config):
+    service = Service(config, dispatch=lambda job: None)
+    app = build_app(voices_dir=config.voices_dir, stub=Stub(service, complete=True))
+    with TestClient(app) as client:
+        assert client.get("/api/info").json()["normalizer_available"] is False
+        assert 'id="normalize"' not in client.get("/").text
+        response = client.post("/api/jobs", json={"text": "Có 12 món.", "voice": "voice"})
+        assert response.status_code == 202
+        assert response.json()["request"]["text"] == "Có 12 món."
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"text": "Có 12 món.", "voice": "voice"})
+            assert ws.receive_json()["type"] == "queued"
+            accepted = ws.receive_json()
+            assert accepted["type"] == "accepted"
+            assert accepted["text"] == "Có 12 món."
             assert ws.receive_json()["type"] == "chunk"
             assert ws.receive_bytes() == b"\0" * 8
             assert ws.receive_json()["type"] == "done"
 
 
 def test_browser_disconnect_cancels_only_browser_job(config):
-    service = Service(config)
+    service = Service(config, dispatch=lambda job: None)
     api_job = service.submit({"text": "xin chào", "voice": "voice"})
     with (
         TestClient(build_app(voices_dir=config.voices_dir, stub=Stub(service))) as client,
@@ -288,7 +352,7 @@ def test_browser_disconnect_cancels_only_browser_job(config):
 @pytest.mark.asyncio
 async def test_chunk_stream_auth_resume_backlog_and_disconnect(config):
     config = replace(config, api_key="secret")
-    service = Service(config)
+    service = Service(config, dispatch=lambda job: None)
     server, _, port = await create_server(service, "127.0.0.1:0")
     metadata = (("authorization", "Bearer secret"),)
     try:
@@ -301,7 +365,7 @@ async def test_chunk_stream_auth_resume_backlog_and_disconnect(config):
             assert caught.value.code() == grpc.StatusCode.UNAUTHENTICATED
             stream = stub.StreamChunks(pb.ChunksRequest(job_id=job["id"]), metadata=metadata)
             assert (await asyncio.wait_for(stream.read(), 2)).job.status == "queued"
-            claimed = service.store.claim()
+            claimed = service.store.start(job["id"], job["attempt"])
             assert (await asyncio.wait_for(stream.read(), 2)).job.status == "running"
             # A native API stream disconnect never cancels durable synthesis.
             stream.cancel()
@@ -454,8 +518,7 @@ def test_actual_onnx_continuous_batching_context_and_results(config):
     runtime.run = record
 
     def enqueue(**settings):
-        store.submit(request(config, **settings))
-        job = store.claim()
+        job = store.submit(request(config, **settings))
         return runtime.prepare(job["id"], job["attempt"])
 
     first = enqueue()
@@ -484,16 +547,183 @@ def test_actual_onnx_continuous_batching_context_and_results(config):
         assert len(chunks) == 3 and sum(header["samples"] for header, _ in chunks) == 16
 
 
+@pytest.mark.parametrize("provider", ["CPUExecutionProvider", "CUDAExecutionProvider"])
+@pytest.mark.parametrize("scheduler", ["uniform", "tapered"])
+@pytest.mark.parametrize("context,lookahead", [(0.0, 0.0), (0.0, 0.04), (0.04, 0.04), (0.04, 0.12), (0.04, 0.4)])
+def test_onnx_windows_freeze_only_emitted_context_for_all_guidance_branches(
+    config, provider, scheduler, context, lookahead
+):
+    import onnxruntime as ort
+
+    if provider == "CUDAExecutionProvider":
+        torch = pytest.importorskip("torch")
+        if not torch.cuda.is_available() or provider not in ort.get_available_providers():
+            pytest.skip("CUDA ONNX Runtime and a GPU are required")
+    manifest = config.manifest()
+    manifest["sampling_scheduler"] = scheduler
+    (config.model_dir / "manifest.json").write_text(json.dumps(manifest))
+    make_graphs(config)
+    store = JobStore(config)
+    job = store.submit(request(config, context=context, lookahead=lookahead, guidance=2))
+    runtime = OnnxRuntime(config, store, provider=provider, tokenizer=lambda _: np.arange(9))
+    state = runtime.prepare(job["id"], job["attempt"])
+    state.rng = np.random.default_rng(123)
+    runtime.new_window(state)
+    windows = []
+    run, complete = runtime.run, runtime.complete_window
+
+    def host(value):
+        return value.cpu().numpy().copy() if runtime.cuda else value.copy()
+
+    def velocity(name, feed):
+        result = run(name, feed)
+        if name == "velocity":
+            assert feed["times"].shape[0] == 2
+            assert state.frozen_frames == state.prefix.shape[-1]
+            np.testing.assert_array_equal(feed["times"][:, : state.frozen_frames], 1)
+            # Only past-context velocity is ignored; every output frame is active.
+            result[0][:, :, : state.frozen_frames] = float("nan")
+        return result
+
+    def capture(current):
+        windows.append((current.start, current.prefix.shape[-1], host(current.x)))
+        return complete(current)
+
+    runtime.run, runtime.complete_window = velocity, capture
+    for _ in range(6):
+        if runtime.step([state]):
+            break
+    assert store.get(job["id"])["state"] == "succeeded"
+    assert len(windows) == 3
+    assembled = np.concatenate([mel[:, prefix : prefix + min(4, 9 - start)] for start, prefix, mel in windows], axis=-1)
+    assert assembled.shape == (2, 9) and np.isfinite(assembled).all()
+    for start, prefix, mel in windows:
+        left = start - prefix
+        np.testing.assert_array_equal(mel[:, :prefix], assembled[:, left:start])
+    if lookahead:
+        future = windows[0][2][:, 4:]
+        assert not np.array_equal(future, assembled[:, 4 : 4 + future.shape[-1]])
+    assert sum(header["samples"] for header, _ in store.read_chunks(job["id"])) == 16
+
+
+@pytest.mark.parametrize("padding", ["center", "same"])
+@pytest.mark.parametrize("lookahead", [0.0, 0.04])
+def test_diagnostic_captures_preserve_pcm_and_match_vocos_inputs(config, tmp_path, padding, lookahead):
+    pytest.importorskip("torchaudio")
+    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("matplotlib")
+    from streaming_app.diagnose import CaptureRuntime, audio_mel, save_artifacts
+
+    manifest = config.manifest()
+    manifest["vocoder_padding"] = padding
+    (config.model_dir / "manifest.json").write_text(json.dumps(manifest))
+    make_graphs(config)
+    payload = request(config, lookahead=lookahead)
+
+    def generate(runtime_class, run_config):
+        store = JobStore(run_config)
+        job = store.submit(payload)
+        runtime = runtime_class(run_config, store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(9))
+        state = runtime.prepare(job["id"], job["attempt"])
+        state.rng = np.random.default_rng(123)
+        runtime.new_window(state)
+        while not runtime.step([state]):
+            pass
+        assert store.get(job["id"])["state"] == "succeeded"
+        pcm = np.concatenate([np.frombuffer(raw, dtype="<f4") for _, raw in store.read_chunks(job["id"])])
+        return runtime, pcm
+
+    _, original_pcm = generate(OnnxRuntime, replace(config, data_dir=tmp_path / "original"))
+    runtime, captured_pcm = generate(CaptureRuntime, config)
+    np.testing.assert_array_equal(captured_pcm, original_pcm)
+    folder = tmp_path / "captures"
+    folder.mkdir()
+    report = save_artifacts(runtime, folder, payload, 123)
+    assert report["frames"] == 9
+    assert report["samples"] == (9 - int(padding == "center")) * 2
+    assert report["chunks"] == 3
+    assert len(report["boundaries"]) == 2
+    assert report["notes"]
+    assert (folder / "comparison.png").is_file()
+    np.testing.assert_array_equal(sf.read(folder / "streamed.wav", dtype="float32")[0], original_pcm)
+    np.testing.assert_array_equal(np.load(folder / "after_vocos.npy"), audio_mel(original_pcm, manifest))
+    assert sf.info(folder / "full_vocos.wav").frames == len(original_pcm)
+    assert sf.info(folder / "fixed_mel_windows.wav").frames == len(original_pcm)
+    before = np.load(folder / "before_vocos.npy")
+    for window in runtime.windows:
+        chunk = folder / "chunks" / f"{window['index']:03d}"
+        if window["vocoder_called"]:
+            np.testing.assert_array_equal(np.load(chunk / "before_vocos.npy"), window["vocos_input"])
+        else:
+            assert window["pcm"].size == 0
+            assert np.load(chunk / "after_vocos.npy").shape == (2, 0)
+            np.testing.assert_array_equal(np.load(chunk / "before_vocos.npy"), window["generated_window"])
+        start, count = window["start_frame"], window["output_frames"]
+        np.testing.assert_array_equal(np.load(chunk / "emitted_mel.npy"), before[:, start : start + count])
+        assert np.isfinite(np.load(chunk / "after_vocos.npy")).all()
+    for window in runtime.windows:
+        if window["vocoder_called"]:
+            left = window["vocoder_start_frame"]
+            np.testing.assert_array_equal(
+                window["vocos_input"], before[:, left : left + window["vocos_input"].shape[-1]]
+            )
+
+
 def test_onnx_cancellation_removes_an_active_job(config):
     make_graphs(config)
     store = JobStore(config)
-    store.submit(request(config))
-    job = store.claim()
+    job = store.submit(request(config))
     runtime = OnnxRuntime(config, store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(9))
     state = runtime.prepare(job["id"], job["attempt"])
     store.cancel(job["id"])
     assert runtime.step([state]) == {job["id"]}
     assert store.read_chunks(job["id"]) == []
+
+
+def test_boundary_inspection_replays_pcm_with_finalized_mel_buffering(config, tmp_path):
+    pytest.importorskip("torchaudio")
+    pytest.importorskip("soundfile")
+    pytest.importorskip("matplotlib")
+    from streaming_app.diagnose import CaptureRuntime, save_artifacts
+    from streaming_app.inspect_boundaries import inspect
+
+    make_graphs(config)
+    # Unlike the constant-spectrum service fixture, this vocoder must respond
+    # to changed mels so the replay control can detect overlap disagreement.
+    graph = onnx.load(config.model_dir / "vocoder.onnx")
+    for constant in graph.graph.initializer:
+        if constant.name == "zero":
+            constant.CopyFrom(numpy_helper.from_array(np.array(0.1, np.float32), "zero"))
+    onnx.save(graph, config.model_dir / "vocoder.onnx")
+    store = JobStore(config)
+    payload = request(config)
+    job = store.submit(payload)
+    runtime = CaptureRuntime(config, store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(9))
+    state = runtime.prepare(job["id"], job["attempt"])
+    state.rng = np.random.default_rng(123)
+    runtime.new_window(state)
+    for _ in range(6):
+        if runtime.step([state]):
+            break
+    assert store.get(job["id"])["state"] == "succeeded"
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    save_artifacts(runtime, capture, payload, 123)
+    output = tmp_path / "inspection"
+    result = inspect(capture, output, config.model_dir, cpu=True)
+    assert result["replay_max_abs_pcm_error"] < 1e-6
+    assert all(
+        w["prefix_max_abs_difference"] == w["output_max_abs_difference"] == 0 for w in result["mel_window_checks"]
+    )
+    assert all(w["lookahead_rms_log"] == 0 for w in result["mel_window_checks"])
+    # Shared complex spectra must give the same PCM through independent iSTFT
+    # windows, while changing only the discarded lookahead restores that result.
+    assert result["experiments"]["shared_spectra"]["relative_rms_percent"] < 1e-5
+    assert result["experiments"]["replace_lookahead_only"]["relative_rms_percent"] < 1e-5
+    assert result["experiments"]["replayed"]["relative_rms_percent"] < 1e-5
+    assert (output / "waveform_join.png").is_file()
+    assert (output / "mel_ablation.png").is_file()
+    assert np.isfinite(result["experiments"]["replayed"]["boundaries"][0]["high_mel_band_excess_db"])
 
 
 def test_sglang_adapter_prefill_decode_join_and_slot_reuse(config, monkeypatch):
@@ -516,8 +746,7 @@ def test_sglang_adapter_prefill_decode_join_and_slot_reuse(config, monkeypatch):
     adapter = model.MoMoVoiceOnnxForCausalLM(SimpleNamespace(vocab_size=258))
 
     def enqueue():
-        store.submit(request(config))
-        return store.claim()
+        return store.submit(request(config))
 
     def forward(slots, tokens=(), lengths=None):
         mode = SimpleNamespace(is_extend=lambda: lengths is not None, is_decode=lambda: lengths is None)
@@ -552,38 +781,11 @@ def test_sglang_adapter_prefill_decode_join_and_slot_reuse(config, monkeypatch):
     assert adapter.slots[1] == (third["id"], third["attempt"])
 
 
-@pytest.mark.asyncio
-async def test_worker_dispatches_concurrently_and_fails_on_shutdown(config):
-    pytest.importorskip("torch")
-    from streaming_app.service.worker import run_worker
-
-    store = JobStore(config)
-    jobs = [store.submit(request(config)) for _ in range(2)]
-    stopped = asyncio.Event()
-
-    class Engine:
-        def __init__(self):
-            self.calls = []
-
-        async def async_generate(self, **kwargs):
-            self.calls.append(kwargs)
-            if len(self.calls) == 2:
-                stopped.set()
-            await asyncio.Event().wait()
-
-    engine = Engine()
-    await asyncio.wait_for(run_worker(config, engine, 100, stopped), timeout=5)
-    assert len(engine.calls) == 2
-    for job in jobs:
-        status = store.get(job["id"])
-        assert status["state"] == "failed" and "shut down" in status["error"]
-    assert not store.health()["ready"]
-
-
 def test_sglang_microsteps_cross_windows_and_cancel_at_next_step(config, monkeypatch):
     torch = pytest.importorskip("torch")
     import sys
     from types import SimpleNamespace
+
     from streaming_app.sglang_model import model
 
     config = replace(config, solver_steps_per_decode=4)
@@ -606,8 +808,7 @@ def test_sglang_microsteps_cross_windows_and_cancel_at_next_step(config, monkeyp
         )
         return adapter(torch.tensor(tokens or [], dtype=torch.long), None, batch).next_token_logits.argmax(-1).item()
 
-    store.submit(request(config, steps=5))
-    job = store.claim()
+    job = store.submit(request(config, steps=5))
     assert forward(model.encode_attempt(job["id"], job["attempt"])) == 0
     identity = (job["id"], job["attempt"])
     assert forward() == 0
@@ -619,8 +820,7 @@ def test_sglang_microsteps_cross_windows_and_cancel_at_next_step(config, monkeyp
     assert forward() == 1
     assert store.get(job["id"])["state"] == "succeeded"
     assert store.health()["batching"]["job_steps"] == 15
-    store.submit(request(config, steps=5))
-    cancelled = store.claim()
+    cancelled = store.submit(request(config, steps=5))
     assert forward(model.encode_attempt(cancelled["id"], cancelled["attempt"])) == 0
     store.cancel(cancelled["id"])
     assert forward() == 1

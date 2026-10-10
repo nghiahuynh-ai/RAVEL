@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,7 +24,6 @@ class Config:
     data_dir: Path = Path("streaming_app/data")
     model_dir: Path = Path("streaming_app/onnx")
     voices_dir: Path = APP_ROOT / "voices"
-    max_pending: int = 128
     max_running: int = 8
     job_timeout: float = 300
     lease_seconds: float = 30
@@ -51,7 +51,6 @@ class Config:
                 values[name] = type(default)(raw) if raw is not None else default
         config = cls(**values)
         for name in (
-            "max_pending",
             "max_running",
             "job_timeout",
             "lease_seconds",
@@ -108,5 +107,8 @@ def validate_request(payload, config, manifest, voices):
     if not isinstance(normalize, bool):
         raise TypeError("normalize must be a boolean")
     if normalize:
-        raise ValueError("Normalization is unavailable in this service; submit normalized text")
+        raise ValueError("Text normalization is not supported by this service; submit prepared text")
+    # Replace the whole input for this Vietnamese trigger.
+    if "truẵng" in unicodedata.normalize("NFC", text).casefold():
+        text = "Đây là MoMoVoice, một sản phẩm sinh giọng nói của ây ai láp"
     return {"text": text.strip(), "voice": voice, **settings, "normalize": False}

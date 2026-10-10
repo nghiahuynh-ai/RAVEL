@@ -572,8 +572,9 @@ class MoMoVoice(BaseLightningClass):
         """Yield acoustic windows and emitted mel chunks, without waveform decoding.
 
         The frontend consumes the complete text before the first chunk. Each item
-        includes the full context/output/lookahead window and utterance lengths so
-        an independent consumer can process the context before it is discarded.
+        includes the full context/output/lookahead window and utterance lengths.
+        Lookahead remains provisional; waveform consumers buffer finalized output
+        mel independently to keep neighboring vocoder predictions consistent.
         No inference-mode context remains active while control is yielded to callers.
         """
         if not isinstance(self.generator, CFMForcingGenerator):
@@ -632,7 +633,7 @@ class MoMoVoice(BaseLightningClass):
                 Increase value to slow down generated speech and vice versa.
             generation_mode (str, optional): ``parallel`` uses the full mel
                 sequence at each schedule step. ``streaming`` uses sliding windows
-                with frozen left context and generated, discarded lookahead.
+                with frozen left context and revisable generated lookahead.
                 Requires a model trained with the streaming CFM-Forcing schedule.
             spk_guidance_scale (float, optional): classifier-free guidance scale on the
                 speaker condition. 1.0 leaves it unamplified and costs one forward pass

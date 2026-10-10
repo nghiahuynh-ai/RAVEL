@@ -1,4 +1,4 @@
-"""SQLite WAL queue with atomic admission, leases and fenced inference attempts.
+"""SQLite job status, leases and fenced audio/result writes.
 
 Use a local disk shared by API and worker processes on one machine. Each method
 opens its own connection, so instances can safely be used from thread pools.
@@ -14,7 +14,7 @@ import uuid
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
 
 
-class QueueFull(Exception):
+class WorkerUnavailable(Exception):
     pass
 
 
@@ -30,8 +30,7 @@ class JobStore:
         self.db = self.root / "jobs.sqlite3"
         with self.connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(
-                """
+            db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, request TEXT NOT NULL, fingerprint TEXT NOT NULL,
                     idempotency_key TEXT UNIQUE, state TEXT NOT NULL DEFAULT 'queued',
@@ -40,7 +39,7 @@ class JobStore:
                     samples INTEGER NOT NULL DEFAULT 0, total_samples INTEGER NOT NULL DEFAULT 0,
                     error TEXT, result_path TEXT, elapsed_ms REAL, rtf REAL
                 );
-                CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, created_at);
+                CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
                 CREATE TABLE IF NOT EXISTS chunks (
                     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
                     chunk_index INTEGER NOT NULL, header TEXT NOT NULL, pcm BLOB NOT NULL,
@@ -53,9 +52,20 @@ class JobStore:
                     multi_job_batches INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT OR IGNORE INTO batching(id,batches,job_steps,max_jobs) VALUES(1,0,0,0);
-            """
-            )
+            """)
         with self.connection(write=True) as db:
+            if "worker_id" not in {row["name"] for row in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute("ALTER TABLE jobs ADD COLUMN worker_id TEXT")
+            if "endpoint" not in {row["name"] for row in db.execute("PRAGMA table_info(workers)")}:
+                db.execute("ALTER TABLE workers ADD COLUMN endpoint TEXT")
+            db.execute("DROP INDEX IF EXISTS jobs_queue")
+            # Legacy pending jobs have never been submitted to an engine. There
+            # is no external backlog to replay after switching to direct dispatch.
+            db.execute(
+                "UPDATE jobs SET state='failed',error='External queue removed; resubmit this job',updated_at=? "
+                "WHERE state='queued' AND attempt IS NULL",
+                (time.time(),),
+            )
             if "multi_job_batches" not in {row["name"] for row in db.execute("PRAGMA table_info(batching)")}:
                 db.execute("ALTER TABLE batching ADD COLUMN multi_job_batches INTEGER NOT NULL DEFAULT 0")
 
@@ -99,13 +109,11 @@ class JobStore:
                     if row["fingerprint"] != fingerprint:
                         raise Conflict("Idempotency key already used for a different request")
                     return self.decode(row)
-            count = db.execute("SELECT count(*) FROM jobs WHERE state IN ('queued','running')").fetchone()[0]
-            if count >= self.config.max_pending:
-                raise QueueFull("Synthesis queue is full; retry later")
             job_id = str(uuid.uuid4())
+            attempt = str(uuid.uuid4())
             db.execute(
-                """INSERT INTO jobs(id,request,fingerprint,idempotency_key,created_at,updated_at,deadline)
-                          VALUES(?,?,?,?,?,?,?)""",
+                """INSERT INTO jobs(id,request,fingerprint,idempotency_key,created_at,updated_at,deadline,attempt,lease_until)
+                          VALUES(?,?,?,?,?,?,?,?,?)""",
                 (
                     job_id,
                     encoded,
@@ -114,6 +122,8 @@ class JobStore:
                     now,
                     now,
                     now + self.config.job_timeout,
+                    attempt,
+                    now + self.config.lease_seconds,
                 ),
             )
             return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
@@ -122,23 +132,43 @@ class JobStore:
         with self.connection() as db:
             return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
-    def claim(self):
+    def worker_endpoint(self, job_id, attempt, *, assign=False):
+        """Resolve a job's worker; assignment routes directly, without waiting for capacity."""
+        now = time.time()
+        with self.connection(write=assign) as db:
+            job = self.decode(db.execute("SELECT * FROM jobs WHERE id=? AND attempt=?", (job_id, attempt)).fetchone())
+            if job["worker_id"]:
+                worker = db.execute(
+                    "SELECT * FROM workers WHERE id=? AND heartbeat>? AND endpoint IS NOT NULL",
+                    (job["worker_id"], now - self.config.lease_seconds),
+                ).fetchone()
+            elif assign:
+                worker = db.execute(
+                    "SELECT * FROM workers WHERE heartbeat>? AND endpoint IS NOT NULL ORDER BY random() LIMIT 1",
+                    (now - self.config.lease_seconds,),
+                ).fetchone()
+                if worker:
+                    db.execute("UPDATE jobs SET worker_id=? WHERE id=? AND attempt=?", (worker["id"], job_id, attempt))
+            else:
+                worker = None
+            if worker is None:
+                raise WorkerUnavailable("Inference worker is unavailable; retry later")
+            return worker["endpoint"]
+
+    def start(self, job_id, attempt):
+        """Mark this specific attempt running when SGLang admits its prefill."""
         now = time.time()
         with self.connection(write=True) as db:
-            if db.execute("SELECT count(*) FROM jobs WHERE state='running'").fetchone()[0] >= self.config.max_running:
-                return None
-            row = db.execute(
-                "SELECT * FROM jobs WHERE state='queued' AND deadline>? ORDER BY created_at,id LIMIT 1",
-                (now,),
-            ).fetchone()
-            if row is None:
-                return None
-            attempt = str(uuid.uuid4())
             db.execute(
-                "UPDATE jobs SET state='running',attempt=?,lease_until=?,updated_at=? WHERE id=?",
-                (attempt, now + self.config.lease_seconds, now, row["id"]),
+                "UPDATE jobs SET state='running',updated_at=? WHERE id=? AND attempt=? "
+                "AND state='queued' AND deadline>? AND lease_until>?",
+                (now, job_id, attempt, now, now),
             )
-            return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+            row = db.execute(
+                "SELECT * FROM jobs WHERE id=? AND attempt=? AND state='running' AND deadline>? AND lease_until>?",
+                (job_id, attempt, now, now),
+            ).fetchone()
+            return self.decode(row) if row else None
 
     def heartbeat(self, job_id, attempt):
         now = time.time()
@@ -146,11 +176,25 @@ class JobStore:
             return (
                 db.execute(
                     """UPDATE jobs SET lease_until=? WHERE id=? AND attempt=?
-                                 AND state='running' AND deadline>? AND lease_until>?""",
+                                 AND state IN ('queued','running') AND deadline>? AND lease_until>?""",
                     (now + self.config.lease_seconds, job_id, attempt, now, now),
                 ).rowcount
                 == 1
             )
+
+    def heartbeat_attempts(self, identities):
+        """Renew waiting and running attempts in one transaction."""
+        now = time.time()
+        with self.connection(write=True) as db:
+            return {
+                identity
+                for identity in identities
+                if db.execute(
+                    "UPDATE jobs SET lease_until=? WHERE id=? AND attempt=? "
+                    "AND state IN ('queued','running') AND deadline>? AND lease_until>?",
+                    (now + self.config.lease_seconds, *identity, now, now),
+                ).rowcount
+            }
 
     def active(self, job_id, attempt):
         try:
@@ -159,7 +203,7 @@ class JobStore:
             return False
         now = time.time()
         return (
-            job["state"] == "running"
+            job["state"] in ("queued", "running")
             and job["attempt"] == attempt
             and job["deadline"] > now
             and job["lease_until"] > now
@@ -221,7 +265,7 @@ class JobStore:
                 (row["id"], row["attempt"])
                 for row in db.execute(
                     f"SELECT id,attempt FROM jobs WHERE id IN ({','.join('?' for _ in ids)}) "
-                    "AND state='running' AND deadline>? AND lease_until>?",
+                    "AND state IN ('queued','running') AND deadline>? AND lease_until>?",
                     (*ids, now, now),
                 )
             }
@@ -243,7 +287,8 @@ class JobStore:
             return (
                 db.execute(
                     """UPDATE jobs SET state=?,error=?,result_path=?,elapsed_ms=?,rtf=?,updated_at=?
-                WHERE id=? AND attempt=? AND state='running' AND deadline>? AND lease_until>?""",
+                WHERE id=? AND attempt=? AND state IN ('queued','running') AND deadline>? AND lease_until>?
+                    AND (state='running' OR ? IS NOT NULL)""",
                     (
                         "failed" if error else "succeeded",
                         error,
@@ -255,6 +300,7 @@ class JobStore:
                         attempt,
                         now,
                         now,
+                        error,
                     ),
                 ).rowcount
                 == 1
@@ -283,7 +329,7 @@ class JobStore:
             # Mark interrupted attempts failed. Automatic retries would duplicate already delivered audio.
             db.execute(
                 """UPDATE jobs SET state='failed',error='Inference worker lease expired',updated_at=?
-                          WHERE state='running' AND lease_until<=?""",
+                          WHERE state IN ('queued','running') AND lease_until<=?""",
                 (now, now),
             )
             expired = db.execute(
@@ -306,7 +352,7 @@ class JobStore:
         # a process crash. Protect every result still referenced by a retained job.
         with self.connection() as db:
             referenced = {row[0] for row in db.execute("SELECT result_path FROM jobs WHERE result_path IS NOT NULL")}
-            for row in db.execute("SELECT id,attempt FROM jobs WHERE state='running'"):
+            for row in db.execute("SELECT id,attempt FROM jobs WHERE state IN ('queued','running')"):
                 stem = f"results/{row['id']}-{row['attempt']}"
                 referenced.update({stem + ".tmp", stem + ".wav"})
         results = self.root / "results"
@@ -323,16 +369,20 @@ class JobStore:
                     # API and worker janitors may remove the same expired file.
                     continue
 
-    def worker_heartbeat(self, worker_id):
+    def worker_heartbeat(self, worker_id, endpoint=None):
         with self.connection(write=True) as db:
-            db.execute("INSERT OR REPLACE INTO workers VALUES(?,?)", (worker_id, time.time()))
+            db.execute(
+                "INSERT INTO workers(id,heartbeat,endpoint) VALUES(?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat,endpoint=coalesce(excluded.endpoint,endpoint)",
+                (worker_id, time.time(), endpoint),
+            )
 
     def health(self):
         with self.connection() as db:
             counts = {r[0]: r[1] for r in db.execute("SELECT state,count(*) FROM jobs GROUP BY state")}
             ready = (
                 db.execute(
-                    "SELECT count(*) FROM workers WHERE heartbeat>?",
+                    "SELECT count(*) FROM workers WHERE heartbeat>? AND endpoint IS NOT NULL",
                     (time.time() - self.config.lease_seconds,),
                 ).fetchone()[0]
                 > 0

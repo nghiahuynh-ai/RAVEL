@@ -1,17 +1,19 @@
 # MoMoVoice streaming_app
 
-Asynchronous, job-based synthesis with **ONNX models**, **gRPC**, a durable queue,
-and a custom **SGLang continuous-batching adapter**. The browser assets in
-`static/` are unchanged. `server.py` is a lightweight compatibility gateway.
+Asynchronous, job-based synthesis with **ONNX models**, **gRPC**, persisted job results,
+and a custom **SGLang continuous-batching adapter**. `server.py` is a lightweight
+browser gateway. Submitted text goes directly to Vietnamese phonemization before
+ONNX inference.
 
 ```mermaid
 flowchart LR
     Clients[gRPC clients] --> API[gRPC job API]
     Browser[Existing frontend] --> Gateway[HTTP / WebSocket gateway]
     Gateway --> API
-    API --> Queue[(SQLite WAL queue and job status)]
-    Worker[SGLang worker] --> Queue
-    Worker --> Scheduler[SGLang continuous scheduler]
+    API --> Worker[SGLang worker]
+    API --> Store[(SQLite WAL job status)]
+    Worker --> Store
+    Worker --> Scheduler[SGLang waiting queue and continuous scheduler]
     Scheduler --> ONNX[ONNX frontend / velocity / Vocos]
     ONNX --> Results[(Persisted chunks and WAV results)]
     Results --> API
@@ -85,6 +87,60 @@ The exporter requires a new output directory. To re-export, select a new
 `MOMOVOICE_MODEL_DIR` for both export and deployment. `make check` checks the
 environment and model files without starting services. `make install-test test-services`
 installs test tools and runs the service, worker and deployment tests.
+
+### Inspect chunk transitions
+
+Run the streaming tests before capturing a seeded synthesis with the exported
+models and voice catalog:
+
+```bash
+make test-services PYTHON=/path/to/serve/bin/python
+python -m streaming_app.diagnose \
+  --output streaming_app/data/diagnostics/my-run \
+  --voice narrator --seed 123 \
+  --text 'Xin chào, đây là thử nghiệm tốc độ tạo giọng nói trực tuyến.'
+```
+
+Use a new output directory for each run. The diagnostic uses its own job store under
+that directory and the same ONNX decoder as the service. It requires Torch,
+torchaudio, soundfile and matplotlib; it also works with `--cpu`. Options such as
+`--steps`, `--chunk`, `--context`, `--lookahead`, and `--guidance` override the
+manifest defaults. Capture overhead makes its timings unsuitable for latency
+comparisons; use `streaming_app.benchmark` to measure transport latency.
+
+`before_vocos.npy` contains the emitted generated mel, and `after_vocos.npy`
+contains the mel re-extracted from joined, unclipped float PCM. Their PNGs and
+`comparison.png` share a color scale and mark chunk joins in cyan. The audio is
+joined before mel extraction to avoid adding artificial STFT boundaries at each
+chunk. `chunks/NNN/` saves the exact mel window supplied to Vocos, its reconstructed
+mel, the emitted mel interval, and its cropped audio.
+
+`full_vocos.wav` and `after_vocos_full.npy` decode the same assembled mel in one
+Vocos call. `fixed_mel_windows.wav` decodes that assembled mel with the captured
+window geometry. The acoustic sampler regenerates provisional lookahead, while
+Vocos consumes only finalized output through a bounded context buffer. Actual
+Vocos input windows therefore match the assembled mel exactly, and the fixed-mel
+control and actual stream should agree. Historical captures expose the former
+hard-splice or frozen-lookahead behavior.
+`report.json` includes sample counts, per-join PCM
+jumps, lookahead disagreement and the control's relative RMS difference.
+
+Replay a saved capture to inspect complex-spectrum and waveform disagreements:
+
+```bash
+python -m streaming_app.inspect_boundaries \
+  --capture streaming_app/data/diagnostics/my-run \
+  --output streaming_app/data/diagnostics/my-run/root-cause
+```
+
+This verifies PCM replay, then changes only discarded lookahead, phase, or
+magnitude in separate offline controls. `waveform_join.png` shows the two window
+reconstructions around the largest discontinuity. `mel_ablation.png` compares
+their effects on the broadband stripes without drawing boundary annotations.
+`analysis.json` records waveform jumps, spectral overlap disagreements and
+high-band energy excess. `shared_spectra.wav` checks iSTFT cropping using one
+consistent set of complex spectra. The controls use a complete saved utterance
+to establish causality and require a separate design for incremental playback.
 
 ### Low-latency CUDA inference
 
@@ -229,7 +285,7 @@ from the same contract.
 
 | gRPC method | Behavior |
 | --- | --- |
-| `SubmitJob` | Validate and enqueue; return `job_id`, status and metadata |
+| `SubmitJob` | Validate and submit directly to SGLang; return `job_id`, status and metadata |
 | `GetJob` | Get status, progress, deadline, timings and failure reason by ID |
 | `GetResult` | Download a completed mono PCM16 WAV in bounded 64 KiB blocks |
 | `CancelJob` | Cancel queued or running work; safe to repeat |
@@ -239,16 +295,22 @@ from the same contract.
 
 Statuses are `queued`, `running`, `succeeded`, `failed`, and `cancelled`.
 Times are Unix seconds. `GetResult` returns `FAILED_PRECONDITION` before success,
-`NOT_FOUND` for expired or unknown jobs. Queue overflow returns
-`RESOURCE_EXHAUSTED`; invalid requests return `INVALID_ARGUMENT`.
+`NOT_FOUND` for expired or unknown jobs. Submissions return `UNAVAILABLE` when
+the inference worker cannot be reached; invalid requests return `INVALID_ARGUMENT`.
 
 `SubmitJob` accepts `text`, `voice`, and optional `steps`, `chunk`, `context`,
 `lookahead`, `guidance`, `speed`, `temperature`, and `idempotency_key`. Omitted
 options use the exported manifest defaults. Numbers must be finite and in range;
 context must not exceed chunk. Reusing an idempotency key with the same request
 returns the original job; different input returns `ALREADY_EXISTS`. The key is
-retained for the lifetime of the job. Normalization is currently unavailable;
-submit normalized text. The existing UI disables its normalization toggle.
+retained for the lifetime of the job. Submit prepared text: the streaming service
+does not run `TextNormalizer` or VnCoreNLP and does not require Java. Requests with
+`normalize: true` are rejected; the browser has no normalization toggle.
+
+Vietnamese input containing `truẵng` is replaced in full with
+`Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab` before the job is
+stored and dispatched. This match ignores
+case and accepts both composed and decomposed Unicode accents.
 
 The gateway also provides:
 
@@ -296,8 +358,15 @@ control tokens indicate continuation or completion; clients receive audio throug
 the result API. SGLang admits new prefills between decode iterations and removes
 finished requests. Jobs with equal current window widths share a velocity call,
 including their guidance branches; step counts may differ. Vocos decodes each
-unpadded window independently. Context is frozen during integration and discarded
-lookahead is resampled in the next window, matching the existing flow generator.
+unpadded window independently. Only emitted left context is frozen at flow time 1;
+the current chunk and lookahead receive fresh noise and are denoised, matching
+training and the Torch flow generator. Vocoding has its own bounded buffer of
+finalized output mel, with context inferred from the exported Vocos convolutions.
+For the shipped model, it holds 29 future frames (~310 ms), emits about 331 ms
+of audio after the first 640 ms acoustic chunk, and flushes the held tail at the
+utterance end. Sample offsets describe emitted PCM rather than model windows.
+Small acoustic chunks can yield empty PCM while the vocoder awaits context;
+first-playable-audio metrics exclude those empty chunks.
 
 `config.json` supplies scheduler geometry. `load_format="dummy"` skips HF weight
 discovery for this parameterless adapter; ONNX Runtime loads all learned weights
@@ -307,20 +376,30 @@ disabled because the adapter holds per-request flow state outside the KV cache.
 The velocity network captures separate ONNX CUDA graphs with fixed shapes and
 buffer addresses. Request bookkeeping and flow updates remain outside those graphs.
 
-The queue uses atomic transactions and worker leases. Admission includes both
-queued and running jobs. Deadlines start at submission, including queue time.
+The API submits each job directly to a live worker over a private gRPC Unix
+socket in the shared data directory. Every job enters SGLang immediately; there
+is no SQLite waiting queue, worker polling, or external admission cap. SGLang's
+`max_queued_requests` remains unset (no configured waiting-request limit).
+`MOMOVOICE_MAX_RUNNING` limits active synthesis requests per engine. SQLite
+persists status and audio only: `queued` means waiting inside SGLang, and
+`running` begins when the adapter prepares its prefill. Deadlines start at
+submission, including SGLang queue time. Worker leases cover waiting and running jobs.
 Each attempt has a unique token that fences chunk and result writes. A dead
 worker's jobs become failed after lease expiry; they are not automatically retried
 because partial audio may have been consumed. Clients can explicitly resubmit.
-Cancellation stops further writes and removes a request at the next model step.
+Cancellation stops further writes and sends an abort to SGLang, including for
+requests still waiting for their first prefill. Worker shutdown fails its waiting
+and running attempts. Old queued records without an attempt are marked failed
+when upgrading from the external-queue implementation; clients can resubmit them.
 Completed WAVs are atomically published before success becomes visible. Jobs,
 partial chunks and results expire after the configured retention period.
 
-This queue is designed for **one host**, with API and worker processes sharing
+This job store is designed for **one host**, with API and worker processes sharing
 the same local disk. Use separate worker processes and `CUDA_VISIBLE_DEVICES`
 for multiple GPUs on that host. SQLite WAL should not be placed on a network
-filesystem. A multi-host deployment needs a shared queue/database and object
-storage implementation.
+filesystem. Each worker registers its own socket; new jobs are distributed among
+live workers and remain assigned to the same engine. A multi-host deployment
+needs network worker endpoints, a shared database and object storage.
 
 ## Configuration and access
 
@@ -332,8 +411,7 @@ Use the same values in both:
 | `MOMOVOICE_MODEL_DIR` | `streaming_app/onnx` |
 | `MOMOVOICE_DATA_DIR` | `streaming_app/data` |
 | `MOMOVOICE_VOICES_DIR` | Packaged `voices/` |
-| `MOMOVOICE_MAX_PENDING` | 128 admitted jobs |
-| `MOMOVOICE_MAX_RUNNING` | 8 jobs across workers |
+| `MOMOVOICE_MAX_RUNNING` | 8 active jobs per SGLang engine |
 | `MOMOVOICE_JOB_TIMEOUT` | 300 seconds, including queue time |
 | `MOMOVOICE_LEASE_SECONDS` | 30 seconds |
 | `MOMOVOICE_RETENTION_SECONDS` | 86400 seconds |
@@ -356,7 +434,8 @@ For native gRPC TLS, set both `MOMOVOICE_TLS_CERT` and `MOMOVOICE_TLS_KEY` on th
 API. Set `MOMOVOICE_GRPC_CA` on clients and the gateway to use a secure channel.
 Alternatively terminate TLS at a gRPC-capable ingress.
 
-`GetInfo` exposes queue state counts and cumulative `batching` counters:
+`GetInfo` exposes job state counts, `queue_backend="sglang"`,
+`queue_capacity=null` (no configured waiting limit), and cumulative `batching` counters:
 `batches`, `job_steps`, `multi_job_batches`, and `max_jobs` per compatible velocity batch. Readiness
 depends on fresh worker heartbeats. Worker errors are logged with job IDs; the
 public API returns a concise failure reason.
@@ -370,8 +449,8 @@ python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. \
   streaming_app/proto/synthesis.proto
 ```
 
-Tests exercise actual ONNX sessions with small dynamic graphs, concurrent queue
-admission, persistence, lease expiry, cancellation, idempotency, gRPC authentication
+Tests exercise actual ONNX sessions with small dynamic graphs, uncapped direct
+dispatch, persistence, lease expiry, cancellation, idempotency, gRPC authentication
 and result retrieval, and the browser protocol. Full model parity is checked by
 the exporter when checkpoint weights are supplied. Worker startup and a real
 synthesis job have been verified on an H100 with the CUDA ONNX provider.

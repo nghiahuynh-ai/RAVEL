@@ -212,21 +212,23 @@ python generate_by_metadata.py \
 ```
 
 Each interior window contains `[320 ms frozen context | 640 ms output | 320 ms lookahead]`.
-Only the last 960 ms advance from noise to mel; the prefix stays fixed at flow
-time 1. Attention is bidirectional inside this bounded window. The middle 640 ms
-is emitted, and the lookahead is discarded and generated afresh next time. Only
-the last 320 ms of emitted mel is retained as acoustic context; there is no KV
-cache. `--n-timesteps` (CLI: `--steps`) applies to every window.
+Only the emitted 320 ms of context stays fixed at flow time 1. The entire
+640 ms output and 320 ms lookahead advance from noise to mel. Lookahead is
+provisional: the next window regenerates it with the newly available context,
+matching the training schedule. Attention is bidirectional inside the bounded
+window. Every output frame is emitted once; there is no KV cache.
+`--n-timesteps` (CLI: `--steps`) applies to every window.
 
 The first window has no left context. The last window clips unavailable lookahead
-and emits the remaining frames without adding silence. Durations round to the
-nearest mel frame: at 24 kHz / hop 256, the defaults give exactly 60 output frames and 30
+and emits the remaining generated frames without adding silence. Lookahead may
+exceed the chunk duration. Durations round to the nearest mel frame: at 24 kHz / hop 256,
+the defaults give exactly 60 output frames and 30
 frames on each side (640 ms and 320 ms). Context cannot exceed chunk duration;
 context and lookahead may each be zero.
 
 Train or fine-tune with `model.cfm.mode=cfm_forcing` and
-`model.cfm.train_schedule=streaming` or `mixed`. Streaming training samples the
-same bounded windows, uses clean ground-truth left context, shares a flow time
+`model.cfm.train_schedule=streaming` or `mixed`. Streaming training samples
+bounded windows, uses clean ground-truth left context, shares a flow time
 across the generated suffix, and excludes the prefix from the loss. `mixed`
 chooses streaming batches with `streaming_training_probability` (default 0.5).
 Old serialized `causal` mode names and training probability migrate on load;
@@ -253,12 +255,13 @@ for chunk in decode_stream(mel_chunks, vocos):
 ```
 
 The independent decoder adds `waveforms` (one audio tensor per batch item; empty
-for finished items). Vocos decodes the complete generated window, including both context and lookahead,
-before its waveform is cropped to the emitted interval. Context is never emitted
-twice. Centered iSTFT produces `(total_frames - 1) * hop_length` samples; streaming
+while buffering or after an item finishes). Vocos consumes finalized output mels,
+using a bounded buffer for its convolutional and iSTFT context. Provisional
+model lookahead is revised before it reaches the vocoder. `sample_offset` gives
+the emitted audio position; `mel_sample_offset` gives the acoustic chunk position.
+Centered iSTFT produces `(total_frames - 1) * hop_length` samples; streaming
 applies the one-hop reduction only at the utterance end, preserving that total.
-Zero lookahead uses a replicated boundary frame when necessary to cover an
-interior chunk's last hop. This preserves timing but supplies no real future context.
+The same vocoder buffering works with zero model context/lookahead.
 Both `center` and `same` ISTFT heads are supported, with model/vocoder hop matching
 checked. Each batch item is vocoded at its own valid length, without batch padding.
 
@@ -282,15 +285,19 @@ contains its own scalar `cgl_ms`, which the independent Vocos decoder preserves.
 The bundled eight-layer Vocos backbone has a 27-frame receptive radius, plus the
 iSTFT overlap. About 29 frames (~310 ms at 24 kHz / hop 256) on each side is a
 conservative context budget for decoding an interior interval from identical
-mels. The 320 ms context and lookahead defaults cover this budget.
-Even sufficient vocoder context cannot eliminate differences caused by regenerating
-the discarded mel lookahead. No crossfade is applied automatically.
+mels. The decoder determines this budget from the actual vocoder convolutions.
+It retains about 310 ms of finalized future mel before emitting an interior
+interval. With 640 ms acoustic chunks, the first audio segment is about 331 ms,
+followed by 640 ms segments; the final segment flushes the remainder. Smaller
+acoustic chunks may initially yield empty PCM until enough finalized mel is
+available. The buffer retains at most two context budgets between calls, and
+clips context at utterance endpoints. This gives neighboring decodes the same
+finalized mel overlap. Small numerical differences between window shapes remain.
 
 This is a reasonable bounded-context baseline. Related work such as
 [StreamFlow](https://arxiv.org/abs/2506.23986) also uses local past/future context,
 although its architecture differs. The exact 320/640/320 ms choice needs listening
-tests: discarded lookahead may disagree with its later regeneration, and a short
-prefix may lose prosodic continuity. An interior window evaluates 2 seconds
+tests: a short prefix may lose prosodic continuity. An interior window evaluates 2 seconds
 of frames per emitted second (attention cost is not linear). Measure time to first
 chunk and real-time factor; a 640 ms output chunk does not imply 640 ms
 of wall-clock latency.

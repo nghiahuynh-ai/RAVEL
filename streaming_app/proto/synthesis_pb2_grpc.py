@@ -357,3 +357,121 @@ class SynthesisService:
             timeout,
             metadata,
             _registered_method=True)
+
+
+class InferenceServiceStub:
+    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.SubmitAttempt = channel.unary_unary(
+                '/momovoice.v1.InferenceService/SubmitAttempt',
+                request_serializer=streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.SerializeToString,
+                response_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.Empty.FromString,
+                _registered_method=True)
+        self.CancelAttempt = channel.unary_unary(
+                '/momovoice.v1.InferenceService/CancelAttempt',
+                request_serializer=streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.SerializeToString,
+                response_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.Empty.FromString,
+                _registered_method=True)
+
+
+class InferenceServiceServicer:
+    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """
+
+    def SubmitAttempt(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CancelAttempt(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_InferenceServiceServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'SubmitAttempt': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitAttempt,
+                    request_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.FromString,
+                    response_serializer=streaming__app_dot_proto_dot_synthesis__pb2.Empty.SerializeToString,
+            ),
+            'CancelAttempt': grpc.unary_unary_rpc_method_handler(
+                    servicer.CancelAttempt,
+                    request_deserializer=streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.FromString,
+                    response_serializer=streaming__app_dot_proto_dot_synthesis__pb2.Empty.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'momovoice.v1.InferenceService', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('momovoice.v1.InferenceService', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class InferenceService:
+    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """
+
+    @staticmethod
+    def SubmitAttempt(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/momovoice.v1.InferenceService/SubmitAttempt',
+            streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.SerializeToString,
+            streaming__app_dot_proto_dot_synthesis__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CancelAttempt(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/momovoice.v1.InferenceService/CancelAttempt',
+            streaming__app_dot_proto_dot_synthesis__pb2.AttemptRequest.SerializeToString,
+            streaming__app_dot_proto_dot_synthesis__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)

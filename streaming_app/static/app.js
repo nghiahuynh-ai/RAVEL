@@ -361,11 +361,6 @@ function applyInfo(info) {
   $("speed").value = d.speed;
   sliderIds.forEach((id) => paintSlider($(id)));
   updateWindowViz();
-  if (!info.normalizer_available) {
-    $("normalize").disabled = true;
-    $("normalizeWrap").classList.add("disabled");
-    $("normalizeLabel").textContent = "Text normalization unavailable on this server (needs Java)";
-  }
   buildVoices(info.voices);
 }
 
@@ -392,7 +387,12 @@ function buildSamples() {
 function buildVoices(voices) {
   const box = $("voices");
   box.innerHTML = "";
-  voices.forEach((voice, i) => {
+  const priority = new Map([
+    "calm-woman", "confident-woman", "reliable-man", "whimsical-girl", "wise-scholar",
+  ].map((id, index) => [id, index]));
+  const ordered = [...voices].sort((a, b) =>
+    (priority.get(a.id) ?? priority.size) - (priority.get(b.id) ?? priority.size));
+  ordered.forEach((voice, i) => {
     const card = document.createElement("div");
     card.className = "voice";
     card.tabIndex = 0;
@@ -533,7 +533,6 @@ function startGeneration() {
       steps: Number($("steps").value),
       guidance: Number($("guidance").value),
       speed: Number($("speed").value),
-      normalize: $("normalize").checked,
     }));
   };
   ws.onmessage = (event) => {
@@ -579,8 +578,6 @@ function onChunk(run, h, pcm) {
     mel.setTotal(h.total);
     $("waveEmpty").classList.add("hide");
     $("tTot").textContent = fmt(h.total / h.sample_rate);
-    setStat("sTtfa", `${Math.round(h.elapsed_ms)} ms`);
-    $("play").disabled = false;
   }
   player.append(h.start, pcm);
   wave.add(h.start, h.start + pcm.length);
@@ -595,7 +592,12 @@ function onChunk(run, h, pcm) {
   const speed = audioSec / (h.elapsed_ms / 1000);
   $("sRtf").textContent = `${speed.toFixed(1)}×`;
   $("sRtfSub").textContent = speed >= 1 ? "faster than real time" : "slower than real time";
-  if (first && $("autoplay").checked && !player.playing) player.play(0);
+  if (pcm.length && !run.startedAudio) {
+    run.startedAudio = true;
+    setStat("sTtfa", `${Math.round(h.elapsed_ms)} ms`);
+    $("play").disabled = false;
+    if ($("autoplay").checked && !player.playing) player.play(0);
+  }
 }
 
 function onDone(run, msg) {

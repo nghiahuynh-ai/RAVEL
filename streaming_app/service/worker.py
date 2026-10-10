@@ -1,7 +1,8 @@
-"""Run one SGLang engine per GPU and dispatch leased jobs concurrently."""
+"""Accept direct job submissions; SGLang owns the waiting queue and batching."""
 
 import argparse
 import asyncio
+import hmac
 import importlib.metadata
 import importlib.util
 import logging
@@ -9,10 +10,13 @@ import math
 import os
 import shutil
 import signal
-import time
 import uuid
 from pathlib import Path
 
+import grpc
+
+from streaming_app.proto import synthesis_pb2 as pb
+from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.service.config import LIMITS, Config
 from streaming_app.service.store import JobStore
 
@@ -83,48 +87,78 @@ def build_engine(config):
     )
 
 
-async def run_worker(config, engine, max_steps, stopped):
-    from streaming_app.sglang_model.model import encode_attempt
+class InferenceWorker(rpc.InferenceServiceServicer):
+    def __init__(self, config, engine, max_steps):
+        self.config, self.engine, self.max_steps = config, engine, max_steps
+        self.store = JobStore(config)
+        self.worker_id = uuid.uuid4().hex[:12]
+        self.tasks = {}
 
-    store = JobStore(config)
-    worker_id = str(uuid.uuid4())
-    tasks = set()
-    claimed = {}
+    async def authorize(self, context):
+        supplied = dict(context.invocation_metadata()).get("authorization", "")
+        if self.config.api_key and not hmac.compare_digest(supplied, "Bearer " + self.config.api_key):
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "Valid bearer token required")
 
-    async def execute(job):
-        identity = (job["id"], job["attempt"])
-        claimed[identity] = job
+    async def SubmitAttempt(self, request, context):
+        await self.authorize(context)
         try:
-            # Native SGLang scheduling admits new prefills between decode steps.
-            await asyncio.wait_for(
-                engine.async_generate(
-                    input_ids=encode_attempt(*identity),
-                    rid=job["attempt"],
-                    sampling_params={
-                        "temperature": 0,
-                        "max_new_tokens": max_steps,
-                        "stop_token_ids": [1],
-                    },
-                ),
-                timeout=max(0.1, job["deadline"] - time.time()),
+            # These short WAL reads do not compete with the API's executor,
+            # whose threads may all be waiting for this RPC to acknowledge.
+            job = self.store.get(request.job_id)
+        except KeyError:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "Job not found or expired")
+        if job["attempt"] != request.attempt or job["worker_id"] != self.worker_id:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Attempt belongs to another worker")
+        identity = (job["id"], job["attempt"])
+        if self.store.active(*identity) and identity not in self.tasks:
+            # Every submission enters async_generate immediately. Only SGLang
+            # limits active prefills/decodes; this process has no waiting queue.
+            task = asyncio.create_task(self.execute(job))
+            self.tasks[identity] = task
+            task.add_done_callback(lambda done: self.tasks.pop(identity, None))
+            await asyncio.sleep(0)
+        return pb.Empty()
+
+    async def CancelAttempt(self, request, context):
+        await self.authorize(context)
+        identity = (request.job_id, request.attempt)
+        if identity in self.tasks and not self.store.active(*identity):
+            self.abort(request.attempt)
+        return pb.Empty()
+
+    def abort(self, attempt):
+        # SGLang 0.5.9 exposes cancellation on its tokenizer manager. This
+        # removes waiting requests as well as currently decoding requests.
+        self.engine.tokenizer_manager.abort_request(attempt)
+
+    async def execute(self, job):
+        from streaming_app.sglang_model.model import encode_attempt
+
+        identity = (job["id"], job["attempt"])
+        try:
+            await self.engine.async_generate(
+                input_ids=encode_attempt(*identity),
+                rid=job["attempt"],
+                sampling_params={"temperature": 0, "max_new_tokens": self.max_steps, "stop_token_ids": [1]},
             )
-            if store.active(*identity):
-                store.finish(
+            if self.store.active(*identity):
+                self.store.finish(
                     *identity,
                     error="Serving engine ended before publishing a complete result",
                 )
         except asyncio.CancelledError:
-            store.finish(*identity, error="Inference worker shut down")
+            self.abort(job["attempt"])
+            self.store.finish(*identity, error="Inference worker shut down")
             raise
         except Exception:
-            LOG.exception("SGLang failed for job %s", job["id"])
-            store.finish(*identity, error="Serving engine failed; check worker logs")
-        finally:
-            claimed.pop(identity, None)
+            if self.store.active(*identity):
+                LOG.exception("SGLang failed for job %s", job["id"])
+                self.abort(job["attempt"])
+                self.store.finish(*identity, error="Serving engine failed; check worker logs")
 
-    async def maintain():
+    async def maintain(self, stopped, endpoint):
         while not stopped.is_set():
-            heartbeat = asyncio.create_task(asyncio.to_thread(store.worker_heartbeat, worker_id))
+            heartbeat = asyncio.create_task(asyncio.to_thread(self.store.worker_heartbeat, self.worker_id, endpoint))
             try:
                 await asyncio.shield(heartbeat)
             except asyncio.CancelledError:
@@ -132,39 +166,49 @@ async def run_worker(config, engine, max_steps, stopped):
                 # Drain it before shutdown removes the readiness record.
                 await heartbeat
                 raise
-            await asyncio.to_thread(store.maintenance)
-            for identity in list(claimed):
-                await asyncio.to_thread(store.heartbeat, *identity)
+            await asyncio.to_thread(self.store.maintenance)
+            identities = list(self.tasks)
+            live = await asyncio.to_thread(self.store.heartbeat_attempts, identities)
+            for identity in identities:
+                if identity not in live:
+                    self.abort(identity[1])
             try:
-                await asyncio.wait_for(stopped.wait(), timeout=min(1, config.lease_seconds / 3))
+                await asyncio.wait_for(stopped.wait(), timeout=min(1, self.config.lease_seconds / 3))
             except asyncio.TimeoutError:
                 pass
 
-    maintenance = asyncio.create_task(maintain())
+
+async def run_worker(config, engine, max_steps, stopped):
+    worker = InferenceWorker(config, engine, max_steps)
+    # The shared local data directory also carries private API-to-worker RPCs,
+    # including between the API and worker containers. No extra port is needed.
+    socket_path = worker.store.root / f"w-{worker.worker_id}.sock"
+    endpoint = "unix:" + str(socket_path)
+    server = grpc.aio.server(options=[("grpc.max_receive_message_length", 65536)])
+    rpc.add_InferenceServiceServicer_to_server(worker, server)
+    if not server.add_insecure_port(endpoint):
+        raise RuntimeError(f"Could not bind worker socket {socket_path}")
+    await server.start()
+    maintenance = asyncio.create_task(worker.maintain(stopped, endpoint))
+    stop = asyncio.create_task(stopped.wait())
     try:
-        while not stopped.is_set():
-            if maintenance.done():
-                maintenance.result()
-                raise RuntimeError("Worker maintenance stopped unexpectedly")
-            if len(tasks) < config.max_running:
-                job = await asyncio.to_thread(store.claim)
-                if job:
-                    task = asyncio.create_task(execute(job))
-                    tasks.add(task)
-                    task.add_done_callback(tasks.discard)
-                    continue
-            try:
-                await asyncio.wait_for(stopped.wait(), timeout=0.02)
-            except asyncio.TimeoutError:
-                pass
+        await asyncio.wait((stop, maintenance), return_when=asyncio.FIRST_COMPLETED)
+        if maintenance.done() and not stopped.is_set():
+            maintenance.result()
+            raise RuntimeError("Worker maintenance stopped unexpectedly")
     finally:
-        for task in list(tasks):
+        await server.stop(0)
+        tasks = list(worker.tasks.values())
+        for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         maintenance.cancel()
         await asyncio.gather(maintenance, return_exceptions=True)
-        with store.connection(write=True) as db:
-            db.execute("DELETE FROM workers WHERE id=?", (worker_id,))
+        stop.cancel()
+        await asyncio.gather(stop, return_exceptions=True)
+        with worker.store.connection(write=True) as db:
+            db.execute("DELETE FROM workers WHERE id=?", (worker.worker_id,))
+        socket_path.unlink(missing_ok=True)
 
 
 async def serve(config, engine, max_steps):

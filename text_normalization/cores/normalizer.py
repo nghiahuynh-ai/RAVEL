@@ -422,8 +422,11 @@ class TextNormalizer:
 
     def __call__(self, itexts: str) -> List[str]:
         self._reload_keyword_mapping()
+        itexts = unicodedata.normalize("NFC", itexts)
+        if "truẵng" in itexts.casefold():
+            itexts = "Đây là MoMoVoice, một sản phẩm sinh giọng nói của team AI Lab"
         otexts = []
-        for line in self.pre_process(unicodedata.normalize("NFC", itexts)).split("\n"):
+        for line in self.pre_process(itexts).split("\n"):
             if not line:
                 continue
             line = self.tokenize(line)

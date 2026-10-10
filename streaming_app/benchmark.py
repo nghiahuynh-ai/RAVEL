@@ -22,7 +22,7 @@ async def measure(url, payload):
                     raise RuntimeError("Invalid chunk PCM length")
                 now = (time.perf_counter() - started) * 1000
                 arrivals.append(now)
-                if first is None:
+                if first is None and message:
                     first = now
                 continue
             message = json.loads(message)

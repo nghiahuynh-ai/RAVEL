@@ -91,7 +91,7 @@ logs-once:
 	"$${PYTHON}" -m streaming_app.manage logs
 
 test-services:
-	"$${PYTHON}" -m pytest tests/test_streaming_service.py tests/test_streaming_worker.py tests/test_streaming_manage.py tests/test_streaming_optimization.py -o addopts='' -q
+	"$${PYTHON}" -m pytest tests/test_streaming_service.py tests/test_streaming_dispatch.py tests/test_streaming_worker.py tests/test_streaming_manage.py tests/test_streaming_optimization.py -o addopts='' -q
 
 smoke:
 	"$${PYTHON}" -m streaming_app.client --target "127.0.0.1:$${GRPC_PORT}" --text 'Xin chào!' --output "$${RUN_DIR}/smoke"

@@ -1,20 +1,66 @@
 """Business operations used by the gRPC API."""
 
 import json
+import logging
+import time
 
+import grpc
+
+from streaming_app.proto import synthesis_pb2 as pb
+from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.service.config import LIMITS, validate_request
-from streaming_app.service.store import JobStore
+from streaming_app.service.store import JobStore, WorkerUnavailable
 
 
 class Service:
-    def __init__(self, config):
+    def __init__(self, config, *, dispatch=None):
         self.config = config
         self.store = JobStore(config)
         self.manifest = config.manifest()
         self.voices = config.voices()
+        self.dispatch = dispatch or self.dispatch_attempt
 
     def submit(self, payload, key=None):
-        return self.store.submit(validate_request(payload, self.config, self.manifest, self.voices), key)
+        job = self.store.submit(validate_request(payload, self.config, self.manifest, self.voices), key)
+        if job["state"] == "queued":
+            try:
+                self.dispatch(job)
+            except WorkerUnavailable:
+                self.store.finish(job["id"], job["attempt"], error="Inference worker is unavailable; resubmit this job")
+                raise
+        return self.store.get(job["id"])
+
+    def dispatch_attempt(self, job):
+        endpoint = self.store.worker_endpoint(job["id"], job["attempt"], assign=True)
+        try:
+            with grpc.insecure_channel(endpoint) as channel:
+                rpc.InferenceServiceStub(channel).SubmitAttempt(
+                    pb.AttemptRequest(job_id=job["id"], attempt=job["attempt"]),
+                    metadata=self.worker_metadata(),
+                    timeout=max(0.1, min(10, job["deadline"] - time.time())),
+                )
+        except grpc.RpcError as error:
+            raise WorkerUnavailable("Inference worker is unavailable; retry later") from error
+
+    def worker_metadata(self):
+        return (("authorization", "Bearer " + self.config.api_key),) if self.config.api_key else ()
+
+    def cancel(self, job_id):
+        job = self.store.cancel(job_id)
+        if job["state"] == "cancelled" and job["worker_id"]:
+            try:
+                endpoint = self.store.worker_endpoint(job["id"], job["attempt"])
+                with grpc.insecure_channel(endpoint) as channel:
+                    rpc.InferenceServiceStub(channel).CancelAttempt(
+                        pb.AttemptRequest(job_id=job["id"], attempt=job["attempt"]),
+                        metadata=self.worker_metadata(),
+                        timeout=2,
+                    )
+            except (WorkerUnavailable, grpc.RpcError):
+                # The durable cancellation already fences any further writes;
+                # the worker's maintenance loop also aborts terminal attempts.
+                logging.getLogger(__name__).debug("Worker unavailable during cancellation of %s", job_id)
+        return job
 
     def info(self):
         health = self.store.health()
@@ -36,7 +82,8 @@ class Service:
             "ready": health["ready"],
             "voices": self.voices,
             "queue": health["jobs"],
-            "queue_capacity": self.config.max_pending,
+            "queue_capacity": None,
+            "queue_backend": "sglang",
             "serving": "sglang",
             "model_format": "onnx",
             "batching": health["batching"],

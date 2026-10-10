@@ -17,6 +17,8 @@ from functools import lru_cache
 
 import numpy as np
 
+from momovoice.streaming_audio import StreamingAudioBuffer, onnx_vocoder_context
+
 
 @lru_cache(maxsize=128)
 def phonemize(text):
@@ -65,6 +67,8 @@ class State:
     emitted: int = 0
     index: int = 0
     prefix: object = None
+    audio_buffer: object = None
+    frozen_frames: int = 0
     x: object = None
     window_started: float = 0
 
@@ -123,6 +127,9 @@ class OnnxRuntime:
         }
         if self.cuda:
             self.sessions.update(self.cuda.sessions)
+        self.vocoder_context_frames = onnx_vocoder_context(
+            config.model_dir / "vocoder.onnx", self.manifest["n_fft"], self.manifest["hop_length"]
+        )
         for name, session in self.sessions.items():
             if provider not in session.get_providers():
                 raise RuntimeError(f"{name} failed to initialize required provider {provider}")
@@ -171,8 +178,8 @@ class OnnxRuntime:
             return self._prepare(job_id, attempt)
 
     def _prepare(self, job_id, attempt):
-        job = self.store.get(job_id)
-        if not self.store.active(job_id, attempt):
+        job = self.store.start(job_id, attempt)
+        if job is None:
             return None
         started = time.perf_counter()
         request = job["request"]
@@ -217,6 +224,9 @@ class OnnxRuntime:
         state.prefix = np.empty((self.manifest["n_feats"], 0), np.float32)
         if self.cuda:
             state.prefix = self.cuda.tensor(state.prefix)
+        state.audio_buffer = StreamingAudioBuffer(
+            self.vocoder_context_frames, self.manifest["hop_length"], self.manifest["vocoder_padding"]
+        )
         self.new_window(state)
         return state
 
@@ -238,6 +248,7 @@ class OnnxRuntime:
             if self.cuda
             else np.concatenate((state.prefix, noise), axis=-1)
         )
+        state.frozen_frames = state.prefix.shape[-1]
         state.step_index = 0
         state.window_started = time.perf_counter()
 
@@ -275,7 +286,7 @@ class OnnxRuntime:
                     t, dt = self.sampling_time(state)
                     local_time = np.full(width, t, dtype=np.float32)
                     prefix = state.prefix.shape[-1]
-                    local_time[:prefix] = 1
+                    local_time[: state.frozen_frames] = 1
                     left = state.start - prefix
                     for coefficient, cond, speaker, style in state.branches:
                         xs.append(state.x)
@@ -302,8 +313,8 @@ class OnnxRuntime:
                 for velocity, (state, coefficient, dt) in zip(velocities, rows):
                     summed[state.job_id] += coefficient * velocity
                 for state in group:
-                    prefix = state.prefix.shape[-1]
-                    state.x[:, prefix:] += float(self.sampling_time(state)[1]) * summed[state.job_id][:, prefix:]
+                    frozen = state.frozen_frames
+                    state.x[:, frozen:] += float(self.sampling_time(state)[1]) * summed[state.job_id][:, frozen:]
                     state.step_index += 1
                     if state.step_index == state.request["steps"] and self.complete_window(state):
                         finished.add(state.job_id)
@@ -336,18 +347,10 @@ class OnnxRuntime:
         prefix = state.prefix.shape[-1]
         final = state.start + count == state.frames
         center = self.manifest["vocoder_padding"] == "center"
-        samples = max(0, count - int(final and center)) * self.manifest["hop_length"]
-        mel = state.x
-        stop = prefix * self.manifest["hop_length"] + samples
-        if stop > (mel.shape[-1] - int(center)) * self.manifest["hop_length"]:
-            mel = (
-                self.cuda.torch.cat((mel, mel[:, -1:]), dim=-1)
-                if self.cuda
-                else np.pad(mel, ((0, 0), (0, 1)), mode="edge")
-            )
-        if samples:
+
+        def decode_finalized(mel):
             real, imag = self.run("vocoder", {"mel": mel[None]})
-            pcm = (
+            return (
                 self.cuda.istft(real[0], imag[0], self.manifest["vocoder_padding"])
                 if self.cuda
                 else istft(
@@ -357,11 +360,12 @@ class OnnxRuntime:
                     self.manifest["hop_length"],
                     self.manifest["vocoder_padding"],
                 )
-            )[prefix * self.manifest["hop_length"] : stop]
-            if self.cuda:
-                pcm = pcm.cpu().numpy()
-        else:
-            pcm = np.empty(0, np.float32)
+            )
+
+        pcm = state.audio_buffer.push(state.x[:, prefix : prefix + count], decode_finalized, final=final)
+        if self.cuda:
+            pcm = pcm.cpu().numpy()
+        samples = len(pcm)
         finite_mel = bool(self.cuda.torch.isfinite(state.x).all()) if self.cuda else np.isfinite(state.x).all()
         if len(pcm) != samples or not np.isfinite(pcm).all() or not finite_mel:
             raise ValueError(
@@ -420,8 +424,8 @@ class OnnxRuntime:
             return True
         output = state.x[:, prefix : prefix + count]
         context = self.frame_count(state, "context")
-        prefix = output[:, -context:] if context else output[:, :0]
-        state.prefix = prefix.clone() if self.cuda else prefix.copy()
+        context_mel = output[:, -context:] if context else output[:, :0]
+        state.prefix = context_mel.clone() if self.cuda else context_mel.copy()
         state.start += count
         self.new_window(state)
         return False

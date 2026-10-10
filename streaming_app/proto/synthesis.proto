@@ -16,6 +16,13 @@ service SynthesisService {
 }
 
 message Empty {}
+// Private API-to-worker handoff. The worker submits immediately to SGLang.
+service InferenceService {
+  rpc SubmitAttempt(AttemptRequest) returns (Empty);
+  rpc CancelAttempt(AttemptRequest) returns (Empty);
+}
+message AttemptRequest { string job_id = 1; string attempt = 2; }
+
 message SubmitJobRequest {
   string text = 1;
   string voice = 2;

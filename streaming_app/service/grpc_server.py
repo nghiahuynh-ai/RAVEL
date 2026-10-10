@@ -1,4 +1,4 @@
-"""Async gRPC transport, health/reflection, authentication and queue maintenance."""
+"""Async gRPC transport, health/reflection, authentication and job maintenance."""
 
 import argparse
 import asyncio
@@ -16,7 +16,7 @@ from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.service.api import Service, public_job
 from streaming_app.service.config import Config
-from streaming_app.service.store import TERMINAL, Conflict, QueueFull
+from streaming_app.service.store import TERMINAL, Conflict, WorkerUnavailable
 
 LOG = logging.getLogger(__name__)
 SERVICE_NAME = "momovoice.v1.SynthesisService"
@@ -40,8 +40,8 @@ class SynthesisService(rpc.SynthesisServiceServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, "Job not found or expired")
         except (ValueError, TypeError) as error:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
-        except QueueFull as error:
-            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(error))
+        except WorkerUnavailable as error:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
         except Conflict as error:
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, str(error))
         except Exception:
@@ -57,7 +57,7 @@ class SynthesisService(rpc.SynthesisServiceServicer):
         return pb.Job(**public_job(await self.call(context, self.service.store.get, request.job_id)))
 
     async def CancelJob(self, request, context):
-        return pb.Job(**public_job(await self.call(context, self.service.store.cancel, request.job_id)))
+        return pb.Job(**public_job(await self.call(context, self.service.cancel, request.job_id)))
 
     async def GetResult(self, request, context):
         job = await self.call(context, self.service.store.get, request.job_id)

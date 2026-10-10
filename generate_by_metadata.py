@@ -2,6 +2,7 @@
 import argparse
 import datetime as dt
 import gc
+import math
 import re
 import sys
 import time
@@ -13,9 +14,6 @@ import soundfile as sf
 import torch
 from tqdm.auto import tqdm
 
-# MoMoVoice imports
-from scripts.eval_filelist import build_output_names, metadata_dataset_name
-from scripts.vector_extraction import autocast_for
 from momovoice.cli import (
     add_sampling_arguments,
     add_streaming_arguments,
@@ -25,12 +23,20 @@ from momovoice.cli import (
     load_style_vector,
 )
 from momovoice.models.momovoice import MoMoVoice
+from momovoice.streaming_audio import StreamingAudioBuffer
 from momovoice.text import sequence_to_text, text_to_sequence
+from momovoice.utils.generation_metrics import (
+    report_cgl,
+    report_ttfc,
+    synchronize_device,
+)
 from momovoice.utils.utils import intersperse
-from momovoice.utils.generation_metrics import report_cgl, report_ttfc, synchronize_device
 from momovoice.vocos import DEFAULT_VOCOS_CONFIG, decode, load_vocos
-from momovoice.vocos.streaming import decode_window
+from momovoice.vocos.streaming import vocoder_context_frames
 
+# MoMoVoice imports
+from scripts.eval_filelist import build_output_names, metadata_dataset_name
+from scripts.vector_extraction import autocast_for
 
 DEFAULT_TEXTS_VI = [
     "ngày mười ba tháng tám , phó chủ tịch nước đặng thị ngọc thịnh đã có buổi làm việc với lãnh đạo tỉnh thanh hóa về tình hình phát triển kinh tế xã hội sáu tháng đầu năm và công tác khắc phục thiệt hại do bão số ba gây ra . ",
@@ -125,8 +131,7 @@ def build_argument_parser(
     *,
     description: str = "MoMoVoice synthesis script with configurable checkpoints and output directory.",
     text_file_help: str = (
-        "Path to a text file. Lines may be text, source_path|text, or "
-        "audio_path|speaker.npy|style.npy|text."
+        "Path to a text file. Lines may be text, source_path|text, or " "audio_path|speaker.npy|style.npy|text."
     ),
 ) -> argparse.ArgumentParser:
     """Build the shared command-line parser used by generation entry points."""
@@ -135,7 +140,11 @@ def build_argument_parser(
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--momovoice-checkpoint", required=True, help="Path to MoMoVoice .ckpt file.")
-    parser.add_argument("--vocos-checkpoint", default="/home/user/workspace/vocos/pytorch_model.bin", help="Path to local Vocos weights.")
+    parser.add_argument(
+        "--vocos-checkpoint",
+        default="/home/user/workspace/vocos/pytorch_model.bin",
+        help="Path to local Vocos weights.",
+    )
     parser.add_argument("--vocos-config", default=DEFAULT_VOCOS_CONFIG, help="Path to local Vocos configuration.")
     parser.add_argument(
         "--output-dir",
@@ -206,7 +215,9 @@ def build_argument_parser(
         default=None,
         help=text_file_help,
     )
-    parser.add_argument("--text-normalize", action="store_true", help="Apply Vietnamese text normalization (off by default).")
+    parser.add_argument(
+        "--text-normalize", action="store_true", help="Apply Vietnamese text normalization (off by default)."
+    )
     parser.add_argument("--text", action="append", dest="texts", default=None, help="Text to synthesize (repeatable).")
     parser.add_argument("--max-texts", type=int, default=None, help="Limit number of texts processed.")
     parser.add_argument(
@@ -258,7 +269,7 @@ def parse_args():
         parser.error("--batch-size must be at least 1.")
 
     args.sample_rate = 24000
-    
+
     return args
 
 
@@ -350,7 +361,10 @@ def load_momovoice_model(checkpoint_path: str, device: str, vocoder: str, sample
         sample_rate=sample_rate,
     )
     model.eval()
-    count_params = lambda x: f"{sum(p.numel() for p in x.parameters()):,}"
+
+    def count_params(module):
+        return f"{sum(p.numel() for p in module.parameters()):,}"
+
     print(f"MoMoVoice model loaded. Parameter count: {count_params(model)}")
     return model
 
@@ -434,25 +448,15 @@ def synthesise(
 
 @torch.inference_mode()
 def first_chunk_vocode_ms(mel, model, vocoder, device):
-    """Time vocoding the first streaming window of ``mel``, as a streaming server would.
-
-    Mirrors ``decode_stream`` for window 0: no left context, the emitted chunk
-    plus its lookahead, cropped to the chunk.
-    """
+    """Time the first playable decode from finalized mel, matching decode_stream."""
     generator = model.generator
     length = mel.shape[-1]
-    output_frames = min(generator.streaming_chunk_size, length)
-    window = mel[None, :, : min(length, output_frames + generator.streaming_lookahead_size)]
+    context = vocoder_context_frames(vocoder, model.hop_length)
+    ready_frames = min(length, (context // generator.streaming_chunk_size + 1) * generator.streaming_chunk_size)
+    buffer = StreamingAudioBuffer(context, model.hop_length, vocoder.head.istft.padding)
     synchronize_device(device)
     started = time.perf_counter()
-    decode_window(
-        window,
-        vocoder,
-        prefix_frames=0,
-        output_frames=output_frames,
-        final=output_frames == length,
-        hop_length=model.hop_length,
-    )
+    buffer.push(mel[:, :ready_frames], lambda window: vocoder.decode(window[None])[0], final=ready_frames == length)
     synchronize_device(device)
     return (time.perf_counter() - started) * 1000
 
@@ -597,9 +601,15 @@ def synthesise_batch(
         ttfc = {}
         if "ttfc_ms" in output:
             # Batched windows finish together; the first item's chunk is the first audio out.
+            ready_windows = min(
+                math.ceil(mels[0].shape[-1] / model.generator.streaming_chunk_size),
+                vocoder_context_frames(vocoder, model.hop_length) // model.generator.streaming_chunk_size + 1,
+            )
             ttfc = {
                 "ttfc_ms": output["ttfc_ms"],
-                "ttfc_w_ms": output["ttfc_ms"] + first_chunk_vocode_ms(mels[0], model, vocoder, target_device),
+                "ttfc_w_ms": output["ttfc_ms"]
+                + sum(output.get("cgl_ms", [])[1:ready_windows])
+                + first_chunk_vocode_ms(mels[0], model, vocoder, target_device),
             }
         # Vocode one item at a time even though the generator ran as a batch: Vocos'
         # ConvNeXt stack takes no padding mask, so a padded batch bleeds the fill
@@ -745,8 +755,13 @@ def synthesise_with_recovery(
 
     try:
         outputs = synthesise_batch(
-            texts, model, vocoder, device,
-            speaker_vectors=speaker_vectors, style_vectors=style_vectors, **synth_kwargs,
+            texts,
+            model,
+            vocoder,
+            device,
+            speaker_vectors=speaker_vectors,
+            style_vectors=style_vectors,
+            **synth_kwargs,
         )
     except RuntimeError as error:
         if not is_cuda_oom(error):
@@ -766,15 +781,19 @@ def synthesise_with_recovery(
                 stats=stats,
                 synth_kwargs=synth_kwargs,
             )
-            return (
-                synthesise_with_recovery(batch[:middle], model, vocoder, device, **retry_kwargs)
-                + synthesise_with_recovery(batch[middle:], model, vocoder, device, **retry_kwargs)
-            )
+            return synthesise_with_recovery(
+                batch[:middle], model, vocoder, device, **retry_kwargs
+            ) + synthesise_with_recovery(batch[middle:], model, vocoder, device, **retry_kwargs)
         wait_for_free_memory(device, memory_estimator.estimate(padded_chars), max_oom_wait_seconds)
         try:
             outputs = synthesise_batch(
-                texts, model, vocoder, device,
-                speaker_vectors=speaker_vectors, style_vectors=style_vectors, **synth_kwargs,
+                texts,
+                model,
+                vocoder,
+                device,
+                speaker_vectors=speaker_vectors,
+                style_vectors=style_vectors,
+                **synth_kwargs,
             )
             stats["gpu_retries"] += 1
         except RuntimeError as retry_error:
