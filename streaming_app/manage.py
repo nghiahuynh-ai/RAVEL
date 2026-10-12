@@ -115,7 +115,7 @@ class Deployment:
         )
         missing = [name for name in required if not (self.config.model_dir / name).is_file()]
         if missing:
-            raise RuntimeError(f"Incomplete ONNX bundle: {', '.join(missing)}. Run make export first.")
+            raise RuntimeError(f"Incomplete ONNX bundle: {', '.join(missing)}. Export one from main first.")
         manifest = self.config.manifest()
         for voice in self.config.voices():
             for kind in ("spks", "styles"):

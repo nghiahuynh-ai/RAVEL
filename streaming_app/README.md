@@ -74,17 +74,9 @@ changes to a running managed stack require `make restart`.
 For a fresh machine, create a separate Python 3.12 environment and run
 `make setup` to install the system libraries and pinned serving dependencies.
 The default interpreter is `.venv-serving/bin/python` when that environment
-exists, otherwise `python` from the active environment. Model export can use
-the training environment independently:
-
-```bash
-make export EXPORT_PYTHON=/path/to/training/bin/python \
-  CHECKPOINT=/path/to/model.ckpt VOCOS_CHECKPOINT=/path/to/pytorch_model.bin
-make deploy
-```
-
-The exporter requires a new output directory. To re-export, select a new
-`MOMOVOICE_MODEL_DIR` for both export and deployment. `make check` checks the
+exists, otherwise `python` from the active environment. This branch only serves
+exported bundles; export them from `main` (see below) and point
+`MOMOVOICE_MODEL_DIR` at the result. `make check` checks the
 environment and model files without starting services. `make install-test test-services`
 installs test tools and runs the service, worker and deployment tests.
 
@@ -216,9 +208,11 @@ overrides apply. Compose selects one GPU and waits for gateway readiness;
 containers use `restart: unless-stopped`. Local background processes require
 `make deploy` again after a host reboot.
 
-First export the model **in the existing training environment**:
+First export the model from the `main` branch **in the training environment**;
+the exporter needs the training code, so it is not part of this branch:
 
 ```bash
+git checkout main
 pip install -r streaming_app/requirements-export.txt
 python -m streaming_app.export_onnx \
   --checkpoint /path/to/step_1059999.ckpt \
@@ -452,7 +446,7 @@ python -m grpc_tools.protoc -I . --python_out=. --grpc_python_out=. \
 Tests exercise actual ONNX sessions with small dynamic graphs, uncapped direct
 dispatch, persistence, lease expiry, cancellation, idempotency, gRPC authentication
 and result retrieval, and the browser protocol. Full model parity is checked by
-the exporter when checkpoint weights are supplied. Worker startup and a real
+the exporter on `main` when checkpoint weights are supplied. Worker startup and a real
 synthesis job have been verified on an H100 with the CUDA ONNX provider.
 Validate concurrent jobs on the target GPU with the client smoke test above.
 Docker deployment also requires a running Docker daemon and NVIDIA Container
