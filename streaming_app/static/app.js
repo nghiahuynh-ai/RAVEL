@@ -362,6 +362,8 @@ function applyInfo(info) {
   sliderIds.forEach((id) => paintSlider($(id)));
   updateWindowViz();
   buildVoices(info.voices);
+  // batch.js may still be loading; it applies state.info itself when it starts.
+  if (typeof batchApplyInfo === "function") batchApplyInfo(info);
 }
 
 function updateCount() {
@@ -384,15 +386,18 @@ function buildSamples() {
   }
 }
 
-function buildVoices(voices) {
-  const box = $("voices");
-  box.innerHTML = "";
+function orderVoices(voices) {
   const priority = new Map([
     "calm-woman", "confident-woman", "reliable-man", "whimsical-girl", "wise-scholar",
   ].map((id, index) => [id, index]));
-  const ordered = [...voices].sort((a, b) =>
+  return [...voices].sort((a, b) =>
     (priority.get(a.id) ?? priority.size) - (priority.get(b.id) ?? priority.size));
-  ordered.forEach((voice, i) => {
+}
+
+function buildVoices(voices) {
+  const box = $("voices");
+  box.innerHTML = "";
+  orderVoices(voices).forEach((voice, i) => {
     const card = document.createElement("div");
     card.className = "voice";
     card.tabIndex = 0;
@@ -432,7 +437,7 @@ function togglePreview(voice, btn) {
   const same = previewAudio.dataset.voice === voice.id && !previewAudio.paused;
   stopPreview();
   if (same) return;
-  if (player.playing) togglePlay();
+  claimAudio("preview");
   previewAudio.src = `voices/${voice.id}.flac`;
   previewAudio.dataset.voice = voice.id;
   previewAudio.play();
@@ -596,7 +601,7 @@ function onChunk(run, h, pcm) {
     run.startedAudio = true;
     setStat("sTtfa", `${Math.round(h.elapsed_ms)} ms`);
     $("play").disabled = false;
-    if ($("autoplay").checked && !player.playing) player.play(0);
+    if ($("autoplay").checked && !player.playing) { claimAudio("main"); player.play(0); }
   }
 }
 
@@ -685,10 +690,19 @@ function showError(message) {
 function hideError() { $("error").hidden = true; }
 
 /* ---------------- player controls ---------------- */
+// One audible source at a time: the main stream, a voice preview or a batching lane.
+function claimAudio(owner) {
+  window.dispatchEvent(new CustomEvent("momo:audio", { detail: owner }));
+}
+window.addEventListener("momo:audio", (e) => {
+  if (e.detail !== "main" && player.playing) player.pause();
+  if (e.detail !== "preview") stopPreview();
+});
+
 function togglePlay() {
   if (!player.buffered) return;
   if (player.playing) player.pause();
-  else { stopPreview(); player.play(); }
+  else { claimAudio("main"); player.play(); }
 }
 
 function bindPlayer() {

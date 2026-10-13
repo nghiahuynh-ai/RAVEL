@@ -7,7 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="static/style.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23ff1f4b'/%3E%3Cpath d='M9 13v6M13 10v12M17 8v16M21 11v10M25 14v4' stroke='white' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="static/style.css?v=6" />
 </head>
 <body>
   <div class="backdrop" aria-hidden="true">
@@ -25,9 +26,14 @@
         <div class="brand-sub">Streaming text-to-speech</div>
       </div>
     </div>
-    <div class="model-pill" id="modelPill">
-      <span class="dot"></span><span id="modelText">Connecting…</span>
-    </div>
+    <nav class="topnav">
+      <a class="nav-link" href="#batching">
+        <svg viewBox="0 0 24 24" class="ico"><path d="M4 7h10M4 12h16M4 17h7" /></svg>Continuous batching
+      </a>
+      <div class="model-pill" id="modelPill">
+        <span class="dot"></span><span id="modelText">Connecting…</span>
+      </div>
+    </nav>
   </header>
 
   <main class="layout">
@@ -161,8 +167,131 @@
     </section>
   </main>
 
+  <section class="batch" id="batching" aria-labelledby="batchTitle">
+    <div class="section-head">
+      <div class="kicker"><span class="kicker-dot"></span>Live demo · continuous batching</div>
+      <h2 id="batchTitle">One GPU, many listeners, <span class="grad">all served at once.</span></h2>
+      <p>Send several requests together and watch them stream side by side. The engine runs every active request in the same GPU step, lets new requests join at any moment and releases finished ones immediately. Then run the same requests without batching to see the difference.</p>
+    </div>
+
+    <ol class="guide" id="bGuide">
+      <li data-step="1"><span class="guide-num">1</span><div><b>Choose the listeners</b><span>How many people ask at the same moment</span></div></li>
+      <li data-step="2"><span class="guide-num">2</span><div><b>Run with batching</b><span>Every row streams at the same time</span></div></li>
+      <li data-step="3"><span class="guide-num">3</span><div><b>Run without batching</b><span>Rows wait in line; compare in Results</span></div></li>
+    </ol>
+
+    <div class="card batch-card">
+      <div class="batch-toolbar">
+        <div class="field">
+          <span class="field-label">Listeners</span>
+          <div class="segctl" id="bCount" role="group" aria-label="Number of listeners"></div>
+        </div>
+        <div class="field">
+          <span class="field-label">They arrive</span>
+          <div class="segctl" id="bArrival" role="group" aria-label="Arrival pattern">
+            <button type="button" data-value="burst">All together</button>
+            <button type="button" data-value="stagger">One every 0.2 s</button>
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <div class="run-buttons">
+          <button class="btn-ghost" id="bBaseline" type="button">
+            <svg viewBox="0 0 24 24" class="ico" id="bBaselineIcon"><path d="M4 7h16M4 12h10M4 17h6" /></svg>
+            <span id="bBaselineLabel">Run without batching</span>
+          </button>
+          <button class="btn-generate btn-launch" id="bLaunch" type="button">
+            <span class="btn-shine"></span>
+            <svg viewBox="0 0 24 24" class="ico fill" id="bLaunchIcon"><path d="M8 5.5v13l11-6.5z" /></svg>
+            <span id="bLaunchLabel">Run with batching</span>
+          </button>
+        </div>
+      </div>
+      <p class="batch-note" id="bNote">Each request uses the settings from the top of the page.</p>
+
+      <div class="batch-kpis">
+        <div class="kpi kpi-hero">
+          <div class="stat-label">Throughput</div>
+          <div class="kpi-hero-value"><span id="kThroughput">—</span><small>× real time</small></div>
+          <div class="stat-sub" id="kThroughputSub">seconds of audio produced per second, all listeners</div>
+        </div>
+        <div class="kpi"><div class="stat-label">Total time</div><div class="kpi-value" id="kWall">—</div><div class="stat-sub" id="kWallSub">first request to last sound</div></div>
+        <div class="kpi"><div class="stat-label">Wait for first sound</div><div class="kpi-value" id="kTtfa">—</div><div class="stat-sub" id="kTtfaSub">median per listener</div></div>
+        <div class="kpi"><div class="stat-label">Running together</div><div class="kpi-value" id="kPeak">—</div><div class="stat-sub" id="kPeakSub">most requests on the GPU at once</div></div>
+        <div class="kpi"><div class="stat-label">GPU batch size</div><div class="kpi-value" id="kBatch">—</div><div class="stat-sub" id="kBatchSub">average requests per GPU step</div></div>
+      </div>
+
+      <div class="batch-viz" id="bViz">
+        <div class="gantt-head">
+          <span>Listener</span>
+          <span class="gantt-legend">
+            <span><i class="lg-wait"></i>Waiting</span>
+            <span><i class="lg-win"></i>Audio chunk delivered</span>
+            <span class="lg-empty-item"><i class="lg-empty"></i>Warming up, no audio yet</span>
+            <span><i class="lg-first"></i>First sound</span>
+          </span>
+          <span class="num">First sound</span><span class="num">Audio</span><span class="num">Speed</span>
+        </div>
+        <div class="gantt-body" id="bLanes">
+          <div class="gantt-grid" id="bGrid" aria-hidden="true"></div>
+          <div class="gantt-empty" id="bEmpty">
+            <p>Press <b>Run with batching</b> to send these requests to the GPU.</p>
+            <p>Each row is one listener. A grey line means waiting, red blocks are audio arriving, and the white dot marks the first sound. Use ▶ on a row to hear it.</p>
+          </div>
+        </div>
+        <div class="gantt-axis"><span></span><div class="axis" id="bAxis"></div></div>
+
+        <div class="occ">
+          <div class="occ-legend">
+            <div class="occ-title">Requests on the GPU</div>
+            <div class="occ-key"><i class="key-line key-gen"></i><span>Running<small>seen by this page</small></span></div>
+            <div class="occ-key"><i class="key-line key-batch"></i><span>GPU batch size<small>reported by the server</small></span></div>
+            <div class="occ-key"><i class="key-line key-cap"></i><span id="bCapKey">GPU capacity<small>most requests at once</small></span></div>
+          </div>
+          <div class="occ-plot" id="bOccPlot">
+            <svg id="bOcc" role="img" aria-label="Requests generating and jobs per GPU forward pass over time"></svg>
+          </div>
+          <div class="occ-read">
+            <div class="occ-read-t" id="bReadT">Live</div>
+            <div class="occ-read-row"><i class="key-line key-gen"></i><b id="bReadGen">—</b><span>running</span></div>
+            <div class="occ-read-row"><i class="key-line key-wait"></i><b id="bReadWait">—</b><span>waiting</span></div>
+            <div class="occ-read-row"><i class="key-line key-batch"></i><b id="bReadBatch">—</b><span>batch size</span></div>
+          </div>
+        </div>
+        <div class="gantt-axis"><span></span><div class="axis" id="bAxis2"></div></div>
+
+        <div class="crosshair" id="bCross" aria-hidden="true"></div>
+        <div class="viz-tip" id="bTip" role="status"></div>
+      </div>
+    </div>
+
+    <div class="batch-lower">
+      <div class="card how">
+        <h3>How the engine does it</h3>
+        <ol class="how-steps">
+          <li><b>Admit between turns</b><span>A new request's text frontend and durations run between decode turns. It joins the running batch without waiting for the batch to finish.</span></li>
+          <li><b>Share every forward pass</b><span>Windows of equal width from different requests, including their guidance branches, go through one velocity call. Requests can be at different solver steps.</span></li>
+          <li><b>Retire independently</b><span>When a request finishes, it leaves the batch and frees its slot for the next waiting request. Vocos decodes each window on its own, so audio streams out as soon as a window is done.</span></li>
+        </ol>
+      </div>
+      <div class="card history-card">
+        <div class="card-head">
+          <h3>Results</h3>
+          <span class="hint">Run both modes with the same listeners to compare</span>
+        </div>
+        <p class="insight" id="bInsight" hidden></p>
+        <div class="table-wrap">
+          <table class="history">
+            <thead><tr><th>Run</th><th>Mode</th><th class="r">Listeners</th><th class="r">Total time</th><th class="tp">Throughput</th><th class="r">First sound, median</th><th class="r">p95</th><th class="r">Batch size</th></tr></thead>
+            <tbody id="bHistory"><tr class="empty"><td colspan="8">Finished runs appear here.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <footer class="foot" id="foot">MoMoVoice · CFM-Forcing streaming · Vocos</footer>
-  <script src="static/spectrogram.js"></script>
-  <script src="static/app.js"></script>
+  <script src="static/spectrogram.js?v=6"></script>
+  <script src="static/app.js?v=6"></script>
+  <script src="static/batch.js?v=6"></script>
 </body>
 </html>

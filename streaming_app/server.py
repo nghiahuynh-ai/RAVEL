@@ -2,9 +2,11 @@
 
 import argparse
 import asyncio
+import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,7 +16,7 @@ import grpc
 import anyio
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from google.protobuf.json_format import MessageToDict
 
@@ -87,6 +89,15 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
 
     app = FastAPI(title="MoMoVoice Job Gateway", version="1.0.0", lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=APP_ROOT / "static"), name="static")
+
+    @app.middleware("http")
+    async def revalidate_frontend(request, call_next):
+        response = await call_next(request)
+        # Without this, browsers heuristically cache style.css/app.js and pair a
+        # new index.html with stale assets. ETags keep revalidation to a 304.
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
     voices = {v["id"]: v for v in json.loads((voices_dir / "voices.json").read_text(encoding="utf-8"))}
 
     async def call(method, request):
@@ -99,9 +110,17 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
         if api_key and not hmac.compare_digest(request.headers.get("authorization", ""), "Bearer " + api_key):
             raise HTTPException(401, "Valid bearer token required")
 
+    def asset_url(match):
+        name = match[1]
+        digest = hashlib.sha256((APP_ROOT / "static" / name).read_bytes()).hexdigest()[:12]
+        return f'static/{name}?v={digest}"'
+
     @app.get("/")
     async def index():
-        return FileResponse(APP_ROOT / "static" / "index.html")
+        # Stamp asset URLs with their content hash so a new page never runs
+        # against a browser's stale copy of style.css or app.js.
+        html = (APP_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        return HTMLResponse(re.sub(r'static/([\w.-]+\.(?:css|js))(?:\?v=[\w-]*)?"', asset_url, html))
 
     @app.get("/api/info")
     async def info():
@@ -186,7 +205,9 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
         await websocket.accept()
         job_id, completed, receiver, stream, pending = None, False, None, None, None
         try:
-            message = submit_message(await asyncio.wait_for(websocket.receive_json(), timeout=10))
+            # Generous enough for the batching demo, which opens every listener's
+            # socket before sending; browsers open them one at a time.
+            message = submit_message(await asyncio.wait_for(websocket.receive_json(), timeout=30))
             job = await call("SubmitJob", message)
             job_id = job.job_id
 

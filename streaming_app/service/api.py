@@ -83,6 +83,7 @@ class Service:
             "voices": self.voices,
             "queue": health["jobs"],
             "queue_capacity": None,
+            "max_running": self.config.max_running,
             "queue_backend": "sglang",
             "serving": "sglang",
             "model_format": "onnx",
