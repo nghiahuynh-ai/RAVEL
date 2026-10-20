@@ -1,7 +1,7 @@
 _target_: momovoice.data.text_mel_datamodule.TextMelDataModule
 name: emilia-20k
-train_filelist_path: /astro/nghiahuynh/data/emilia-filelists-20k/train.txt
-valid_filelist_path: /astro/nghiahuynh/data/emilia-filelists-20k/test.txt
+train_filelist_path: /astro/nghiahuynh/data/emilia-filelists-20k/train-reward.txt
+valid_filelist_path: /astro/nghiahuynh/data/emilia-filelists-20k/test-reward.txt
 batch_size: 12
 num_workers: 2
 pin_memory: True
