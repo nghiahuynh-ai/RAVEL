@@ -5,7 +5,7 @@ sampling_power: 2.0 # Tapered exponent p >= 1; larger values shrink later step s
 # "cfm" loads legacy full-sequence checkpoints; "cfm_forcing" supports streaming.
 mode: cfm_forcing
 inference_mode: parallel # parallel | streaming
-train_schedule: streaming # parallel | streaming | mixed
+train_schedule: mixed # parallel | streaming | mixed
 streaming_training_probability: 0.5
 # Streaming training draws one window size per batch, in mel frames.
 # Attention and positional convolutions stay within each window.
