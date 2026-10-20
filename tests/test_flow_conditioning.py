@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -82,7 +83,7 @@ class _RecordingBlock(torch.nn.Module):
         super().__init__()
         self.condition = None
 
-    def forward(self, x, t, mask=None, causal=False):
+    def forward(self, x, t, mask=None, causal=False, attn_mask=None):
         self.condition = t.detach().clone()
         return x
 
@@ -140,19 +141,21 @@ class _CFMForcingRecordingEstimator(torch.nn.Module):
         return torch.zeros_like(x)
 
 
-def _cfm_forcing_generator(chunk_size=2):
+def _cfm_forcing_generator(chunk_size=2, **cfm_overrides):
     return CFMForcingGenerator(
         in_channels=3,
         out_channel=3,
         condition_channels=4,
-        cfm_params=SimpleNamespace(
-            solver="euler",
-            inference_mode="parallel",
-            train_schedule="parallel",
-            streaming_training_probability=0.5,
-            streaming_chunk_duration=chunk_size / 10,
-            streaming_context_duration=0.1,
-            streaming_lookahead_duration=0.1,
+        cfm_params=OmegaConf.merge(
+            OmegaConf.load(PROJECT_ROOT / "configs/model/cfm/default.yaml"),
+            {
+                "inference_mode": "parallel",
+                "train_schedule": "parallel",
+                "streaming_chunk_duration": chunk_size / 10,
+                "streaming_context_duration": 0.1,
+                "streaming_lookahead_duration": 0.1,
+            },
+            cfm_overrides,
         ),
         sample_rate=10,
         hop_length=1,
@@ -350,38 +353,115 @@ def test_streaming_slices_all_guidance_branches(scheduler):
     assert len(generator.estimator.calls) == 16
 
 
-def test_streaming_training_samples_valid_windows_and_masks_prefix_loss(monkeypatch):
-    generator = _cfm_forcing_generator()
+@pytest.mark.parametrize("window_size", [7, 16, 32, 64, 128, 256])
+def test_streaming_training_uses_all_chunks_and_masks_padding(monkeypatch, window_size):
+    window_sizes = [7, 16, 32, 64, 128, 256]
+    generator = _cfm_forcing_generator(streaming_training_window_sizes=window_sizes)
     generator.train_schedule = "streaming"
-    # Uniform flow time 0.5 and deterministic selection of a middle chunk.
+    # Uniform flow time 0.5 and a deterministic draw of each supported size.
     monkeypatch.setattr(
         torch,
         "rand",
         lambda shape, **kwargs: torch.full(shape if isinstance(shape, tuple) else (shape,), 0.5, **kwargs),
     )
+    monkeypatch.setattr(
+        torch, "randint", lambda *args, **kwargs: torch.tensor(window_sizes.index(window_size))
+    )
     monkeypatch.setattr(torch, "randn_like", torch.zeros_like)
-    x1 = torch.arange(1, 10, dtype=torch.float32)[None, None].expand(3, 3, -1)
+    length = 2 * window_size + 3
+    x1 = torch.arange(1, length + 1, dtype=torch.float32)[None, None].expand(3, 3, -1)
     cond = x1[:, :1].expand(-1, 4, -1)
-    mask = torch.zeros(3, 1, 9)
+    mask = torch.zeros(3, 1, length)
     mask[0] = 1
-    mask[1, :, :3] = 1
+    mask[1, :, : window_size + 1] = 1
 
-    class PrefixErrorEstimator(torch.nn.Module):
+    class PaddingErrorEstimator(torch.nn.Module):
         def forward(self, x, mask, t, cond=None, **kwargs):
-            assert x.shape[-1] == 4  # Bounded training, too.
-            torch.testing.assert_close(x[0, :, 0], x1[0, :, 3])
-            torch.testing.assert_close(x[1, :, 0], x1[1, :, 1])
-            torch.testing.assert_close(
-                mask[:, 0], torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]])
-            )
-            assert torch.all(t[:2, 0] == 1)
-            # Wrong predictions on clean prefixes must not contribute to loss.
-            return torch.where(t[:, None] == 1, 1000.0, x / t[:, None])
+            assert kwargs["window_size"] == window_size
+            assert x.shape == x1.shape
+            assert cond is condition
+            torch.testing.assert_close(t, torch.full((3, length), 0.5))
+            # Large errors on padding must not contribute to loss.
+            return torch.where(mask.bool(), torch.zeros_like(x), 1000.0)
 
-    generator.estimator = PrefixErrorEstimator()
+    condition = cond
+    generator.estimator = PaddingErrorEstimator()
     loss, xt = generator.compute_loss(x1, mask, cond)
-    assert loss.item() == 0
-    assert xt.shape == (3, 3, 4)
+    torch.testing.assert_close(loss, (x1.square() * mask).sum() / (mask.sum() * x1.shape[1]))
+    torch.testing.assert_close(xt, 0.5 * x1 * mask)
+
+
+@pytest.mark.parametrize("window_sizes", [[], [0], [-1], [1.5], [True], "16", 16])
+def test_streaming_training_rejects_invalid_window_sizes(window_sizes):
+    with pytest.raises(ValueError, match="streaming_training_window_sizes"):
+        _cfm_forcing_generator(streaming_training_window_sizes=window_sizes)
+
+
+def test_streaming_training_requires_configured_window_sizes():
+    generator = _cfm_forcing_generator(streaming_training_window_sizes=None, train_schedule="streaming")
+    with pytest.raises(ValueError, match="model.cfm.streaming_training_window_sizes"):
+        generator.compute_loss(torch.zeros(1, 3, 5), torch.ones(1, 1, 5), torch.zeros(1, 4, 5))
+    # Checkpoints saved before this training setting existed can still synthesize.
+    assert generator(torch.zeros(1, 4, 5), torch.ones(1, 1, 5), 1).shape == (1, 3, 5)
+
+
+@pytest.mark.parametrize("use_conv_pos_emb", [False, True])
+@pytest.mark.parametrize("checkpoint_activations", [False, True])
+def test_windowed_estimator_matches_independent_chunks_and_backpropagates(use_conv_pos_emb, checkpoint_activations):
+    torch.manual_seed(123)
+    estimator = Generator(
+        in_channels=7,
+        out_channels=3,
+        model_dim=16,
+        num_layers=2,
+        num_heads=2,
+        head_dim=8,
+        ff_mult=1,
+        dropout=0.0,
+        use_conv_pos_emb=use_conv_pos_emb,
+        checkpoint_activations=checkpoint_activations,
+        local_time_conditioning=True,
+    )
+    # Exercise attention rather than the all-zero output of a fresh DiT.
+    with torch.no_grad():
+        estimator.proj_out.weight.normal_(std=0.1)
+        for block in estimator.transformer_blocks:
+            block.attn_norm.linear.weight.normal_(std=0.1)
+    x = torch.randn(3, 3, 39)
+    cond = torch.randn(3, 4, 39)
+    times = torch.full((3, 39), 0.5)
+    mask = torch.ones(3, 1, 39)
+    mask[1, :, 19:] = 0
+    mask[2] = 0
+
+    output = estimator(x, mask, times, cond=cond, window_size=16)
+    with torch.no_grad():
+        independent = torch.cat(
+            [
+                estimator(
+                    x[:, :, start : start + 16],
+                    mask[:, :, start : start + 16],
+                    times[:, start : start + 16],
+                    cond=cond[:, :, start : start + 16],
+                )
+                for start in range(0, 39, 16)
+            ],
+            dim=-1,
+        )
+    torch.testing.assert_close(output, independent, atol=1e-6, rtol=1e-5)
+    assert torch.isfinite(output).all()
+    assert torch.count_nonzero(output[2]) == 0
+    output.square().sum().backward()
+    assert all(torch.isfinite(p.grad).all() for p in estimator.parameters() if p.grad is not None)
+
+    # A frame can influence both earlier and later frames within its own chunk.
+    with torch.no_grad():
+        for source, destination in [(0, 15), (15, 0)]:
+            changed = x.clone()
+            changed[0, :, source] += 10
+            perturbed = estimator(changed, mask, times, cond=cond, window_size=16)
+            assert not torch.allclose(output[0, :, destination], perturbed[0, :, destination])
+            torch.testing.assert_close(output[0, :, 16:], perturbed[0, :, 16:])
 
 
 @pytest.mark.parametrize("scheduler", ["uniform", "tapered"])

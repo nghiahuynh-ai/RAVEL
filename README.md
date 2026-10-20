@@ -227,9 +227,16 @@ frames on each side (640 ms and 320 ms). Context cannot exceed chunk duration;
 context and lookahead may each be zero.
 
 Train or fine-tune with `model.cfm.mode=cfm_forcing` and
-`model.cfm.train_schedule=streaming` or `mixed`. Streaming training samples
-bounded windows, uses clean ground-truth left context, shares a flow time
-across the generated suffix, and excludes the prefix from the loss. `mixed`
+`model.cfm.train_schedule=streaming` (the default) or `mixed`. Each streaming
+training batch uniformly draws a window length from
+`model.cfm.streaming_training_window_sizes` in `configs/model/cfm/default.yaml`
+(default: `[16, 32, 64, 128, 256]` mel frames) and partitions the full sequence
+into consecutive chunks, retaining
+the final partial chunk. Attention is bidirectional within each chunk and
+blocked across chunks in both directions. Positional convolutions also stay
+inside chunk boundaries. Every valid frame contributes to the loss; padding
+is masked out. Frames in an utterance share a flow time. The duration settings
+above control inference windows only. `mixed`
 chooses streaming batches with `streaming_training_probability` (default 0.5).
 Old serialized `causal` mode names and training probability migrate on load;
 the old frame-based `causal_chunk_size` is replaced by the duration settings.

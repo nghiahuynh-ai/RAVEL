@@ -178,7 +178,18 @@ class ConvPositionEmbedding(nn.Module):
         )
         self.layer_need_mask_idx = [i for i, layer in enumerate(self.conv1d) if isinstance(layer, nn.Conv1d)]
 
-    def forward(self, x: float["b n d"], mask: bool["b n"] | None = None, causal: bool = False):
+    def forward(self, x: float["b n d"], mask: bool["b n"] | None = None, causal: bool = False, window_size=None):
+        if window_size is not None and window_size < x.shape[1]:
+            # Convolve chunks independently so positional features cannot carry
+            # acoustic or conditioning information across attention boundaries.
+            batch, length, dim = x.shape
+            padding = (-length) % window_size
+            window_mask = mask if mask is not None else torch.ones(batch, length, dtype=torch.bool, device=x.device)
+            windows = F.pad(x, (0, 0, 0, padding)).reshape(-1, window_size, dim)
+            window_mask = F.pad(window_mask, (0, padding), value=False).reshape(-1, window_size)
+            windows = self(windows, window_mask, causal=causal)
+            return windows.reshape(batch, -1, dim)[:, :length]
+
         if mask is not None:
             mask = mask.unsqueeze(1)  # [B 1 N]
         x = x.permute(0, 2, 1)  # [B D N]
@@ -444,11 +455,14 @@ class Attention(nn.Module):
         rope=None,  # rotary position embedding for x
         c_rope=None,  # rotary position embedding for c
         causal: bool = False,
+        attn_mask=None,
     ) -> torch.Tensor:
         if c is not None:
+            if attn_mask is not None:
+                raise ValueError("Custom attention masks are only supported for self-attention.")
             return self.processor(self, x, c=c, mask=mask, rope=rope, c_rope=c_rope, causal=causal)
         else:
-            return self.processor(self, x, mask=mask, rope=rope, causal=causal)
+            return self.processor(self, x, mask=mask, rope=rope, causal=causal, attn_mask=attn_mask)
 
 
 class AttnProcessor:
@@ -472,6 +486,7 @@ class AttnProcessor:
         mask: bool["b n"] | None = None,
         rope=None,  # rotary position embedding
         causal: bool = False,
+        attn_mask=None,
     ) -> torch.FloatTensor:
         batch_size = x.shape[0]
 
@@ -506,16 +521,11 @@ class AttnProcessor:
                 query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
                 key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
 
-        # mask. e.g. inference got a batch with different target durations, mask out the padding.
-        # An attn_mask tensor forces SDPA off its flash/memory-efficient kernels and onto the
-        # dense math backend, which materializes a (b, heads, n, n) score tensor: quadratic in
-        # sequence length instead of the linear-memory fused kernels. Skip building it when the
-        # mask has no actual padding to apply (e.g. batch size 1, the common inference case),
-        # since an all-True mask and no mask are equivalent to SDPA.
-        attn_mask = None
+        # Combine chunk boundaries with padding, broadcasting across heads.
+        # Avoid an unnecessary padding mask when every frame is valid.
         if self.attn_mask_enabled and mask is not None and not bool(mask.all()):
-            attn_mask = mask.unsqueeze(1).unsqueeze(1)  # 'b n -> b 1 1 n'
-            attn_mask = attn_mask.expand(batch_size, attn.heads, query.shape[-2], key.shape[-2])
+            padding_mask = mask.unsqueeze(1).unsqueeze(1)  # 'b n -> b 1 1 n'
+            attn_mask = padding_mask if attn_mask is None else attn_mask & padding_mask
         if causal:
             causal_mask = torch.ones(
                 query.shape[-2], key.shape[-2], dtype=torch.bool, device=query.device
@@ -692,12 +702,12 @@ class DiTBlock(nn.Module):
         self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.ff = FeedForward(dim=dim, mult=ff_mult, dropout=dropout, approximate="tanh")
 
-    def forward(self, x, t, mask=None, rope=None, causal=False):  # x: noised input, t: time embedding
+    def forward(self, x, t, mask=None, rope=None, causal=False, attn_mask=None):
         # pre-norm & modulation for attention input
         norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, emb=t)
 
         # attention
-        attn_output = self.attn(x=norm, mask=mask, rope=rope, causal=causal)
+        attn_output = self.attn(x=norm, mask=mask, rope=rope, causal=causal, attn_mask=attn_mask)
 
         # process attention output for input x
         x = x + gate_msa * attn_output
@@ -891,8 +901,11 @@ class Generator(nn.Module):
         style_vectors=None,
         cond=None,
         causal=False,
+        window_size=None,
     ):
         batch, _, seq_len = x.shape
+        if window_size is not None and window_size <= 0:
+            raise ValueError("window_size must be positive.")
         if self.local_time_conditioning:
             if t.ndim != 2 or t.shape != (batch, seq_len):
                 raise ValueError(
@@ -955,23 +968,29 @@ class Generator(nn.Module):
 
         mask_bool = mask.squeeze(1).bool() if mask is not None else None
         if self.pos_embed is not None:
-            x = self.pos_embed(x, mask_bool, causal=causal) + x
+            x = self.pos_embed(x, mask_bool, causal=causal, window_size=window_size) + x
+
+        attn_mask = None
+        if window_size is not None and window_size < seq_len:
+            chunk_ids = torch.arange(seq_len, device=x.device) // window_size
+            attn_mask = (chunk_ids[:, None] == chunk_ids[None, :])[None, None]
 
         for block in self.transformer_blocks:
             if self.checkpoint_activations:
                 x = torch.utils.checkpoint.checkpoint(
-                    lambda hidden, time_condition: block(
+                    lambda hidden, time_condition, block=block: block(
                         hidden,
                         time_condition,
                         mask=mask_bool,
                         causal=causal,
+                        attn_mask=attn_mask,
                     ),
                     x,
                     t_emb,
                     use_reentrant=False,
                 )
             else:
-                x = block(x, t_emb, mask=mask_bool, causal=causal)
+                x = block(x, t_emb, mask=mask_bool, causal=causal, attn_mask=attn_mask)
 
         x = self.norm_out(x, t_emb)
         x = x.transpose(1, 2)

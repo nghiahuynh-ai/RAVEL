@@ -340,7 +340,8 @@ class CFMForcingGenerator(BASECFM):
     """CFM with full-sequence or bounded-window, prefix-conditioned generation.
 
     Streaming freezes emitted context at t=1 and denoises the entire current
-    chunk and lookahead, matching the training schedule. Lookahead is revised
+    chunk and lookahead. Training uses independent, randomly sized chunks with
+    bidirectional attention inside each chunk. Lookahead is revised
     in subsequent windows; waveform consumers buffer finalized mel separately. All
     frames within a window can attend to each other; there is no KV cache.
     """
@@ -375,7 +376,7 @@ class CFMForcingGenerator(BASECFM):
         if sample_rate <= 0 or hop_length <= 0:
             raise ValueError("sample_rate and hop_length must be positive.")
         self.inference_mode = getattr(cfm_params, "inference_mode", "parallel")
-        self.train_schedule = getattr(cfm_params, "train_schedule", "mixed")
+        self.train_schedule = getattr(cfm_params, "train_schedule", "streaming")
         # Migrate serialized checkpoint settings, but expose only the new mode.
         if self.inference_mode == "causal" or self.train_schedule == "causal":
             log.warning("Migrating causal checkpoint settings to streaming; fine-tune with streaming windows.")
@@ -392,6 +393,19 @@ class CFMForcingGenerator(BASECFM):
             raise ValueError(f"Unknown CFM-Forcing training schedule: {self.train_schedule}.")
         if not 0.0 <= self.streaming_training_probability <= 1.0:
             raise ValueError("streaming_training_probability must be in [0, 1].")
+        window_sizes = getattr(cfm_params, "streaming_training_window_sizes", None)
+        self.streaming_training_window_sizes = ()
+        if window_sizes is not None:
+            message = "streaming_training_window_sizes must be a non-empty list of positive integers."
+            try:
+                self.streaming_training_window_sizes = tuple(window_sizes)
+            except TypeError as exc:
+                raise ValueError(message) from exc
+            if not self.streaming_training_window_sizes or any(
+                not isinstance(size, int) or isinstance(size, bool) or size <= 0
+                for size in self.streaming_training_window_sizes
+            ):
+                raise ValueError(message)
         self.configure_streaming(
             chunk_duration=getattr(cfm_params, "streaming_chunk_duration", 0.64),
             context_duration=getattr(cfm_params, "streaming_context_duration", 0.32),
@@ -436,37 +450,9 @@ class CFMForcingGenerator(BASECFM):
         streaming = self.train_schedule == "streaming" or (
             self.train_schedule == "mixed" and bool(torch.rand((), device=device) < self.streaming_training_probability)
         )
-        # All newly generated frames (including lookahead) share one flow time.
+        # All frames of an utterance share one flow time.
         times = torch.rand((batch_size, 1), device=device, dtype=dtype).expand(batch_size, length).clone()
         return times, streaming
-
-    def _sample_training_window(self, x1, mask, cond, times):
-        """Sample one inference-shaped window per item; train only its suffix.
-
-        Clean ground-truth prefixes are teacher-forced context. Variable-length
-        items choose their own valid chunk and pad only within the bounded window.
-        """
-        batch, _, length = x1.shape
-        valid_lengths = mask[:, 0].bool().sum(-1)
-        chunk = self.streaming_chunk_size
-        n_chunks = ((valid_lengths + chunk - 1) // chunk).clamp_min(1)
-        starts = (torch.rand(batch, device=x1.device) * n_chunks).long() * chunk
-        left = (starts - self.streaming_context_size).clamp_min(0)
-        right = torch.minimum(starts + chunk + self.streaming_lookahead_size, valid_lengths)
-        width = min(length, self.streaming_context_size + chunk + self.streaming_lookahead_size)
-        indices = left[:, None] + torch.arange(width, device=x1.device)
-        valid = indices < right[:, None]
-        active = indices >= starts[:, None]
-        indices = indices.clamp_max(length - 1)
-
-        def gather(tensor):
-            return tensor.gather(2, indices[:, None].expand(-1, tensor.shape[1], -1))
-
-        window_mask = gather(mask) * valid[:, None]
-        loss_mask = window_mask * active[:, None]
-        times = times[:, :1].expand(-1, width).clone()
-        times = torch.where(active, times, torch.ones_like(times))
-        return gather(x1) * window_mask, window_mask, gather(cond) * window_mask, times, loss_mask
 
     def _parallel_schedule(self, batch_size, length, n_timesteps, device, dtype):
         for step in range(1, n_timesteps + 1):
@@ -607,7 +593,7 @@ class CFMForcingGenerator(BASECFM):
         return x * mask
 
     def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
-        """Train full sequences or streaming windows with a frozen, loss-free prefix."""
+        """Train every valid frame, isolating randomly sized chunks in streaming batches."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
@@ -619,9 +605,12 @@ class CFMForcingGenerator(BASECFM):
             )
         batch_size, length = x1.shape[0], x1.shape[-1]
         times, streaming = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
-        loss_mask = mask
+        estimator_kwargs = {}
         if streaming:
-            x1, mask, cond, times, loss_mask = self._sample_training_window(x1, mask, cond, times)
+            if not self.streaming_training_window_sizes:
+                raise ValueError("Streaming training requires model.cfm.streaming_training_window_sizes in the config.")
+            index = torch.randint(len(self.streaming_training_window_sizes), (), device=x1.device).item()
+            estimator_kwargs["window_size"] = self.streaming_training_window_sizes[index]
         noise = torch.randn_like(x1)
         xt = (times.unsqueeze(1) * x1 + (1.0 - times.unsqueeze(1)) * noise) * mask
         velocity = self.estimator(
@@ -631,8 +620,9 @@ class CFMForcingGenerator(BASECFM):
             spk_vectors=spk_vectors,
             style_vectors=style_vectors,
             cond=cond,
+            **estimator_kwargs,
         )
         target = x1 - noise
-        error = (velocity - target).pow(2) * loss_mask
-        loss = error.sum() / (loss_mask.sum() * x1.shape[1]).clamp_min(1.0)
+        error = (velocity - target).pow(2) * mask
+        loss = error.sum() / (mask.sum() * x1.shape[1]).clamp_min(1.0)
         return loss, xt

@@ -45,7 +45,9 @@ def build_model(**overrides):
         "n_feats": 4,
         "frontend": frontend,
         "generator": dict(GENERATOR_PARAMS),
-        "cfm": SimpleNamespace(mode="cfm_forcing", solver="euler", inference_mode="parallel"),
+        "cfm": SimpleNamespace(
+            mode="cfm_forcing", solver="euler", inference_mode="parallel", streaming_training_window_sizes=[3, 5]
+        ),
         "vocoder": "vocos",
         "sample_rate": 24000,
         "out_size": None,
