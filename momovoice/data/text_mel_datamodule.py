@@ -16,6 +16,7 @@ from momovoice.data.filelist import (
     load_speaker_vector,
     load_style_vector,
     parse_filelist,
+    stack_quality_scores,
     stack_speaker_vectors,
     stack_style_vectors,
 )
@@ -203,7 +204,8 @@ class TextMelDataset(torch.utils.data.Dataset):
         random.shuffle(self.metadata)
 
     def get_datapoint(self, metadata):
-        filepath, speaker_vector_path, style_vector_path, text = metadata
+        filepath, speaker_vector_path, style_vector_path, text = metadata[:4]
+        wer, mos = (float(value) for value in metadata[4:]) if len(metadata) == 6 else (None, None)
         text, cleaned_text = self.get_text(
             text,
             add_blank=self.add_blank,
@@ -224,6 +226,8 @@ class TextMelDataset(torch.utils.data.Dataset):
             "filepath": filepath,
             "x_text": cleaned_text,
             "durations": durations,
+            "wer": wer,
+            "mos": mos,
         }
 
     @staticmethod
@@ -293,6 +297,7 @@ class TextMelDataset(torch.utils.data.Dataset):
 class TextMelBatchCollate:
     def __call__(self, batch):
         B = len(batch)
+        wer, mos = stack_quality_scores(batch)
         y_max_length = max([item["y"].shape[-1] for item in batch])  # pylint: disable=consider-using-generator
         x_max_length = max([item["x"].shape[-1] for item in batch])  # pylint: disable=consider-using-generator
         n_feats = batch[0]["y"].shape[-2]
@@ -333,4 +338,6 @@ class TextMelBatchCollate:
             "filepaths": filepaths,
             "x_texts": x_texts,
             "durations": durations if not torch.eq(durations, 0).all() else None,
+            "wer": wer,
+            "mos": mos,
         }

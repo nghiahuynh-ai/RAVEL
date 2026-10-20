@@ -53,12 +53,12 @@ def subset_prefix(audio_path: str | Path, dataset_name: str) -> str:
 def source_path_from_line(line: str) -> str | None:
     """Return the source audio path a filelist row conditions on, if any.
 
-    Mirrors ``generate.py``'s parsing: four-field rows are
-    ``audio|speaker.npy|style.npy|text``, and anything else with a separator is
-    ``source_path|text``.  Plain text lines have no source audio.
+    Mirrors ``generate_by_metadata.py``'s parsing: metadata rows are
+    ``audio|speaker.npy|style.npy|text`` with optional ``|wer|mos``, and anything
+    else with a separator is ``source_path|text``. Plain text lines have no source audio.
     """
     fields = [field.strip() for field in line.split("|")]
-    if len(fields) == 4 and all(fields):
+    if len(fields) in (4, 6) and all(fields):
         return fields[0]
     if len(fields) > 1:
         return line.rsplit("|", 1)[0].strip() or None

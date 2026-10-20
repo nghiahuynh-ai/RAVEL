@@ -4,7 +4,6 @@ from abc import ABC
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
@@ -247,7 +246,30 @@ class BASECFM(torch.nn.Module, ABC):
 
         return x
 
-    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
+    @staticmethod
+    def _masked_flow_loss(velocity, target, mask, sample_weights=None):
+        error = (velocity.float() - target.float()).square() * mask
+        if sample_weights is not None:
+            if sample_weights.ndim != 1 or sample_weights.shape[0] != target.shape[0]:
+                raise ValueError("sample_weights must have shape (batch,).")
+            if not torch.isfinite(sample_weights).all() or (sample_weights < 0).any():
+                raise ValueError("sample_weights must be finite and non-negative.")
+            error = error * sample_weights[:, None, None]
+        # Keep the original unweighted frame count: normalizing by weighted
+        # lengths would cancel the intended loss scaling for uniform weights.
+        return error.sum() / (mask.sum() * target.shape[1]).clamp_min(1.0)
+
+    def compute_loss(
+        self,
+        x1,
+        mask,
+        cond,
+        spk_vectors=None,
+        style_vectors=None,
+        drop_speaker=None,
+        drop_style=None,
+        sample_weights=None,
+    ):
         """Computes diffusion loss
 
         Args:
@@ -265,6 +287,8 @@ class BASECFM(torch.nn.Module, ABC):
                 replaced by the learned null vector, for classifier-free guidance.
                 shape: (batch_size,)
             drop_style (torch.Tensor, optional): the same for the style condition.
+                shape: (batch_size,)
+            sample_weights (torch.Tensor, optional): non-negative quality weights.
                 shape: (batch_size,)
 
         Returns:
@@ -289,7 +313,7 @@ class BASECFM(torch.nn.Module, ABC):
         xt = t * x1 + (1 - t) * x0
         u = x1 - x0
 
-        loss = F.mse_loss(
+        loss = self._masked_flow_loss(
             self.estimator(
                 xt,
                 mask,
@@ -299,8 +323,9 @@ class BASECFM(torch.nn.Module, ABC):
                 cond=cond,
             ),
             u,
-            reduction="sum",
-        ) / (torch.sum(mask) * u.shape[1])
+            mask,
+            sample_weights,
+        )
         return loss, xt
 
 
@@ -592,7 +617,17 @@ class CFMForcingGenerator(BASECFM):
             current_time = target_time
         return x * mask
 
-    def compute_loss(self, x1, mask, cond, spk_vectors=None, style_vectors=None, drop_speaker=None, drop_style=None):
+    def compute_loss(
+        self,
+        x1,
+        mask,
+        cond,
+        spk_vectors=None,
+        style_vectors=None,
+        drop_speaker=None,
+        drop_style=None,
+        sample_weights=None,
+    ):
         """Train every valid frame, isolating randomly sized chunks in streaming batches."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
@@ -623,6 +658,5 @@ class CFMForcingGenerator(BASECFM):
             **estimator_kwargs,
         )
         target = x1 - noise
-        error = (velocity - target).pow(2) * mask
-        loss = error.sum() / (mask.sum() * x1.shape[1]).clamp_min(1.0)
+        loss = self._masked_flow_loss(velocity, target, mask, sample_weights)
         return loss, xt

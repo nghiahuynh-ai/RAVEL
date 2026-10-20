@@ -69,6 +69,8 @@ class BaseLightningClass(LightningModule, ABC):
             style_vectors=style_vectors,
             out_size=self.out_size,
             durations=batch["durations"],
+            wer=batch.get("wer"),
+            mos=batch.get("mos"),
         )
         return {
             "dur_loss": dur_loss,
@@ -97,6 +99,15 @@ class BaseLightningClass(LightningModule, ABC):
 
     def training_step(self, batch: Any, batch_idx: int):
         loss_dict = self.get_losses(batch)
+        quality_weighting = getattr(self, "quality_weighting", None)
+        if quality_weighting is not None:
+            self.log_dict(
+                {f"quality/{name}": value for name, value in quality_weighting.last_metrics.items()},
+                on_step=True,
+                on_epoch=True,
+                sync_dist=True,
+                batch_size=batch["x"].shape[0],
+            )
         self.log(
             "step",
             float(self.global_step),

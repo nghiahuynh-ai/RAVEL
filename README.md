@@ -352,13 +352,21 @@ Training is configured through Hydra. The included Vietnamese experiment is `spk
 python momovoice/train.py experiment=spk00_f_hcm
 ```
 
-Before launching a run, update the selected data configuration with the paths to the training and validation file lists. A file list contains exactly four pipe-separated fields per row:
+Before launching a run, update the selected data configuration with the paths to the training and validation file lists. A file list contains four pipe-separated fields per row, optionally followed by raw WER and MOS scores:
 
 ```text
 /absolute/path/audio.wav|/absolute/path/speaker.npy|/absolute/path/style.npy|transcript text
+/absolute/path/audio.wav|/absolute/path/speaker.npy|/absolute/path/style.npy|transcript text|0.12|4.3
 ```
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
+
+Set `model.quality_weighting.enabled=true` to train with WER/MOS-based flow-loss
+weights. Scored training metadata is required; defaults use a learnable reward
+mixture, batch-standardized advantages, `w_min=0.2`, and `alpha=1.0`. See
+[quality-aware pretraining](docs/quality_pretraining.md) for the objective,
+distributed behavior, and the limits of learning the reward mixture from the
+training loss.
 
 ### Per-speaker text cleaners
 

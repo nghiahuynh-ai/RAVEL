@@ -90,6 +90,24 @@ def test_english_text_files_do_not_use_the_vietnamese_normalizer(tmp_path, monke
     assert generate_by_metadata.load_texts(args) == [{"text": "Dr. Smith has two apples.", "basename": "item"}]
 
 
+def test_scored_metadata_preserves_transcript_vectors_and_source_basename(tmp_path):
+    metadata_directory = tmp_path / "CV3-Eval-filelists"
+    metadata_directory.mkdir()
+    text_file = metadata_directory / "en.txt"
+    args = SimpleNamespace(texts=None, text_file=str(text_file), lang="en", max_texts=None)
+    metadata = "/data/CV3-Eval/data/subjective_zeroshot/clip.wav|speaker.npy|style.npy|Say these words."
+    expected = [{
+        "text": "Say these words.",
+        "basename": "subjective_zeroshot/subjective_zeroshot_clip",
+        "speaker_vector_path": "speaker.npy",
+        "style_vector_path": "style.npy",
+    }]
+
+    for suffix in ("", "|0.12|4.3"):
+        text_file.write_text(f"{metadata}{suffix}\n", encoding="utf-8")
+        assert generate_by_metadata.load_texts(args) == expected
+
+
 def test_process_texts_pads_rows_to_the_longest_sequence(monkeypatch):
     monkeypatch.setattr(
         generate_by_metadata,

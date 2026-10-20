@@ -18,6 +18,7 @@ from momovoice.models.components.conditioning import (
     sample_condition_dropout,
 )
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
+from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
@@ -60,6 +61,7 @@ class MoMoVoice(BaseLightningClass):
         style_drop_prob=0.0,
         joint_drop_prob=0.0,
         hop_length=256,
+        quality_weighting=None,
     ):
         super().__init__()
 
@@ -90,6 +92,11 @@ class MoMoVoice(BaseLightningClass):
         self.spk_drop_prob = spk_drop_prob
         self.style_drop_prob = style_drop_prob
         self.joint_drop_prob = joint_drop_prob
+        self.quality_weighting = None
+        if quality_weighting is not None and quality_weighting.get("enabled", False):
+            self.quality_weighting = QualityWeighting(
+                **{name: value for name, value in quality_weighting.items() if name != "enabled"}
+            )
 
         if vocoder != "vocos":
             raise ValueError("MoMoVoice supports only the Vocos vocoder.")
@@ -713,6 +720,8 @@ class MoMoVoice(BaseLightningClass):
         style_vectors=None,
         out_size=None,
         durations=None,
+        wer=None,
+        mos=None,
     ):
         """
         Computes 3 losses:
@@ -739,6 +748,8 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, style_emb_dim)
             durations (torch.Tensor, optional): precomputed phoneme durations.
                 shape: (batch_size, max_text_length)
+            wer, mos (torch.Tensor, optional): raw metadata quality scores.
+                Each has shape (batch_size,); required during quality-weighted training.
 
         Classifier-free guidance, when ``spk_drop_prob``/``style_drop_prob``/
         ``joint_drop_prob`` turn it on, replaces a condition with its learned null
@@ -748,6 +759,16 @@ class MoMoVoice(BaseLightningClass):
         either - it takes its durations and its frame grid from the conditional
         frontend and guides only the acoustics.
         """
+        sample_weights = None
+        if self.quality_weighting is not None and self.training:
+            if wer is None or mos is None:
+                raise ValueError(
+                    "Quality-weighted training requires WER and MOS for every sample. "
+                    "Use filepath|spk.npy|style.npy|text|wer|mos metadata."
+                )
+            sample_weights = self.quality_weighting(wer, mos)
+            if sample_weights.shape[0] != x.shape[0]:
+                raise ValueError("WER and MOS must have one score per training sample.")
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         drop_speaker, drop_style = sample_condition_dropout(
@@ -773,6 +794,7 @@ class MoMoVoice(BaseLightningClass):
             style_vectors=style_vectors,
             drop_speaker=drop_speaker,
             drop_style=drop_style,
+            **({"sample_weights": sample_weights} if sample_weights is not None else {}),
         )
         diff_loss = diff_loss * self.diff_loss_weight
 

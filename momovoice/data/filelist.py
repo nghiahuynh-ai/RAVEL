@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 
@@ -6,10 +7,10 @@ import torch
 
 
 def iter_filelist(filelist_path, split_char="|"):
-    """Yield ``audio_path|speaker_emb_path|style_emb_path|text`` entries one at a time.
+    """Yield four-column metadata, optionally followed by raw ``wer|mos`` scores.
 
     Streaming keeps callers off the multi-gigabyte filelists these corpora ship; the
-    validation below is identical to what ``parse_filelist`` has always applied.
+    fields remain strings so existing indexed consumers and filelist writers work.
     """
     with open(filelist_path, encoding="utf-8") as f:
         for line_number, line in enumerate(f, start=1):
@@ -17,10 +18,11 @@ def iter_filelist(filelist_path, split_char="|"):
             if not line:
                 continue
             fields = [field.strip() for field in line.split(split_char)]
-            if len(fields) != 4 or not all(fields):
+            if len(fields) not in (4, 6) or not all(fields):
                 raise ValueError(
                     f"Invalid metadata at {filelist_path}:{line_number}. "
-                    "Expected audio_path|speaker_emb_path.npy|style_emb_path.npy|text."
+                    "Expected audio_path|speaker_emb_path.npy|style_emb_path.npy|text"
+                    " optionally followed by |wer|mos (both scores are required)."
                 )
             for name, path in (("speaker embedding", fields[1]), ("style embedding", fields[2])):
                 # splitext matches Path.suffix here but skips building a Path per line;
@@ -29,11 +31,21 @@ def iter_filelist(filelist_path, split_char="|"):
                     raise ValueError(
                         f"Invalid {name} path at {filelist_path}:{line_number}. Expected a .npy file."
                     )
+            for name, score in zip(("WER", "MOS"), fields[4:]):
+                try:
+                    finite = math.isfinite(float(score))
+                except ValueError:
+                    finite = False
+                if not finite:
+                    raise ValueError(
+                        f"Invalid {name} score at {filelist_path}:{line_number}. "
+                        f"Expected a finite number, got {score!r}."
+                    )
             yield fields
 
 
 def parse_filelist(filelist_path, split_char="|"):
-    """Read ``audio_path|speaker_emb_path|style_emb_path|text`` metadata."""
+    """Read metadata with optional raw ``wer|mos`` quality columns."""
     return list(iter_filelist(filelist_path, split_char))
 
 
@@ -78,3 +90,20 @@ def stack_speaker_vectors(speaker_vectors):
 
 def stack_style_vectors(style_vectors):
     return stack_vectors(style_vectors, "style")
+
+
+def stack_quality_scores(batch):
+    """Collate complete raw score pairs, preserving unscored legacy batches."""
+    scores = [(item.get("wer"), item.get("mos")) for item in batch]
+    if any((wer is None) != (mos is None) for wer, mos in scores):
+        raise ValueError("WER and MOS must both be provided for each scored sample.")
+    present = [wer is not None for wer, _ in scores]
+    if not any(present):
+        return None, None
+    if not all(present):
+        raise ValueError("Cannot mix samples with and without WER/MOS scores in a batch.")
+    wer = torch.tensor([pair[0] for pair in scores], dtype=torch.float32)
+    mos = torch.tensor([pair[1] for pair in scores], dtype=torch.float32)
+    if not torch.isfinite(wer).all() or not torch.isfinite(mos).all():
+        raise ValueError("WER and MOS scores must be finite float32 values.")
+    return wer, mos

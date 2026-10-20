@@ -316,12 +316,12 @@ def load_texts(args) -> list[dict]:
                 basename = output_names.get(line_number)
                 vector_paths = None
                 fields = [field.strip() for field in line.split("|")]
-                if len(fields) == 4:
-                    audio_path, speaker_vector_path, style_vector_path, line = fields
+                if len(fields) in (4, 6):
+                    audio_path, speaker_vector_path, style_vector_path, line = fields[:4]
                     if not all(fields):
                         raise ValueError(
                             f"Invalid metadata at {text_path}:{line_number}. "
-                            "Expected audio_path|speaker.npy|style.npy|text."
+                            "Expected audio_path|speaker.npy|style.npy|text, optionally followed by |wer|mos."
                         )
                     vector_paths = {
                         "speaker_vector_path": speaker_vector_path,
