@@ -1,4 +1,3 @@
-import io
 import sys
 from pathlib import Path
 
@@ -14,10 +13,10 @@ from momovoice.models.components.quality_weighting import QualityWeighting
 
 
 def test_weights_follow_normalization_mixing_and_population_advantage_formula():
-    weighting = QualityWeighting(gamma_init=0.25, alpha=1.5, sync_distributed=False)
+    weighting = QualityWeighting(wer_weight=0.25, mos_weight=0.75, alpha=1.5, sync_distributed=False)
 
     # Normalized score pairs are (0, 0), (.5, .5), (.75, .25), (1, 1).
-    # At gamma=.25 this gives rewards [0, .5, .375, 1], mean .46875,
+    # At WER/MOS weights .25/.75 this gives rewards [0, .5, .375, 1], mean .46875,
     # and population variance .1279296875.
     weights = weighting(
         torch.tensor([1.0, 0.5, 0.25, 0.0]),
@@ -33,7 +32,7 @@ def test_weights_follow_normalization_mixing_and_population_advantage_formula():
 
 
 def test_raw_scores_are_clipped_before_mixing():
-    weighting = QualityWeighting(gamma_init=0.8, sync_distributed=False)
+    weighting = QualityWeighting(wer_weight=0.8, mos_weight=0.2, sync_distributed=False)
 
     weights = weighting(
         torch.tensor([-2.0, 0.0, 1.0, 9.0]),
@@ -42,6 +41,16 @@ def test_raw_scores_are_clipped_before_mixing():
 
     # Clipping produces two rewards of .8 and two of .2, hence A=+/-1.
     assert torch.allclose(weights, torch.tensor([0.78484686, 0.78484686, 0.41515314, 0.41515314]))
+
+
+def test_default_mix_uses_fixed_wer_and_mos_coefficients():
+    weighting = QualityWeighting(sync_distributed=False)
+
+    weighting(torch.tensor([0.092]), torch.tensor([3.4]))
+
+    assert weighting.wer_weight == pytest.approx(0.4)
+    assert weighting.mos_weight == pytest.approx(0.6)
+    assert weighting.last_metrics["reward_mean"].item() == pytest.approx(0.7232)
 
 
 @pytest.mark.parametrize("varying_metric", ["wer", "mos"])
@@ -62,85 +71,68 @@ def test_better_quality_increases_weight(varying_metric):
     [
         ([0.2], [4.0]),
         ([0.2, 0.2, 0.2], [4.0, 4.0, 4.0]),
-        # Distinct metrics can cancel into tied combined rewards at gamma=.5.
+        # Distinct metrics can cancel into tied combined rewards at an equal mix.
         ([0.0, 0.5, 1.0], [1.0, 3.0, 5.0]),
     ],
 )
-def test_singletons_and_tied_rewards_have_neutral_weights_and_finite_gradients(wer, mos):
-    weighting = QualityWeighting(sync_distributed=False)
+def test_singletons_and_tied_rewards_have_neutral_weights(wer, mos):
+    weighting = QualityWeighting(wer_weight=0.5, mos_weight=0.5, sync_distributed=False)
 
     weights = weighting(torch.tensor(wer), torch.tensor(mos))
-    weights.sum().backward()
 
     assert torch.allclose(weights, torch.full_like(weights, 0.6))
-    assert weighting.gamma_logit.grad is not None
-    assert torch.isfinite(weighting.gamma_logit.grad)
-    assert weighting.gamma_logit.grad.item() == pytest.approx(0.0, abs=1e-5)
+    assert not weights.requires_grad
 
 
-def test_gamma_is_owned_by_optimizer_and_learns_from_loss():
+def test_quality_weights_are_fixed_and_detached_from_score_inputs():
     weighting = QualityWeighting(sync_distributed=False)
-    optimizer = torch.optim.SGD(weighting.parameters(), lr=0.1)
-    assert any(parameter is weighting.gamma_logit for group in optimizer.param_groups for parameter in group["params"])
-    initial_gamma = weighting.gamma.detach().clone()
+    wer = torch.tensor([0.1, 0.4, 0.7, 0.2], requires_grad=True)
+    mos = torch.tensor([1.5, 4.2, 3.5, 4.7], requires_grad=True)
 
-    weights = weighting(
-        torch.tensor([0.1, 0.4, 0.7, 0.2]),
-        torch.tensor([1.5, 4.2, 3.5, 4.7]),
-    )
-    # Distinct flow errors couple reconstruction training to the metric mixture.
-    loss = (weights * torch.tensor([3.0, 0.2, 1.7, 0.8])).mean()
-    loss.backward()
+    weights = weighting(wer, mos)
 
-    assert weighting.gamma_logit.grad is not None
-    assert torch.isfinite(weighting.gamma_logit.grad)
-    assert weighting.gamma_logit.grad.abs().item() > 1e-5
-    optimizer.step()
-    assert not torch.equal(initial_gamma, weighting.gamma.detach())
+    assert list(weighting.parameters()) == []
+    assert not weights.requires_grad
+    assert weights.grad_fn is None
+    assert wer.grad is None and mos.grad is None
+    assert all(not value.requires_grad for value in weighting.last_metrics.values())
 
 
-def test_gamma_gradient_includes_reward_normalization():
+def test_fixed_reward_mix_controls_ranking_of_conflicting_scores():
+    wer = torch.tensor([0.0, 1.0])
+    mos = torch.tensor([1.0, 5.0])
+
+    favor_wer = QualityWeighting(wer_weight=0.8, mos_weight=0.2, sync_distributed=False)(wer, mos)
+    favor_mos = QualityWeighting(wer_weight=0.2, mos_weight=0.8, sync_distributed=False)(wer, mos)
+
+    assert favor_wer[0] > favor_wer[1]
+    assert favor_mos[0] < favor_mos[1]
+
+
+@pytest.mark.parametrize("wer_weight,mos_weight", [(1.0, 0.0), (0.0, 1.0)])
+def test_single_metric_mix_ignores_zero_weight_score(wer_weight, mos_weight):
+    weighting = QualityWeighting(wer_weight=wer_weight, mos_weight=mos_weight, sync_distributed=False)
+    wer = torch.tensor([0.1, 0.4, 0.7])
+    mos = torch.tensor([1.5, 4.2, 3.5])
+    reference = weighting(wer, mos)
+
+    if wer_weight == 0.0:
+        wer = 1.0 - wer
+    else:
+        mos = 6.0 - mos
+
+    assert torch.equal(reference, weighting(wer, mos))
+
+
+def test_quality_weighting_adds_no_checkpoint_state_and_tracks_device():
     weighting = QualityWeighting(sync_distributed=False)
-    wer = torch.tensor([0.1, 0.4, 0.7, 0.2])
-    mos = torch.tensor([1.5, 4.2, 3.5, 4.7])
-    errors = torch.tensor([3.0, 0.2, 1.7, 0.8])
+    weighting.to(device="cpu", dtype=torch.float64)
 
-    (weighting(wer, mos) * errors).mean().backward()
-    analytical_gradient = weighting.gamma_logit.grad.item()
-    delta = 1e-3
-    with torch.no_grad():
-        weighting.gamma_logit.add_(delta)
-        upper_loss = (weighting(wer, mos) * errors).mean().item()
-        weighting.gamma_logit.sub_(2.0 * delta)
-        lower_loss = (weighting(wer, mos) * errors).mean().item()
-    numerical_gradient = (upper_loss - lower_loss) / (2.0 * delta)
-
-    assert analytical_gradient == pytest.approx(numerical_gradient, rel=2e-3, abs=5e-5)
-
-
-def test_checkpoint_restores_learned_mixture_and_weights():
-    weighting = QualityWeighting(gamma_init=0.25, sync_distributed=False)
-    with torch.no_grad():
-        weighting.gamma_logit.add_(0.7)
-    wer = torch.tensor([0.1, 0.4, 0.7, 0.2])
-    mos = torch.tensor([1.5, 4.2, 3.5, 4.7])
-    checkpoint = io.BytesIO()
-    torch.save(weighting.state_dict(), checkpoint)
-    checkpoint.seek(0)
-    restored = QualityWeighting(sync_distributed=False)
-    restored.load_state_dict(torch.load(checkpoint, weights_only=True))
-
-    assert torch.equal(restored.gamma, weighting.gamma)
-    assert torch.equal(restored(wer, mos), weighting(wer, mos))
-
-
-@pytest.mark.parametrize("logit", [-1000.0, 1000.0])
-def test_gamma_stays_numerically_inside_open_unit_interval(logit):
-    weighting = QualityWeighting(sync_distributed=False)
-    with torch.no_grad():
-        weighting.gamma_logit.fill_(logit)
-
-    assert 0.0 < weighting.gamma.item() < 1.0
+    assert weighting.state_dict() == {}
+    assert list(weighting.parameters()) == []
+    weights = weighting(torch.tensor([0.1, 0.4]), torch.tensor([1.5, 4.2]))
+    assert weights.device == torch.device("cpu")
+    assert weights.dtype == torch.float32
 
 
 def test_low_precision_inputs_use_float32_statistics():
@@ -154,14 +146,11 @@ def test_low_precision_inputs_use_float32_statistics():
     assert torch.equal(weights, weighting(wer.float(), mos.float()))
 
 
-def test_distributed_unequal_batches_match_global_weights_and_gamma_gradients(monkeypatch):
+def test_distributed_unequal_batches_match_global_weights(monkeypatch):
     all_wer = torch.tensor([0.1, 0.4, 0.7, 0.2, 0.8])
     all_mos = torch.tensor([1.5, 4.2, 3.5, 4.7, 2.5])
-    errors = torch.tensor([3.0, 0.2, 1.7, 0.8, 2.2])
-    reference = QualityWeighting(gamma_init=0.35, sync_distributed=False)
+    reference = QualityWeighting(wer_weight=0.35, mos_weight=0.65, sync_distributed=False)
     global_weights = reference(all_wer, all_mos)
-    (global_weights * errors).sum().backward()
-    expected_gamma_gradient = reference.gamma_logit.grad.clone()
     # Two ranks have unequal batch sizes; the first score gather must pad rank 0.
     sizes = [2, 3]
     normalized_scores = torch.stack((1.0 - all_wer, (all_mos - 1.0) / 4.0), dim=-1)
@@ -191,18 +180,14 @@ def test_distributed_unequal_batches_match_global_weights_and_gamma_gradients(mo
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: active_rank["value"])
     monkeypatch.setattr(torch.distributed, "all_gather", gather)
-    rank_gradients = []
     for rank, batch_slice in enumerate((slice(0, 2), slice(2, 5))):
         active_rank["value"] = rank
-        weighting = QualityWeighting(gamma_init=0.35)
+        weighting = QualityWeighting(wer_weight=0.35, mos_weight=0.65)
         local_weights = weighting(all_wer[batch_slice], all_mos[batch_slice])
-        assert torch.allclose(local_weights, global_weights.detach()[batch_slice])
-        (local_weights * errors[batch_slice]).sum().backward()
-        rank_gradients.append(weighting.gamma_logit.grad)
-
-    # Sum partial losses to compare the same global objective; averaging rank
-    # means would change sample weighting when the two local sizes differ.
-    assert torch.allclose(sum(rank_gradients), expected_gamma_gradient, atol=1e-6)
+        assert torch.allclose(local_weights, global_weights[batch_slice])
+        assert not local_weights.requires_grad
+        torch.testing.assert_close(weighting.last_metrics["reward_mean"], reference.last_metrics["reward_mean"])
+        torch.testing.assert_close(weighting.last_metrics["weight_mean"], reference.last_metrics["weight_mean"])
     assert gather_calls == [(0, "sizes"), (0, "scores"), (1, "sizes"), (1, "scores")]
 
 
@@ -227,20 +212,26 @@ def test_distributed_synchronization_can_be_disabled(monkeypatch):
         ("w_min", 1.2),
         ("alpha", 0.0),
         ("alpha", -1.0),
-        ("gamma_init", 0.0),
-        ("gamma_init", 1.0),
+        ("wer_weight", -0.1),
+        ("mos_weight", -0.1),
         ("eps", 0.0),
         ("eps", -1e-6),
     ]
     + [
         (parameter, value)
-        for parameter in ("w_min", "alpha", "gamma_init", "eps")
+        for parameter in ("w_min", "alpha", "wer_weight", "mos_weight", "eps")
         for value in (float("nan"), float("inf"))
     ],
 )
 def test_invalid_configuration_is_rejected(parameter, value):
     with pytest.raises(ValueError):
         QualityWeighting(**{parameter: value})
+
+
+@pytest.mark.parametrize("wer_weight,mos_weight", [(0.0, 0.0), (0.4, 0.4), (0.8, 0.4)])
+def test_reward_mix_must_sum_to_one(wer_weight, mos_weight):
+    with pytest.raises(ValueError):
+        QualityWeighting(wer_weight=wer_weight, mos_weight=mos_weight)
 
 
 @pytest.mark.parametrize(

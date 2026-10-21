@@ -95,7 +95,7 @@ def test_flow_weights_scale_valid_frames_and_preserve_positive_gradients(mode, m
 @pytest.mark.parametrize(
     "mode,schedule", [("cfm", "parallel"), ("cfm_forcing", "parallel"), ("cfm_forcing", "streaming")]
 )
-def test_training_batch_reaches_quality_module_and_backpropagates_gamma(mode, schedule):
+def test_training_batch_uses_fixed_quality_weights_and_trains_generator(mode, schedule):
     model = build_model(mode)
     if mode == "cfm_forcing":
         model.generator.train_schedule = schedule
@@ -106,17 +106,23 @@ def test_training_batch_reaches_quality_module_and_backpropagates_gamma(mode, sc
     def record_scores(_, args):
         captured["scores"] = args
 
+    def record_weights(_, _args, weights):
+        captured["weights"] = weights
+
     handle = model.quality_weighting.register_forward_pre_hook(record_scores)
+    weight_handle = model.quality_weighting.register_forward_hook(record_weights)
     try:
         losses = model.get_losses(batch)
     finally:
         handle.remove()
+        weight_handle.remove()
     sum(losses.values()).backward()
 
     assert captured["scores"][0] is batch["wer"]
     assert captured["scores"][1] is batch["mos"]
-    gradient = model.quality_weighting.gamma_logit.grad
-    assert torch.isfinite(gradient) and gradient.abs() > 1e-8
+    assert not captured["weights"].requires_grad
+    assert list(model.quality_weighting.parameters()) == []
+    assert all("quality_weighting" not in name for name, _ in model.named_parameters())
     assert model.generator.estimator.proj_out.weight.grad.abs().sum() > 0
 
 
@@ -124,8 +130,9 @@ def test_training_batch_reaches_quality_module_and_backpropagates_gamma(mode, sc
 def test_only_flow_objective_receives_quality_weights(mode):
     weighted = build_model(mode)
     baseline = build_model(mode, enabled=False)
-    missing, unexpected = weighted.load_state_dict(baseline.state_dict(), strict=False)
-    assert missing == ["quality_weighting.gamma_logit"] and unexpected == []
+    # The fixed mixture adds no state, so either model can load the other's weights strictly.
+    weighted.load_state_dict(baseline.state_dict(), strict=True)
+    baseline.load_state_dict(weighted.state_dict(), strict=True)
     # Equal scores imply exactly 0.6 weights for all samples.
     batch = training_batch()
     batch["wer"] = torch.full((4,), 0.2)
@@ -191,7 +198,8 @@ def test_training_logs_quality_statistics(monkeypatch):
     result = model.training_step(training_batch(), 0)
 
     assert torch.isfinite(result["loss"])
-    assert logged["quality/gamma"] == pytest.approx(0.5)
+    assert "quality/gamma" not in logged
+    assert torch.isfinite(logged["quality/reward_mean"])
     assert logged["quality/weight_min"] >= 0.2
     assert logged["quality/weight_max"] <= 1.0
 

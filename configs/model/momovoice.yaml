@@ -31,13 +31,14 @@ dur_loss_weight: 0.2
 align_loss_weight: 0.2
 diff_loss_weight: 1.0
 # Optional quality-aware pretraining; scored metadata adds |wer|mos after text.
-# Gamma learns through the weighted flow loss. Advantages use the distributed
-# minibatch by default; validation always uses the unweighted objective.
+# Fixed weights approximately balance normalized means: WER 0.908, MOS 0.600.
+# Advantages use the distributed minibatch; validation uses the unweighted objective.
 quality_weighting:
   enabled: true
   w_min: 0.2
   alpha: 1.0
-  gamma_init: 0.5
+  wer_weight: 0.4
+  mos_weight: 0.6
   eps: 1.0e-6
   sync_distributed: true
 # Bootstrap the new acoustic prior before MAS is allowed to label it. This

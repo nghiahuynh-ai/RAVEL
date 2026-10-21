@@ -362,11 +362,16 @@ Before launching a run, update the selected data configuration with the paths to
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
 Set `model.quality_weighting.enabled=true` to train with WER/MOS-based flow-loss
-weights. Scored training metadata is required; defaults use a learnable reward
-mixture, batch-standardized advantages, `w_min=0.2`, and `alpha=1.0`. See
-[quality-aware pretraining](docs/quality_pretraining.md) for the objective,
-distributed behavior, and the limits of learning the reward mixture from the
-training loss.
+weights. Scored training metadata is required; defaults use the fixed mixture
+`0.4 * clip(1 - WER, 0, 1) + 0.6 * clip((MOS - 1) / 4, 0, 1)`,
+batch-standardized advantages, `w_min=0.2`, and `alpha=1.0`. Configure the mixture
+with `model.quality_weighting.wer_weight` and `mos_weight`; both must be
+non-negative and sum to one. Assuming negligible clipping, the mean WER of 9.2%
+and MOS of 3.4 give normalized means of approximately 0.908 and 0.600.
+Balancing their mean contributions gives
+weights 0.3979 and 0.6021, rounded to 0.4 and 0.6. This is a starting heuristic:
+advantage centering removes reward means, so score variances, correlations, and
+held-out synthesis quality are needed to choose the best mixture.
 
 ### Per-speaker text cleaners
 

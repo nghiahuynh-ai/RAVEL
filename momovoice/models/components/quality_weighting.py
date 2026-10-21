@@ -8,36 +8,30 @@ from torch import nn
 
 
 class QualityWeighting(nn.Module):
-    def __init__(self, w_min=0.2, alpha=1.0, gamma_init=0.5, eps=1e-6, sync_distributed=True):
+    def __init__(self, w_min=0.2, alpha=1.0, wer_weight=0.4, mos_weight=0.6, eps=1e-6, sync_distributed=True):
         super().__init__()
         if not 0.0 < w_min < 1.0:
             raise ValueError("quality_weighting.w_min must be in (0, 1).")
         if not math.isfinite(alpha) or alpha <= 0.0:
             raise ValueError("quality_weighting.alpha must be finite and positive.")
-        if not 0.0 < gamma_init < 1.0:
-            raise ValueError("quality_weighting.gamma_init must be in (0, 1).")
+        if not all(math.isfinite(value) and value >= 0.0 for value in (wer_weight, mos_weight)):
+            raise ValueError("quality_weighting.wer_weight and mos_weight must be finite and non-negative.")
+        if not math.isclose(wer_weight + mos_weight, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("quality_weighting.wer_weight and mos_weight must sum to 1.")
         if not math.isfinite(eps) or eps <= 0.0:
             raise ValueError("quality_weighting.eps must be finite and positive.")
         self.w_min = w_min
         self.alpha = alpha
+        self.wer_weight = wer_weight
+        self.mos_weight = mos_weight
         self.eps = eps
         self.sync_distributed = sync_distributed
-        self.gamma_logit = nn.Parameter(torch.tensor(math.log(gamma_init / (1.0 - gamma_init))))
+        # Follow model device moves without adding any optimizer or checkpoint state.
+        self.register_buffer("_device", torch.empty(0), persistent=False)
         self.last_metrics = {}
 
-    @property
-    def gamma(self):
-        # Sigmoid is mathematically open-bounded; keep that contract when extreme
-        # logits would otherwise round to exactly zero or one in floating point.
-        epsilon = torch.finfo(torch.float32).eps
-        return self.gamma_logit.float().sigmoid().clamp(epsilon, 1.0 - epsilon)
-
     def _gather_scores(self, scores):
-        """Gather constant metadata, keeping all gamma-dependent math local.
-
-        This retains gradients through global reward moments without needing
-        autograd collectives. Padding supports unequal per-rank batch sizes.
-        """
+        """Gather metadata for global batch statistics, padding unequal batch sizes."""
         if not (self.sync_distributed and dist.is_available() and dist.is_initialized()):
             return scores, 0
         world_size = dist.get_world_size()
@@ -55,16 +49,15 @@ class QualityWeighting(nn.Module):
         return torch.cat([value[:length] for value, length in zip(gathered, sizes)]), offset
 
     def forward(self, wer, mos):
-        wer = torch.as_tensor(wer, device=self.gamma_logit.device, dtype=torch.float32).detach()
-        mos = torch.as_tensor(mos, device=self.gamma_logit.device, dtype=torch.float32).detach()
+        wer = torch.as_tensor(wer, device=self._device.device, dtype=torch.float32).detach()
+        mos = torch.as_tensor(mos, device=self._device.device, dtype=torch.float32).detach()
         if wer.ndim != 1 or wer.numel() == 0 or mos.shape != wer.shape:
             raise ValueError("WER and MOS must have the same nonempty shape (batch,).")
         if not torch.isfinite(wer).all() or not torch.isfinite(mos).all():
             raise ValueError("WER and MOS must contain only finite scores.")
         scores = torch.stack(((1.0 - wer).clamp(0.0, 1.0), ((mos - 1.0) / 4.0).clamp(0.0, 1.0)), dim=-1)
         scores, offset = self._gather_scores(scores)
-        gamma = self.gamma
-        rewards = gamma * scores[:, 0] + (1.0 - gamma) * scores[:, 1]
+        rewards = self.wer_weight * scores[:, 0] + self.mos_weight * scores[:, 1]
         # Subtract a common value first so a tied FP32 batch centers to exactly
         # zero instead of amplifying rounding error through the small epsilon.
         shifted = rewards - rewards[0]
@@ -75,7 +68,8 @@ class QualityWeighting(nn.Module):
         weights = self.w_min + (1.0 - self.w_min) * (self.alpha * advantages).sigmoid()
         local_weights = weights[offset : offset + wer.shape[0]]
         self.last_metrics = {
-            "gamma": gamma.detach(),
+            "wer_weight": rewards.new_tensor(self.wer_weight),
+            "mos_weight": rewards.new_tensor(self.mos_weight),
             "reward_mean": rewards.mean().detach(),
             "reward_std": variance.detach().sqrt(),
             "weight_mean": weights.mean().detach(),
