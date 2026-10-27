@@ -41,6 +41,23 @@ def _maximum_path_torch(value, mask):
     return path
 
 
+# Host staging buffers reused across calls. Allocating fresh [B, T_x, T_y] host
+# arrays every step means ~80k new page faults per step, and with
+# kernel.numa_balancing=1 on a fragmented host each fault costs ~500 us of failed
+# page migration/compaction, collapsing training to ~0.1 it/s. Pinned buffers
+# are faulted once and never migrated.
+_host_buffers = {}
+
+
+def _host_buffer(name, shape, dtype, pin):
+    numel = int(np.prod(shape))
+    buf = _host_buffers.get(name)
+    if buf is None or buf.numel() < numel:
+        buf = torch.empty(int(numel * 1.25), dtype=dtype, pin_memory=pin)
+        _host_buffers[name] = buf
+    return buf[:numel].view(shape)
+
+
 def maximum_path(value, mask):
     """Find the maximum monotonic path, using Cython when available.
 
@@ -50,14 +67,16 @@ def maximum_path(value, mask):
     if maximum_path_c is None:
         return _maximum_path_torch(value, mask)
 
-    value = value * mask
     device = value.device
     dtype = value.dtype
-    value = value.data.cpu().numpy().astype(np.float32)
-    path = np.zeros_like(value).astype(np.int32)
-    mask = mask.data.cpu().numpy()
+    pin = device.type == "cuda"
+    value = (value * mask).float()
+    t_x_max = mask.sum(1)[:, 0].to(torch.int32).cpu().numpy()
+    t_y_max = mask.sum(2)[:, 0].to(torch.int32).cpu().numpy()
 
-    t_x_max = mask.sum(1)[:, 0].astype(np.int32)
-    t_y_max = mask.sum(2)[:, 0].astype(np.int32)
-    maximum_path_c(path, value, t_x_max, t_y_max)
-    return torch.from_numpy(path).to(device=device, dtype=dtype)
+    value_host = _host_buffer("value", value.shape, torch.float32, pin)
+    value_host.copy_(value)
+    path_host = _host_buffer("path", value.shape, torch.int32, pin)
+    path_host.zero_()
+    maximum_path_c(path_host.numpy(), value_host.numpy(), t_x_max, t_y_max)
+    return torch.empty(path_host.shape, device=device, dtype=dtype).copy_(path_host)

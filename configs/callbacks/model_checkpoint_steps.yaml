@@ -19,7 +19,7 @@ model_checkpoint_steps:
   save_top_k: 1 # with monitor=null this keeps a single rolling step checkpoint
   auto_insert_metric_name: False # filename already spells out the metric
   save_weights_only: False # keep optimizer/loop state so runs can resume
-  every_n_train_steps: 20000 # ~25 min at the observed ~3.6 steps/s
+  every_n_train_steps: 5000 # ~40 min at emilia-20k's ~2 steps/s; 20000 cost ~2.5h per stalled run
   train_time_interval: null # checkpoints are monitored at the specified time interval
   every_n_epochs: null # mutually exclusive with every_n_train_steps
   save_on_train_epoch_end: null # whether to run checkpointing at the end of the training epoch or the end of validation

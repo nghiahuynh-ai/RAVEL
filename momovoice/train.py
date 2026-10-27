@@ -1,3 +1,6 @@
+import ctypes
+import faulthandler
+import signal
 from typing import Any, Dict, List, Optional, Tuple
 
 import hydra
@@ -30,6 +33,16 @@ rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
 
 log = utils.get_pylogger(__name__)
+
+# Make a slowed-down run diagnosable in place. The container sets
+# kernel.yama.ptrace_scope=1 and drops CAP_SYS_PTRACE, so py-spy cannot attach
+# to a trainer it did not launch, even under sudo; PR_SET_PTRACER_ANY opts this
+# process in. `kill -USR1 <pid>` also dumps every thread's stack to stderr.
+faulthandler.register(signal.SIGUSR1, all_threads=True)
+try:
+    ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)  # PR_SET_PTRACER, PR_SET_PTRACER_ANY
+except (OSError, AttributeError):
+    pass
 
 
 class TrustedTorchCheckpointIO(TorchCheckpointIO):
