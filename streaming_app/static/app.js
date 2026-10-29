@@ -511,8 +511,9 @@ function startGeneration() {
   $("timeline").querySelectorAll(".tl-bar").forEach((el) => el.remove());
   $("waveEmpty").classList.remove("hide");
   $("waveEmpty").textContent = "Waiting for the first chunk…";
-  ["sTtfa", "sChunks", "sRtf", "sAudio"].forEach((id) => ($(id).textContent = "—"));
-  $("sRtfSub").textContent = "vs. real time";
+  ["sTtfa", "sRtf", "sThroughput", "sAudio"].forEach((id) => ($(id).textContent = "—"));
+  $("sRtfSub").textContent = "worker time ÷ audio";
+  $("sThroughputSub").textContent = "audio ÷ worker time";
   $("download").disabled = true;
   $("play").disabled = true;
   paintAvatar($("nowAvatar"), state.voice.name);
@@ -566,7 +567,6 @@ function stopGeneration() {
 
 function onAccepted(msg) {
   if (state.run) state.run.chunkMs = msg.settings.chunk * 1000;
-  $("sChunkLen").textContent = `${Math.round(msg.settings.chunk * 1000)} ms windows`;
   const box = $("transcript");
   box.hidden = false;
   box.innerHTML = "<b>Speaking:</b> ";
@@ -591,12 +591,9 @@ function onChunk(run, h, pcm) {
   addSegment(run, h.start, pcm.length);
   addTimelineBar(h, pcm.length, run.chunkMs);
   const audioSec = (h.start + pcm.length) / h.sample_rate;
-  setStat("sChunks", `${run.chunks}/${run.nChunks}`);
   setStat("sAudio", `${audioSec.toFixed(1)} s`);
-  $("sAudioSub").textContent = `of ${(run.total / h.sample_rate).toFixed(1)} s`;
-  const speed = audioSec / (h.elapsed_ms / 1000);
-  $("sRtf").textContent = `${speed.toFixed(1)}×`;
-  $("sRtfSub").textContent = speed >= 1 ? "faster than real time" : "slower than real time";
+  $("sAudioSub").textContent = `of ${(run.total / h.sample_rate).toFixed(1)} s · ${run.chunks}/${run.nChunks} chunks`;
+  if (audioSec > 0) showRates(h.elapsed_ms / 1000 / audioSec, false);
   if (pcm.length && !run.startedAudio) {
     run.startedAudio = true;
     setStat("sTtfa", `${Math.round(h.elapsed_ms)} ms`);
@@ -617,9 +614,7 @@ function onDone(run, msg) {
     layoutSegments(run);
     $("tTot").textContent = fmt(msg.samples / player.sr);
   }
-  const speed = 1 / msg.rtf;
-  setStat("sRtf", `${speed.toFixed(1)}×`);
-  $("sRtfSub").textContent = `RTF ${msg.rtf.toFixed(3)} overall`;
+  if (msg.rtf > 0) showRates(msg.rtf, true);
   $("download").disabled = msg.samples === 0;
   setGenerating(false);
 }
@@ -635,6 +630,17 @@ function finishRun(run, interrupted) {
     if (!mel.failed) $("melEmpty").textContent = "Generation stopped.";
   }
   setGenerating(false);
+}
+
+// Both come from the worker clock (admission to latest chunk), excluding
+// network, gateway and queueing. For one request, throughput = 1 / RTF.
+function showRates(rtf, final) {
+  const set = final ? setStat : (id, value) => ($(id).textContent = value);
+  const scope = final ? "overall" : "so far";
+  set("sRtf", rtf.toFixed(3));
+  $("sRtfSub").textContent = `worker time ÷ audio, ${scope}`;
+  set("sThroughput", `${(1 / rtf).toFixed(1)}×`);
+  $("sThroughputSub").textContent = `real time, ${scope}`;
 }
 
 function setGenerating(on) {

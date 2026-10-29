@@ -385,6 +385,9 @@ class OnnxRuntime:
             "gen_ms": round((generated_at - state.window_started) * 1000, 1),
             "step_ms": round((now - state.window_started) * 1000, 1),
             "elapsed_ms": round((now - state.started) * 1000, 1),
+            # Monotonic and shared by every job on this host, so clients can
+            # measure worker busy time across overlapping requests.
+            "clock_ms": round(now * 1000, 1),
         }
         self.flush_batch_stats()
         if not self.store.append_chunk(state.job_id, state.attempt, header, pcm.tobytes()):

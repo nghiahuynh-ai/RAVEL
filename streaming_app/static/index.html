@@ -152,9 +152,9 @@
       </div>
 
       <div class="stats">
-        <div class="stat"><div class="stat-label">First audio</div><div class="stat-value" id="sTtfa">—</div><div class="stat-sub">time to first chunk</div></div>
-        <div class="stat"><div class="stat-label">Chunks</div><div class="stat-value" id="sChunks">—</div><div class="stat-sub" id="sChunkLen">window output</div></div>
-        <div class="stat"><div class="stat-label">Speed</div><div class="stat-value" id="sRtf">—</div><div class="stat-sub" id="sRtfSub">vs. real time</div></div>
+        <div class="stat"><div class="stat-label">First chunk</div><div class="stat-value" id="sTtfa">—</div><div class="stat-sub">worker time to first audio</div></div>
+        <div class="stat"><div class="stat-label">RTF</div><div class="stat-value" id="sRtf">—</div><div class="stat-sub" id="sRtfSub">worker time ÷ audio</div></div>
+        <div class="stat"><div class="stat-label">Throughput</div><div class="stat-value" id="sThroughput">—</div><div class="stat-sub" id="sThroughputSub">audio ÷ worker time</div></div>
         <div class="stat"><div class="stat-label">Audio</div><div class="stat-value" id="sAudio">—</div><div class="stat-sub" id="sAudioSub">generated</div></div>
       </div>
 
@@ -212,10 +212,11 @@
         <div class="kpi kpi-hero">
           <div class="stat-label">Throughput</div>
           <div class="kpi-hero-value"><span id="kThroughput">—</span><small>× real time</small></div>
-          <div class="stat-sub" id="kThroughputSub">seconds of audio produced per second, all listeners</div>
+          <div class="stat-sub" id="kThroughputSub">seconds of audio per second of worker busy time, all listeners</div>
         </div>
-        <div class="kpi"><div class="stat-label">Total time</div><div class="kpi-value" id="kWall">—</div><div class="stat-sub" id="kWallSub">first request to last sound</div></div>
-        <div class="kpi"><div class="stat-label">Wait for first sound</div><div class="kpi-value" id="kTtfa">—</div><div class="stat-sub" id="kTtfaSub">median per listener</div></div>
+        <div class="kpi"><div class="stat-label">Worker busy time</div><div class="kpi-value" id="kWall">—</div><div class="stat-sub" id="kWallSub">at least one request running</div></div>
+        <div class="kpi"><div class="stat-label">Time to first chunk</div><div class="kpi-value" id="kTtfa">—</div><div class="stat-sub" id="kTtfaSub">median per listener, worker clock</div></div>
+        <div class="kpi"><div class="stat-label">RTF</div><div class="kpi-value" id="kRtf">—</div><div class="stat-sub" id="kRtfSub">median per listener</div></div>
         <div class="kpi"><div class="stat-label">Running together</div><div class="kpi-value" id="kPeak">—</div><div class="stat-sub" id="kPeakSub">most requests on the GPU at once</div></div>
         <div class="kpi"><div class="stat-label">GPU batch size</div><div class="kpi-value" id="kBatch">—</div><div class="stat-sub" id="kBatchSub">average requests per GPU step</div></div>
       </div>
@@ -229,7 +230,7 @@
             <span class="lg-empty-item"><i class="lg-empty"></i>Warming up, no audio yet</span>
             <span><i class="lg-first"></i>First sound</span>
           </span>
-          <span class="num">First sound</span><span class="num">Audio</span><span class="num">Speed</span>
+          <span class="num" title="Time to first chunk, worker clock">TTFC</span><span class="num">Audio</span><span class="num" title="Real-time factor, worker clock">RTF</span>
         </div>
         <div class="gantt-body" id="bLanes">
           <div class="gantt-grid" id="bGrid" aria-hidden="true"></div>
@@ -281,8 +282,8 @@
         <p class="insight" id="bInsight" hidden></p>
         <div class="table-wrap">
           <table class="history">
-            <thead><tr><th>Run</th><th>Mode</th><th class="r">Listeners</th><th class="r">Total time</th><th class="tp">Throughput</th><th class="r">First sound, median</th><th class="r">p95</th><th class="r">Batch size</th></tr></thead>
-            <tbody id="bHistory"><tr class="empty"><td colspan="8">Finished runs appear here.</td></tr></tbody>
+            <thead><tr><th>Run</th><th>Mode</th><th class="r">Listeners</th><th class="r">Busy time</th><th class="tp">Throughput</th><th class="r">TTFC, median</th><th class="r">p95</th><th class="r">RTF, median</th><th class="r">Batch size</th></tr></thead>
+            <tbody id="bHistory"><tr class="empty"><td colspan="9">Finished runs appear here.</td></tr></tbody>
           </table>
         </div>
       </div>

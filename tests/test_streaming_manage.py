@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,3 +107,48 @@ def test_configuration_changes_require_restart(deployment, monkeypatch):
 def test_process_start_recognizes_current_process():
     assert process_start(os.getpid()) is not None
     assert process_start(99999999) is None
+
+
+@pytest.fixture
+def preflight(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUN_DIR", str(tmp_path / "run"))
+    model_dir = tmp_path / "onnx"
+    model_dir.mkdir()
+    for name in ("frontend.onnx", "velocity.onnx", "vocoder.onnx", "config.json", "generation_config.json"):
+        (model_dir / name).touch()
+    (model_dir / "manifest.json").write_text(json.dumps({"format_version": 1, "checkpoint": "test.ckpt"}))
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "voices.json").write_text(json.dumps([{"id": "test"}]))
+    for kind in ("spks", "styles"):
+        (voices_dir / f"test.{kind}.npy").touch()
+    monkeypatch.setenv("MOMOVOICE_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("MOMOVOICE_VOICES_DIR", str(voices_dir))
+    monkeypatch.delenv("MOMOVOICE_ONNX_PROVIDER", raising=False)
+    monkeypatch.setattr("streaming_app.manage.sys.version_info", (3, 12))
+    monkeypatch.setattr("streaming_app.manage.importlib.metadata.version", lambda package: "0.5.9")
+    monkeypatch.setattr("streaming_app.manage.shutil.which", lambda name: "/usr/bin/espeak-ng")
+    monkeypatch.setattr("streaming_app.manage.ctypes.CDLL", lambda name: None)
+    return Deployment()
+
+
+def test_preflight_rejects_cpu_runtime_despite_gpu_package_metadata(preflight, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"])
+    )
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider.*CPU onnxruntime package"):
+        preflight.deploy()
+    assert not preflight.run_dir.exists()
+
+
+@pytest.mark.parametrize("provider", ["CUDAExecutionProvider", "CPUExecutionProvider"])
+def test_preflight_checks_selected_onnx_provider(preflight, monkeypatch, provider):
+    monkeypatch.setenv("MOMOVOICE_ONNX_PROVIDER", provider)
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: [provider]))
+    preflight.check()
+
+
+def test_preflight_reports_broken_onnx_import(preflight, monkeypatch):
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    with pytest.raises(RuntimeError, match="ONNX Runtime could not be imported"):
+        preflight.check()

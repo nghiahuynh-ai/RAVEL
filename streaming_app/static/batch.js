@@ -7,6 +7,10 @@
  * The chart below compares requests generating (client view) with jobs
  * per velocity forward pass (server counters from api/info).
  *
+ * TTFC, RTF and throughput use the worker clock carried in every chunk
+ * header, so network, gateway and slot waits do not count. The timeline
+ * above them stays in browser time.
+ *
  * "Without batching" is a client-side FIFO with one request in flight. It
  * models a server without batching, so both modes are timed from each
  * request's arrival and their results are directly comparable.
@@ -173,6 +177,10 @@ function planLanes() {
     acceptedAt: null,
     firstAudioAt: null,
     doneAt: null,
+    ttfc: null,
+    elapsed: null,
+    workerStart: null,
+    workerEnd: null,
     chunks: [],
     pcm: [],
     audio: 0,
@@ -201,7 +209,7 @@ function buildLanes(lanes) {
         <div class="lane-meta"><div class="lane-name"></div><div class="lane-state"><i></i><span></span></div></div>
       </div>
       <div class="lane-track"><div class="lane-wait"></div><div class="lane-head"></div><div class="lane-first"></div></div>
-      <div class="num lane-ttfa">—</div><div class="num lane-audio">—</div><div class="num lane-speed">—</div>`;
+      <div class="num lane-ttfc">—</div><div class="num lane-audio">—</div><div class="num lane-rtf">—</div>`;
     paintAvatar(row.querySelector(".avatar"), lane.voice.name);
     row.querySelector(".lane-name").textContent = `#${lane.i + 1} ${lane.voice.name}`;
     row.querySelector(".lane-id").title = lane.text;
@@ -215,9 +223,9 @@ function buildLanes(lanes) {
       head: row.querySelector(".lane-head"),
       first: row.querySelector(".lane-first"),
       state: row.querySelector(".lane-state span"),
-      ttfa: row.querySelector(".lane-ttfa"),
+      ttfc: row.querySelector(".lane-ttfc"),
       audio: row.querySelector(".lane-audio"),
-      speed: row.querySelector(".lane-speed"),
+      rtf: row.querySelector(".lane-rtf"),
     };
     body.appendChild(row);
     renderLane(lane, 0);
@@ -374,7 +382,10 @@ function onLaneChunk(run, lane, h, pcm) {
     lane.total = h.total;
     lane.nChunks = h.n_chunks;
     lane.sr = h.sample_rate;
+    lane.workerStart = h.clock_ms - h.elapsed_ms;
   }
+  lane.workerEnd = h.clock_ms;
+  lane.elapsed = h.elapsed_ms;
   const t0 = lane.chunks.length ? lane.chunks[lane.chunks.length - 1].t1 : lane.acceptedAt;
   const win = document.createElement("div");
   win.className = "win" + (pcm.length ? "" : " empty");
@@ -389,6 +400,7 @@ function onLaneChunk(run, lane, h, pcm) {
   lane.audio = (h.start + pcm.length) / h.sample_rate;
   if (pcm.length && lane.firstAudioAt === null) {
     lane.firstAudioAt = t;
+    lane.ttfc = h.elapsed_ms;
     lane.el.first.classList.add("on");
     placePoint(lane.el.first, t, run.domain);
     lane.el.listen.disabled = false;
@@ -481,16 +493,39 @@ function batchAverage(run) {
 }
 
 /* ---------------- metrics ---------------- */
+// Worker time per second of audio: final from the server, otherwise so far.
+function laneRtf(lane) {
+  if (lane.rtf) return lane.rtf;
+  return lane.audio && lane.elapsed !== null ? lane.elapsed / 1000 / lane.audio : null;
+}
+
+// Union of each request's worker interval (admission to latest chunk), so
+// idle gaps between requests, e.g. without batching, are not counted.
+function workerBusy(lanes) {
+  const spans = lanes.filter((l) => l.workerStart !== null).map((l) => [l.workerStart, l.workerEnd]);
+  spans.sort((a, b) => a[0] - b[0]);
+  let busy = 0;
+  let end = -Infinity;
+  for (const [s, e] of spans) {
+    if (e <= end) continue;
+    busy += e - Math.max(s, end);
+    end = e;
+  }
+  return busy;
+}
+
 function runMetrics(run) {
-  const t = run.done ? run.endedAt : now(run);
   const audio = batch.lanes.reduce((sum, l) => sum + l.audio, 0);
-  const ttfas = batch.lanes.filter((l) => l.firstAudioAt !== null).map((l) => l.firstAudioAt - l.arriveAt);
+  const busy = workerBusy(batch.lanes);
+  const ttfcs = batch.lanes.filter((l) => l.ttfc !== null).map((l) => l.ttfc);
+  const rtfs = batch.lanes.map(laneRtf).filter((v) => v !== null);
   return {
-    wall: t,
+    busy,
     audio,
-    throughput: t > 0 && audio > 0 ? audio / (t / 1000) : null,
-    p50: quantile(ttfas, 0.5),
-    p95: quantile(ttfas, 0.95),
+    throughput: busy > 0 && audio > 0 ? audio / (busy / 1000) : null,
+    p50: quantile(ttfcs, 0.5),
+    p95: quantile(ttfcs, 0.95),
+    rtf: quantile(rtfs, 0.5),
     batchAvg: batchAverage(run),
     completed: batch.lanes.filter((l) => l.state === "done").length,
   };
@@ -571,12 +606,10 @@ function renderLane(lane, t) {
   const headFrom = lane.chunks.length ? lane.chunks[lane.chunks.length - 1].t1 : lane.acceptedAt;
   el.head.hidden = lane.state !== "generating" || headFrom === null;
   if (!el.head.hidden) placeSpan(el.head, headFrom, t, domain);
-  setText(el.ttfa, lane.firstAudioAt === null ? "—" : msOrSecs(lane.firstAudioAt - lane.arriveAt));
+  setText(el.ttfc, lane.ttfc === null ? "—" : msOrSecs(lane.ttfc));
   setText(el.audio, lane.audio ? `${lane.audio.toFixed(1)} s` : "—");
-  let speed = "—";
-  if (lane.rtf) speed = `${(1 / lane.rtf).toFixed(1)}×`;
-  else if (lane.audio && lane.acceptedAt !== null && t > lane.acceptedAt) speed = `${(lane.audio / ((t - lane.acceptedAt) / 1000)).toFixed(1)}×`;
-  setText(el.speed, speed);
+  const rtf = laneRtf(lane);
+  setText(el.rtf, rtf === null ? "—" : rtf.toFixed(3));
   el.row.classList.toggle("listening", batch.listening === lane);
 }
 
@@ -763,10 +796,11 @@ function renderHistory() {
       `#${r.n}`,
       r.mode === "batched" ? "With batching" : "Without batching",
       `${r.completed}/${r.count} · ${r.arrival === "burst" ? "burst" : `every ${STAGGER_LABEL}`}`,
-      secs(r.wall),
+      secs(r.busy),
       null,
       r.p50 === null ? "—" : msOrSecs(r.p50),
       r.p95 === null ? "—" : msOrSecs(r.p95),
+      r.rtf === null ? "—" : r.rtf.toFixed(3),
       r.batchAvg === null ? "—" : r.batchAvg.toFixed(1),
     ];
     cells.forEach((text, i) => {
@@ -820,7 +854,7 @@ function renderInsight() {
   gain.textContent = `${ratio.toFixed(1)}× more audio per second`;
   box.append(gain, " than serving them one at a time");
   if (c.p50 !== null && s.p50 !== null) {
-    box.append(", and the median wait for the first sound went from ");
+    box.append(", and the median time to first chunk on the worker went from ");
     const ttfa = document.createElement("b");
     ttfa.textContent = `${msOrSecs(s.p50)} to ${msOrSecs(c.p50)}`;
     box.append(ttfa);
@@ -843,10 +877,11 @@ function batchFrame() {
       for (const lane of batch.lanes) renderLane(lane, t);
       const m = runMetrics(run);
       setText($("kThroughput"), m.throughput === null ? "—" : m.throughput.toFixed(1));
-      setText($("kThroughputSub"), m.audio ? `${m.audio.toFixed(1)} s of audio for ${batch.lanes.length} listener${batch.lanes.length === 1 ? "" : "s"}` : "seconds of audio produced per second, all listeners");
-      setText($("kWall"), secs(m.wall));
+      setText($("kThroughputSub"), m.audio && m.busy ? `${m.audio.toFixed(1)} s of audio in ${secs(m.busy)} of worker time, ${batch.lanes.length} listener${batch.lanes.length === 1 ? "" : "s"}` : "seconds of audio per second of worker busy time, all listeners");
+      setText($("kWall"), m.busy ? secs(m.busy) : "—");
       setText($("kTtfa"), m.p50 === null ? "—" : msOrSecs(m.p50));
-      setText($("kTtfaSub"), m.p95 === null ? "median per listener" : `median · slowest 5%: ${msOrSecs(m.p95)}`);
+      setText($("kTtfaSub"), m.p95 === null ? "median per listener, worker clock" : `median · slowest 5%: ${msOrSecs(m.p95)}`);
+      setText($("kRtf"), m.rtf === null ? "—" : m.rtf.toFixed(3));
       setText($("kPeak"), String(run.peak));
       setText($("kPeakSub"), batch.capacity ? `most requests on the GPU at once, of ${batch.capacity}` : "most requests on the GPU at once");
       setText($("kBatch"), m.batchAvg === null ? "—" : m.batchAvg.toFixed(1));
