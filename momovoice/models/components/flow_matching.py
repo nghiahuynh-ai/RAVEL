@@ -7,6 +7,7 @@ import torch
 
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
+from momovoice.models.components.reward_conditioning import validate_reward_bins
 from momovoice.models.components.sampling import TaperedStepSizeScheduler
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.pylogger import get_pylogger
@@ -36,11 +37,13 @@ class BASECFM(torch.nn.Module, ABC):
         style_emb_dim=0,
         speaker_dropout=False,
         style_dropout=False,
+        reward_num_bins=0,
     ):
         super().__init__()
         self.n_feats = n_feats
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
+        self.reward_num_bins = reward_num_bins
         self.solver = cfm_params.solver
         self.configure_sampling(
             scheduler=getattr(cfm_params, "sampling_scheduler", "uniform"),
@@ -79,6 +82,9 @@ class BASECFM(torch.nn.Module, ABC):
         style_vectors=None,
         generation_mode=None,
         guidance=None,
+        reward_bins=None,
+        negative_reward_bins=None,
+        reward_guidance_scale=0.0,
     ):
         """Generate a mel-spectrogram from pure Gaussian noise.
 
@@ -109,6 +115,9 @@ class BASECFM(torch.nn.Module, ABC):
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, cond.shape[0])
         self._validate_style_vectors(style_vectors, cond.shape[0])
+        reward_kwargs = self._prepare_reward_guidance(
+            cond, reward_bins, negative_reward_bins, reward_guidance_scale
+        )
         x0 = (
             torch.randn(
                 cond.shape[0],
@@ -130,7 +139,42 @@ class BASECFM(torch.nn.Module, ABC):
             mask=mask,
             branches=self._prepare_branches(cond, spk_vectors, style_vectors, guidance),
             step_sizes=step_sizes,
+            **reward_kwargs,
         )
+
+    def _prepare_reward_guidance(self, cond, reward_bins, negative_reward_bins, scale):
+        """Prepare MIRO's high/low reward conditions on the same text and frame grid.
+
+        Unlike speaker/style CFG, MIRO contrasts two real reward levels, not a
+        dropped condition. Its omega convention is (1 + omega) * high - omega * low.
+        """
+        if not math.isfinite(scale) or scale < 0.0:
+            raise ValueError("reward_guidance_scale must be finite and non-negative.")
+        if not self.reward_num_bins:
+            if reward_bins is not None or negative_reward_bins is not None or scale != 0.0:
+                raise ValueError("Reward guidance requires a MIRO reward-conditioned generator.")
+            return {}
+        batch, device = cond.shape[0], cond.device
+        if reward_bins is None:
+            reward_bins = [self.reward_num_bins - 1] * 2
+        if negative_reward_bins is None:
+            negative_reward_bins = [0, 0]
+        return {
+            "reward_bins": validate_reward_bins(reward_bins, self.reward_num_bins, batch, device),
+            "negative_reward_bins": validate_reward_bins(negative_reward_bins, self.reward_num_bins, batch, device),
+            "reward_guidance_scale": scale,
+        }
+
+    def _training_reward_kwargs(self, reward_bins, sample_weights, x):
+        if self.reward_num_bins:
+            if sample_weights is not None:
+                raise ValueError("MIRO uses an unweighted FM loss; sample_weights must be omitted.")
+            if reward_bins is None:
+                raise ValueError("MIRO training and validation require the sample's reward_bins.")
+            return {"reward_bins": validate_reward_bins(reward_bins, self.reward_num_bins, x.shape[0], x.device)}
+        if reward_bins is not None:
+            raise ValueError("reward_bins require a MIRO reward-conditioned generator.")
+        return {}
 
     @staticmethod
     def _validate_condition(cond, mask):
@@ -191,7 +235,10 @@ class BASECFM(torch.nn.Module, ABC):
             prepared.append((branch.coefficient, branch.cond, branch_spk, branch_style))
         return prepared
 
-    def _guided_velocity(self, x, mask, t, branches, **estimator_kwargs):
+    def _guided_velocity(
+        self, x, mask, t, branches, reward_bins=None, negative_reward_bins=None,
+        reward_guidance_scale=0.0, **estimator_kwargs
+    ):
         """Velocity at ``x``: every branch's estimate, added with its coefficient.
 
         The branches are evaluated one after another rather than stacked into one
@@ -201,6 +248,8 @@ class BASECFM(torch.nn.Module, ABC):
         utterance's worth of frames.
         """
         velocity = None
+        if reward_bins is not None:
+            estimator_kwargs = {**estimator_kwargs, "reward_bins": reward_bins}
         for coefficient, cond, spk_vectors, style_vectors in branches:
             estimate = self.estimator(
                 x,
@@ -211,11 +260,17 @@ class BASECFM(torch.nn.Module, ABC):
                 cond=cond,
                 **estimator_kwargs,
             )
+            if reward_guidance_scale != 0.0:
+                low = self.estimator(
+                    x, mask, t, spk_vectors=spk_vectors, style_vectors=style_vectors, cond=cond,
+                    **{**estimator_kwargs, "reward_bins": negative_reward_bins},
+                )
+                estimate = (1.0 + reward_guidance_scale) * estimate - reward_guidance_scale * low
             estimate = estimate * coefficient
             velocity = estimate if velocity is None else velocity + estimate
         return velocity
 
-    def solve_euler(self, x, t_span, mask, branches, step_sizes=None):
+    def solve_euler(self, x, t_span, mask, branches, step_sizes=None, **reward_kwargs):
         """
         Fixed euler solver for ODEs.
         Args:
@@ -231,13 +286,13 @@ class BASECFM(torch.nn.Module, ABC):
         """
         if step_sizes is not None:
             for t, dt in zip(t_span[:-1], step_sizes):
-                x = x + dt * self._guided_velocity(x, mask, t, branches)
+                x = x + dt * self._guided_velocity(x, mask, t, branches, **reward_kwargs)
             return x
 
         t, _, dt = t_span[0], t_span[-1], t_span[1] - t_span[0]
 
         for step in range(1, len(t_span)):
-            dphi_dt = self._guided_velocity(x, mask, t, branches)
+            dphi_dt = self._guided_velocity(x, mask, t, branches, **reward_kwargs)
 
             x = x + dt * dphi_dt
             t = t + dt
@@ -269,6 +324,7 @@ class BASECFM(torch.nn.Module, ABC):
         drop_speaker=None,
         drop_style=None,
         sample_weights=None,
+        reward_bins=None,
     ):
         """Computes diffusion loss
 
@@ -299,6 +355,7 @@ class BASECFM(torch.nn.Module, ABC):
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
+        reward_kwargs = self._training_reward_kwargs(reward_bins, sample_weights, x1)
         spk_vectors, style_vectors = self.condition_dropout(spk_vectors, style_vectors, drop_speaker, drop_style)
         if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
             raise ValueError(
@@ -321,6 +378,7 @@ class BASECFM(torch.nn.Module, ABC):
                 spk_vectors=spk_vectors,
                 style_vectors=style_vectors,
                 cond=cond,
+                **reward_kwargs,
             ),
             u,
             mask,
@@ -341,6 +399,7 @@ class FlowMatchingGenerator(BASECFM):
         style_emb_dim=0,
         speaker_dropout=False,
         style_dropout=False,
+        reward_num_bins=0,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -349,6 +408,7 @@ class FlowMatchingGenerator(BASECFM):
             style_emb_dim=style_emb_dim,
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
+            reward_num_bins=reward_num_bins,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -357,6 +417,7 @@ class FlowMatchingGenerator(BASECFM):
             out_channels=out_channel,
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
+            reward_num_bins=reward_num_bins,
             **generator_params,
         )
 
@@ -387,6 +448,7 @@ class CFMForcingGenerator(BASECFM):
         style_dropout=False,
         sample_rate=24000,
         hop_length=256,
+        reward_num_bins=0,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -395,6 +457,7 @@ class CFMForcingGenerator(BASECFM):
             style_emb_dim=style_emb_dim,
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
+            reward_num_bins=reward_num_bins,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -444,6 +507,7 @@ class CFMForcingGenerator(BASECFM):
             out_channels=out_channel,
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
+            reward_num_bins=reward_num_bins,
             **generator_kwargs,
         )
 
@@ -499,7 +563,7 @@ class CFMForcingGenerator(BASECFM):
         self._validate_style_vectors(style_vectors, cond.shape[0])
 
     @torch.inference_mode()
-    def _generate_streaming_window(self, prefix, mask, branches, n_timesteps, temperature):
+    def _generate_streaming_window(self, prefix, mask, branches, n_timesteps, temperature, **reward_kwargs):
         """Freeze emitted context and denoise the current chunk plus lookahead."""
         batch, _, width = mask.shape
         prefix_length = prefix.shape[-1]
@@ -514,7 +578,7 @@ class CFMForcingGenerator(BASECFM):
         )
         for step in range(n_timesteps):
             times[:, prefix_length:] = step / n_timesteps if schedule is None else schedule[0][step]
-            velocity = self._guided_velocity(x, mask, times, branches)
+            velocity = self._guided_velocity(x, mask, times, branches, **reward_kwargs)
             # Slice the update instead of multiplying a prefix velocity by zero:
             # Committed frames never change, even if their velocity is nonfinite.
             if schedule is None:
@@ -524,24 +588,34 @@ class CFMForcingGenerator(BASECFM):
             x[:, :, prefix_length:] *= mask[:, :, prefix_length:]
         return x
 
-    def stream(self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None):
+    def stream(
+        self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0,
+    ):
         """Yield normalized mel chunks, retaining only emitted acoustic context.
 
         The first window has no prefix. Lookahead is clipped at the utterance end,
         and the final yielded chunk may be shorter. This does not stream text or
         decode waveform audio; callers must supply frame-aligned conditioning.
         """
-        for window in self.stream_windows(cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance):
+        for window in self.stream_windows(
+            cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance,
+            reward_bins, negative_reward_bins, reward_guidance_scale,
+        ):
             # Yield independently owned output rather than a view of the full window.
             yield window.output.clone()
 
     def stream_windows(
-        self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None
+        self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0,
     ):
         """Yield bounded windows with frozen past and revisable lookahead."""
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         with torch.inference_mode():
             branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
+            reward_kwargs = self._prepare_reward_guidance(
+                cond, reward_bins, negative_reward_bins, reward_guidance_scale
+            )
         prefix = cond.new_empty(cond.shape[0], self.n_feats, 0)
         context_length = 0
         length = cond.shape[-1]
@@ -553,7 +627,7 @@ class CFMForcingGenerator(BASECFM):
             right = min(end + self.streaming_lookahead_size, length)
             window_branches = [(c, b[:, :, left:right], spk, style) for c, b, spk, style in branches]
             mel = self._generate_streaming_window(
-                prefix, mask[:, :, left:right], window_branches, n_timesteps, temperature
+                prefix, mask[:, :, left:right], window_branches, n_timesteps, temperature, **reward_kwargs
             )
             window = StreamingMelWindow(mel, start, context_length, end - start)
             next_context_length = min(self.streaming_context_size, end - start)
@@ -579,6 +653,9 @@ class CFMForcingGenerator(BASECFM):
         guidance=None,
         chunk_latencies_ms=None,
         window_end_times=None,
+        reward_bins=None,
+        negative_reward_bins=None,
+        reward_guidance_scale=0.0,
     ):
         """Return the full mel, collecting chunks when streaming is requested.
 
@@ -587,10 +664,13 @@ class CFMForcingGenerator(BASECFM):
         """
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         mode = self._resolve_generation_mode(generation_mode)
+        reward_kwargs = self._prepare_reward_guidance(
+            cond, reward_bins, negative_reward_bins, reward_guidance_scale
+        )
         if mode == "streaming":
             chunks = []
             for window in self.stream_windows(
-                cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance
+                cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance, **reward_kwargs
             ):
                 chunks.append(window.output.clone())
                 if chunk_latencies_ms is not None:
@@ -607,12 +687,12 @@ class CFMForcingGenerator(BASECFM):
             t_span, step_sizes = self.step_size_scheduler(n_timesteps, device=cond.device, dtype=cond.dtype)
             for t, dt in zip(t_span[:-1], step_sizes):
                 current_time = t.to(dtype=cond.dtype).expand(batch_size, length)
-                velocity = self._guided_velocity(x, mask, current_time, branches)
+                velocity = self._guided_velocity(x, mask, current_time, branches, **reward_kwargs)
                 x = x + dt * velocity
             return x * mask
 
         for target_time in self._parallel_schedule(batch_size, length, n_timesteps, cond.device, cond.dtype):
-            velocity = self._guided_velocity(x, mask, current_time, branches)
+            velocity = self._guided_velocity(x, mask, current_time, branches, **reward_kwargs)
             x = x + (target_time - current_time).unsqueeze(1) * velocity
             current_time = target_time
         return x * mask
@@ -627,11 +707,13 @@ class CFMForcingGenerator(BASECFM):
         drop_speaker=None,
         drop_style=None,
         sample_weights=None,
+        reward_bins=None,
     ):
         """Train every valid frame, isolating randomly sized chunks in streaming batches."""
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, x1.shape[0])
         self._validate_style_vectors(style_vectors, x1.shape[0])
+        reward_kwargs = self._training_reward_kwargs(reward_bins, sample_weights, x1)
         spk_vectors, style_vectors = self.condition_dropout(spk_vectors, style_vectors, drop_speaker, drop_style)
         if x1.shape[0] != cond.shape[0] or x1.shape[-1] != cond.shape[-1]:
             raise ValueError(
@@ -640,7 +722,7 @@ class CFMForcingGenerator(BASECFM):
             )
         batch_size, length = x1.shape[0], x1.shape[-1]
         times, streaming = self._sample_training_schedule(batch_size, length, x1.device, x1.dtype)
-        estimator_kwargs = {}
+        estimator_kwargs = dict(reward_kwargs)
         if streaming:
             if not self.streaming_training_window_sizes:
                 raise ValueError("Streaming training requires model.cfm.streaming_training_window_sizes in the config.")

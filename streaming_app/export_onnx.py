@@ -13,6 +13,40 @@ import tempfile
 from pathlib import Path
 
 
+def build_velocity_model(model):
+    """Retain checkpoint MIRO targets inside the service's fixed input contract."""
+    import torch
+    from torch import nn
+
+    class Velocity(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.estimator = model.generator.estimator
+            self.reward_conditioned = getattr(model, "reward_conditioning", None) is not None
+            if self.reward_conditioned:
+                # Serving has no reward controls. Export the configured targets
+                # and omega rather than silently dropping reward conditioning.
+                self.register_buffer("positive_bins", torch.tensor(model.reward_positive_bins, dtype=torch.long))
+                self.register_buffer("negative_bins", torch.tensor(model.reward_negative_bins, dtype=torch.long))
+                self.reward_scale = model.reward_guidance_scale
+
+        def forward(self, x, mask, times, condition, speaker, style):
+            kwargs = {"cond": condition, "spk_vectors": speaker, "style_vectors": style}
+            if self.reward_conditioned:
+                high = self.estimator(
+                    x, mask, times, reward_bins=self.positive_bins[None].expand(x.shape[0], -1), **kwargs
+                )
+                if self.reward_scale == 0.0:
+                    return high
+                low = self.estimator(
+                    x, mask, times, reward_bins=self.negative_bins[None].expand(x.shape[0], -1), **kwargs
+                )
+                return (1.0 + self.reward_scale) * high - self.reward_scale * low
+            return self.estimator(x, mask, times, **kwargs)
+
+    return Velocity()
+
+
 def export_bundle(checkpoint, vocos_checkpoint, vocos_config, output):
     import numpy as np
     import onnx
@@ -101,14 +135,6 @@ def export_bundle(checkpoint, vocos_checkpoint, vocos_config, output):
             speaker, style = self.dropout(speaker, style, dropped, dropped)
             return features, logw, mask, speaker, style
 
-    class Velocity(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.estimator = generator.estimator
-
-        def forward(self, x, mask, times, condition, speaker, style):
-            return self.estimator(x, mask, times, cond=condition, spk_vectors=speaker, style_vectors=style)
-
     class Vocoder(nn.Module):
         def __init__(self):
             super().__init__()
@@ -146,7 +172,7 @@ def export_bundle(checkpoint, vocos_checkpoint, vocos_config, output):
 
     networks = {
         "frontend": Frontend().eval(),
-        "velocity": Velocity().eval(),
+        "velocity": build_velocity_model(model).eval(),
         "vocoder": Vocoder().eval(),
     }
     inputs = {
@@ -242,6 +268,15 @@ def export_bundle(checkpoint, vocos_checkpoint, vocos_config, output):
                 "temperature": 1.0,
             },
         }
+        if getattr(model, "reward_conditioning", None) is not None:
+            manifest["reward_conditioning"] = {
+                "method": "miro",
+                "num_bins": model.reward_conditioning.num_bins,
+                "positive_bins": model.reward_positive_bins,
+                "negative_bins": model.reward_negative_bins,
+                "guidance_scale": model.reward_guidance_scale,
+                "targets_baked_into_velocity": True,
+            }
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         (root / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
         # The Llama config supplies scheduler geometry only; it does not select

@@ -361,17 +361,23 @@ Before launching a run, update the selected data configuration with the paths to
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
-Set `model.quality_weighting.enabled=true` to train with WER/MOS-based flow-loss
-weights. Scored training metadata is required; defaults use the fixed mixture
-`0.4 * clip(1 - WER, 0, 1) + 0.6 * clip((MOS - 1) / 4, 0, 1)`,
-batch-standardized advantages, `w_min=0.2`, and `alpha=1.0`. Configure the mixture
-with `model.quality_weighting.wer_weight` and `mos_weight`; both must be
-non-negative and sum to one. Assuming negligible clipping, the mean WER of 9.2%
-and MOS of 3.4 give normalized means of approximately 0.908 and 0.600.
-Balancing their mean contributions gives
-weights 0.3979 and 0.6021, rounded to 0.4 and 0.6. This is a starting heuristic:
-advantage centering removes reward means, so score variances, correlations, and
-held-out synthesis quality are needed to choose the best mixture.
+MIRO reward conditioning is enabled by default through
+`model.reward_conditioning.enabled=true`. Supply six-column metadata for both
+training and validation. Separate WER and MOS quantile bins become quality
+tokens in the generator; every sample trains with the ordinary unweighted
+flow-matching loss. Calibration uses training metadata once and saves its
+boundaries in the checkpoint. The default is 64 bins, with higher indices
+meaning better quality on both axes.
+
+All three generation scripts accept `--reward-bins WER MOS`,
+`--negative-reward-bins WER MOS`, and `--reward-guidance-scale OMEGA`. For example,
+`--reward-bins 63 63 --negative-reward-bins 0 0 --reward-guidance-scale 1`
+contrasts high- and low-quality targets using the same text, speaker, and style.
+Omitting these flags uses the checkpoint's defaults. See [MIRO training and
+generation](docs/miro.md) for calibration, guidance, and the adaptations from
+the image-generation paper. Set `model.reward_conditioning.enabled=false` for
+legacy training without quality tokens; legacy `quality_weighting` and MIRO
+conditioning cannot be enabled together.
 
 ### Per-speaker text cleaners
 

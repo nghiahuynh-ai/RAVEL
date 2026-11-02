@@ -108,6 +108,11 @@ class BaseLightningClass(LightningModule, ABC):
                 sync_dist=True,
                 batch_size=batch["x"].shape[0],
             )
+        if getattr(self, "reward_metrics", None):
+            self.log_dict(
+                {f"miro/{name}": value for name, value in self.reward_metrics.items()},
+                on_step=True, on_epoch=True, sync_dist=True, batch_size=batch["x"].shape[0],
+            )
         self.log(
             "step",
             float(self.global_step),

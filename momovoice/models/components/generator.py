@@ -808,6 +808,20 @@ class TimestepEmbedding(nn.Module):
         return time
 
 
+class RewardTokenEmbedding(nn.Module):
+    """Encode one metric's bin index without the flow-time scaling factor."""
+
+    def __init__(self, dim, freq_embed_dim=256):
+        super().__init__()
+        self.position = SinusPositionEmbedding(freq_embed_dim)
+        self.projection = nn.Sequential(nn.Linear(freq_embed_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.metric_identity = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, bins):
+        encoded = self.position(bins, scale=1)
+        return self.projection(encoded.to(dtype=self.projection[0].weight.dtype)) + self.metric_identity
+
+
 class Generator(nn.Module):
     """Speech generator."""
     def __init__(
@@ -828,8 +842,11 @@ class Generator(nn.Module):
         spk_emb_dim=0,
         style_emb_dim=0,
         local_time_conditioning=False,
+        reward_num_bins=0,
     ):
         super().__init__()
+        if not isinstance(reward_num_bins, int) or isinstance(reward_num_bins, bool) or reward_num_bins < 0:
+            raise ValueError("reward_num_bins must be a non-negative integer.")
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.model_dim = model_dim
@@ -837,10 +854,16 @@ class Generator(nn.Module):
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
         self.local_time_conditioning = local_time_conditioning
+        self.reward_num_bins = reward_num_bins
 
         self.time_embed = TimestepEmbedding(self.model_dim)
         self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
         self.style_projection = nn.Linear(style_emb_dim, self.model_dim) if style_emb_dim else None
+        # WER and MOS remain distinct conditions rather than one aggregated reward.
+        self.reward_embeddings = (
+            nn.ModuleList([RewardTokenEmbedding(self.model_dim), RewardTokenEmbedding(self.model_dim)])
+            if reward_num_bins else None
+        )
         self.input_proj = nn.Conv1d(in_channels, self.model_dim, kernel_size=1)
         self.pos_embed = ConvPositionEmbedding(dim=self.model_dim) if use_conv_pos_emb else None
 
@@ -902,10 +925,29 @@ class Generator(nn.Module):
         cond=None,
         causal=False,
         window_size=None,
+        reward_bins=None,
     ):
         batch, _, seq_len = x.shape
         if window_size is not None and window_size <= 0:
             raise ValueError("window_size must be positive.")
+        if self.reward_num_bins:
+            if reward_bins is None:
+                raise ValueError("WER/MOS reward bins are required for this generator.")
+            if reward_bins.ndim != 2 or reward_bins.shape != (batch, 2):
+                raise ValueError(f"Expected reward_bins with shape ({batch}, 2), got {tuple(reward_bins.shape)}.")
+            if reward_bins.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+                raise ValueError("reward_bins must contain integer bin indices.")
+            if (reward_bins < 0).any() or (reward_bins >= self.reward_num_bins).any():
+                raise ValueError(f"reward_bins must be in [0, {self.reward_num_bins - 1}].")
+            reward_bins = reward_bins.to(device=x.device)
+            if window_size is not None and window_size < seq_len:
+                return self._forward_reward_windows(
+                    x, mask, t, spk_vectors, style_vectors, cond, causal, window_size, reward_bins
+                )
+        elif reward_bins is not None:
+            raise ValueError("This generator was configured without reward-token conditioning.")
+
+        reward_t_emb = None
         if self.local_time_conditioning:
             if t.ndim != 2 or t.shape != (batch, seq_len):
                 raise ValueError(
@@ -914,6 +956,10 @@ class Generator(nn.Module):
                 )
             t = t.to(dtype=x.dtype)
             t_emb = self.time_embed(t)
+            if self.reward_num_bins:
+                # Reward tokens have no acoustic frame time. A fixed zero-time
+                # modulation prevents future local times leaking into a causal prefix.
+                reward_t_emb = self.time_embed(t.new_zeros((batch, 2)))
         else:
             if t.ndim == 0:
                 t = t.expand(batch)
@@ -934,6 +980,8 @@ class Generator(nn.Module):
                 )
             speaker_condition = self.speaker_projection(spk_vectors.to(dtype=t_emb.dtype))
             t_emb = t_emb + (speaker_condition[:, None] if t_emb.ndim == 3 else speaker_condition)
+            if reward_t_emb is not None:
+                reward_t_emb = reward_t_emb + speaker_condition[:, None]
         elif spk_vectors is not None:
             raise ValueError("This generator was configured without speaker-vector conditioning.")
 
@@ -947,6 +995,8 @@ class Generator(nn.Module):
                 )
             style_condition = self.style_projection(style_vectors.to(dtype=t_emb.dtype))
             t_emb = t_emb + (style_condition[:, None] if t_emb.ndim == 3 else style_condition)
+            if reward_t_emb is not None:
+                reward_t_emb = reward_t_emb + style_condition[:, None]
         elif style_vectors is not None:
             raise ValueError("This generator was configured without style-vector conditioning.")
 
@@ -969,6 +1019,19 @@ class Generator(nn.Module):
         mask_bool = mask.squeeze(1).bool() if mask is not None else None
         if self.pos_embed is not None:
             x = self.pos_embed(x, mask_bool, causal=causal, window_size=window_size) + x
+
+        if self.reward_num_bins:
+            tokens = torch.stack(
+                [embedding(reward_bins[:, index]) for index, embedding in enumerate(self.reward_embeddings)],
+                dim=1,
+            ).to(dtype=x.dtype)
+            # Positional convolutions operate on acoustic frames only. The reward
+            # prefix participates in attention, then is discarded before prediction.
+            x = torch.cat((tokens, x), dim=1)
+            if mask_bool is not None:
+                mask_bool = F.pad(mask_bool, (2, 0), value=True)
+            if reward_t_emb is not None:
+                t_emb = torch.cat((reward_t_emb, t_emb), dim=1)
 
         attn_mask = None
         if window_size is not None and window_size < seq_len:
@@ -993,6 +1056,8 @@ class Generator(nn.Module):
                 x = block(x, t_emb, mask=mask_bool, causal=causal, attn_mask=attn_mask)
 
         x = self.norm_out(x, t_emb)
+        if self.reward_num_bins:
+            x = x[:, 2:]
         x = x.transpose(1, 2)
         x = self.proj_out(x)
 
@@ -1000,3 +1065,51 @@ class Generator(nn.Module):
             x = x * mask
 
         return x
+
+    def _forward_reward_windows(self, x, mask, t, spk_vectors, style_vectors, cond, causal, window_size, reward_bins):
+        """Give each independent training window its own reward-token prefix.
+
+        Sharing prefix tokens across attention windows would let the tokens
+        collect one window's acoustics and relay them to another in later blocks.
+        Folding windows into the batch prevents that cross-window path entirely.
+        """
+        batch, _, length = x.shape
+        if cond is None:
+            raise ValueError("DiT requires frame-aligned phoneme conditioning.")
+        if cond.ndim != 3 or cond.shape[0] != batch or cond.shape[-1] != length:
+            raise ValueError("Expected cond to match the acoustic batch size and frame length.")
+        if self.local_time_conditioning and (t.ndim != 2 or t.shape != (batch, length)):
+            raise ValueError(f"Expected local per-frame flow times with shape ({batch}, {length}).")
+        padding = (-length) % window_size
+        num_windows = (length + padding) // window_size
+
+        def fold_frames(value):
+            channels = value.shape[1]
+            return (
+                F.pad(value, (0, padding))
+                .reshape(batch, channels, num_windows, window_size)
+                .permute(0, 2, 1, 3)
+                .reshape(batch * num_windows, channels, window_size)
+            )
+
+        if mask is None:
+            mask = x.new_ones((batch, 1, length))
+        if self.local_time_conditioning:
+            times = F.pad(t, (0, padding)).reshape(batch * num_windows, window_size)
+        elif t.ndim == 0 or (t.ndim == 1 and t.shape[0] == 1):
+            times = t
+        else:
+            times = t.reshape(batch, -1)[:, 0].repeat_interleave(num_windows)
+        output = self.forward(
+            fold_frames(x),
+            fold_frames(mask),
+            times,
+            spk_vectors=spk_vectors.repeat_interleave(num_windows, dim=0) if spk_vectors is not None else None,
+            style_vectors=style_vectors.repeat_interleave(num_windows, dim=0) if style_vectors is not None else None,
+            cond=fold_frames(cond),
+            causal=causal,
+            reward_bins=reward_bins.repeat_interleave(num_windows, dim=0),
+        )
+        return output.reshape(batch, num_windows, self.out_channels, window_size).permute(0, 2, 1, 3).reshape(
+            batch, self.out_channels, num_windows * window_size
+        )[:, :, :length]

@@ -19,6 +19,7 @@ from momovoice.models.components.conditioning import (
 )
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.quality_weighting import QualityWeighting
+from momovoice.models.components.reward_conditioning import RewardConditioning
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
@@ -62,6 +63,7 @@ class MoMoVoice(BaseLightningClass):
         joint_drop_prob=0.0,
         hop_length=256,
         quality_weighting=None,
+        reward_conditioning=None,
     ):
         super().__init__()
 
@@ -93,6 +95,29 @@ class MoMoVoice(BaseLightningClass):
         self.style_drop_prob = style_drop_prob
         self.joint_drop_prob = joint_drop_prob
         self.quality_weighting = None
+        self.reward_conditioning = None
+        self.reward_metrics = {}
+        if reward_conditioning is not None and reward_conditioning.get("enabled", False):
+            if quality_weighting is not None and quality_weighting.get("enabled", False):
+                raise ValueError("MIRO reward conditioning and quality loss weighting are mutually exclusive.")
+            self.reward_conditioning = RewardConditioning(
+                num_bins=reward_conditioning.get("num_bins", 64),
+                bin_edges=reward_conditioning.get("bin_edges"),
+            )
+            self.reward_calibration_max_samples = reward_conditioning.get("calibration_max_samples", 100000)
+            self.reward_calibration_seed = reward_conditioning.get("calibration_seed", 0)
+            self.reward_guidance_scale = reward_conditioning.get("guidance_scale", 1.0)
+            if not math.isfinite(self.reward_guidance_scale) or self.reward_guidance_scale < 0:
+                raise ValueError("reward_conditioning.guidance_scale must be finite and non-negative.")
+            bins = self.reward_conditioning.num_bins
+            positive_bins = reward_conditioning.get("positive_bins")
+            negative_bins = reward_conditioning.get("negative_bins")
+            self.reward_positive_bins = self.reward_conditioning.validate_bins(
+                [bins - 1, bins - 1] if positive_bins is None else positive_bins, 1, torch.device("cpu")
+            )[0].tolist()
+            self.reward_negative_bins = self.reward_conditioning.validate_bins(
+                [0, 0] if negative_bins is None else negative_bins, 1, torch.device("cpu")
+            )[0].tolist()
         if quality_weighting is not None and quality_weighting.get("enabled", False):
             self.quality_weighting = QualityWeighting(
                 **{name: value for name, value in quality_weighting.items() if name != "enabled"}
@@ -183,7 +208,66 @@ class MoMoVoice(BaseLightningClass):
             style_emb_dim=style_emb_dim,
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
+            reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
         )
+
+    def _ensure_reward_calibration(self):
+        """Fit fixed empirical reward quantiles from training metadata, never a minibatch.
+
+        Persistent buffers preserve bin semantics on resume and inference.
+        Calibration is never estimated from a training or validation minibatch.
+        """
+        if self.reward_conditioning is None or bool(self.reward_conditioning.calibrated):
+            return
+        trainer = self._trainer
+        datamodule = getattr(trainer, "datamodule", None)
+        trainset = getattr(datamodule, "trainset", None)
+        metadata = getattr(trainset, "metadata", None)
+        if metadata is None:
+            raise RuntimeError(
+                "MIRO needs fixed reward calibration from training metadata. Attach a TextMelDataModule, "
+                "provide reward_conditioning.bin_edges, or call model.reward_conditioning.fit(wer, mos)."
+            )
+        self.reward_conditioning.fit_metadata(
+            metadata, max_samples=self.reward_calibration_max_samples, seed=self.reward_calibration_seed
+        )
+        log.info(
+            "Calibrated %d MIRO quantile bins from training metadata; boundaries will be saved in the checkpoint.",
+            self.reward_conditioning.num_bins,
+        )
+
+    def on_fit_start(self):
+        # FSDP/DeepSpeed may restore module buffers after this hook. Wait until
+        # validation/train start in those strategies rather than fitting before
+        # the checkpoint's calibrated boundaries have been restored.
+        strategy = getattr(self._trainer, "strategy", None)
+        if getattr(strategy, "restore_checkpoint_after_setup", False):
+            return
+        self._ensure_reward_calibration()
+
+    def on_train_start(self):
+        super().on_train_start()
+        self._ensure_reward_calibration()
+
+    def on_validation_start(self):
+        self._ensure_reward_calibration()
+
+    def _prepare_reward_kwargs(self, batch_size, device, reward_bins, negative_reward_bins, reward_guidance_scale):
+        if self.reward_conditioning is None:
+            if any(value is not None for value in (reward_bins, negative_reward_bins, reward_guidance_scale)):
+                raise ValueError("Reward targets and guidance require a MIRO reward-conditioned checkpoint.")
+            return {}
+        return {
+            "reward_bins": self.reward_conditioning.validate_bins(
+                self.reward_positive_bins if reward_bins is None else reward_bins, batch_size, device
+            ),
+            "negative_reward_bins": self.reward_conditioning.validate_bins(
+                self.reward_negative_bins if negative_reward_bins is None else negative_reward_bins, batch_size, device
+            ),
+            "reward_guidance_scale": (
+                self.reward_guidance_scale if reward_guidance_scale is None else reward_guidance_scale
+            ),
+        }
 
     def load_pretrained_generator(self, checkpoint_path=None, strict=None):
         """Load pretrained generator weights from a MoMoVoice checkpoint."""
@@ -246,6 +330,14 @@ class MoMoVoice(BaseLightningClass):
                 shape_mismatches.append(f"{key}: checkpoint {source_shape}, model {tuple(target_value.shape)}")
             else:
                 compatible_state[key] = value
+
+        # The flag and boundaries form one calibration state. A weights-only
+        # warm start with a different bin count must not load calibrated=True
+        # while skipping the incompatible boundaries.
+        calibration_keys = ("reward_conditioning.bin_edges", "reward_conditioning.calibrated")
+        if self.reward_conditioning is not None and not all(key in compatible_state for key in calibration_keys):
+            for key in calibration_keys:
+                compatible_state.pop(key, None)
 
         if not compatible_state:
             raise ValueError(f"No compatible model tensors found in pretrained checkpoint: {ckpt_path}")
@@ -575,6 +667,7 @@ class MoMoVoice(BaseLightningClass):
     def synthesise_stream(
         self, x, x_lengths, n_timesteps, temperature=1.0, spk_vectors=None,
         length_scale=1.0, style_vectors=None, spk_guidance_scale=1.0, style_guidance_scale=1.0,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=None,
     ):
         """Yield acoustic windows and emitted mel chunks, without waveform decoding.
 
@@ -590,8 +683,11 @@ class MoMoVoice(BaseLightningClass):
             x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
         )
         cond, mask, lengths, _, _, spk_vectors, style_vectors, guidance = prepared
+        reward_kwargs = self._prepare_reward_kwargs(
+            x.shape[0], x.device, reward_bins, negative_reward_bins, reward_guidance_scale
+        )
         for window in self.generator.stream_windows(
-            cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance
+            cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance, **reward_kwargs
         ):
             yield {
                 "window": window,
@@ -618,6 +714,9 @@ class MoMoVoice(BaseLightningClass):
         return_alignment=True,
         spk_guidance_scale=1.0,
         style_guidance_scale=1.0,
+        reward_bins=None,
+        negative_reward_bins=None,
+        reward_guidance_scale=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -650,6 +749,14 @@ class MoMoVoice(BaseLightningClass):
             style_guidance_scale (float, optional): the same for the style condition,
                 measured on top of the speaker so that it isolates what the style adds.
                 It shares the speaker's passes while the two scales agree.
+            reward_bins (sequence or torch.Tensor, optional): MIRO target bins in
+                WER/MOS order, either a shared pair or shape (batch_size, 2).
+                Defaults to the checkpoint's high-quality targets.
+            negative_reward_bins (sequence or torch.Tensor, optional): contrast
+                targets in the same order and shape. Defaults to the lowest bins.
+            reward_guidance_scale (float, optional): MIRO omega, using
+                (1 + omega) * v(positive) - omega * v(negative). Zero samples the
+                positive condition alone; None uses the checkpoint default.
 
         Returns:
             dict: {
@@ -682,6 +789,9 @@ class MoMoVoice(BaseLightningClass):
             x, x_lengths, spk_vectors, style_vectors, length_scale, spk_guidance_scale, style_guidance_scale
         )
         frame_condition, y_mask, y_lengths, durations, x_mask, spk_vectors, style_vectors, guidance = prepared
+        reward_kwargs = self._prepare_reward_kwargs(
+            x.shape[0], x.device, reward_bins, negative_reward_bins, reward_guidance_scale
+        )
         y_max_length = int(y_lengths.max())
         phoneme_condition = frame_condition
         cgl_ms = [] if streaming else None
@@ -690,6 +800,7 @@ class MoMoVoice(BaseLightningClass):
             frame_condition, y_mask, n_timesteps, temperature,
             spk_vectors=spk_vectors, style_vectors=style_vectors,
             generation_mode=generation_mode, guidance=guidance,
+            **reward_kwargs,
             **({"chunk_latencies_ms": cgl_ms, "window_end_times": window_end_times} if streaming else {}),
         )
         generator_outputs = generator_outputs[:, :, :y_max_length]
@@ -749,7 +860,8 @@ class MoMoVoice(BaseLightningClass):
             durations (torch.Tensor, optional): precomputed phoneme durations.
                 shape: (batch_size, max_text_length)
             wer, mos (torch.Tensor, optional): raw metadata quality scores.
-                Each has shape (batch_size,); required during quality-weighted training.
+                Each has shape (batch_size,); required in MIRO training and
+                validation, or during legacy quality-weighted training.
 
         Classifier-free guidance, when ``spk_drop_prob``/``style_drop_prob``/
         ``joint_drop_prob`` turn it on, replaces a condition with its learned null
@@ -760,6 +872,21 @@ class MoMoVoice(BaseLightningClass):
         frontend and guides only the acoustics.
         """
         sample_weights = None
+        reward_kwargs = {}
+        if self.reward_conditioning is not None:
+            if wer is None or mos is None:
+                raise ValueError(
+                    "MIRO training and validation require WER and MOS for every sample. "
+                    "Use filepath|spk.npy|style.npy|text|wer|mos metadata."
+                )
+            reward_bins = self.reward_conditioning(wer, mos)
+            if reward_bins.shape[0] != x.shape[0]:
+                raise ValueError("WER and MOS must have one score per sample.")
+            reward_kwargs = {"reward_bins": reward_bins.to(device=x.device)}
+            self.reward_metrics = {
+                "wer_bin_mean": reward_bins[:, 0].float().mean().detach(),
+                "mos_bin_mean": reward_bins[:, 1].float().mean().detach(),
+            }
         if self.quality_weighting is not None and self.training:
             if wer is None or mos is None:
                 raise ValueError(
@@ -795,6 +922,7 @@ class MoMoVoice(BaseLightningClass):
             drop_speaker=drop_speaker,
             drop_style=drop_style,
             **({"sample_weights": sample_weights} if sample_weights is not None else {}),
+            **reward_kwargs,
         )
         diff_loss = diff_loss * self.diff_loss_weight
 

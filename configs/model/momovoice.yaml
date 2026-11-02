@@ -30,11 +30,21 @@ validation_generation_steps: 64
 dur_loss_weight: 0.2
 align_loss_weight: 0.2
 diff_loss_weight: 1.0
-# Optional quality-aware pretraining; scored metadata adds |wer|mos after text.
-# Fixed weights approximately balance normalized means: WER 0.908, MOS 0.600.
-# Advantages use the distributed minibatch; validation uses the unweighted objective.
-quality_weighting:
+# MIRO conditions on separate WER/MOS quantile-bin tokens; the FM loss is unweighted.
+# Calibrate once from training metadata before the first sanity validation. The
+# fixed boundaries are checkpoint buffers, so inference never needs the filelist.
+reward_conditioning:
   enabled: true
+  num_bins: 64
+  bin_edges: null # Optional [2, num_bins - 1] boundaries in (-WER, MOS) reward order.
+  calibration_max_samples: 100000
+  calibration_seed: 0
+  positive_bins: null # Default [63, 63] when num_bins=64; higher always means better.
+  negative_bins: null # Default [0, 0].
+  guidance_scale: 1.0 # MIRO omega: (1 + omega) * v(high) - omega * v(low).
+# Legacy ablation, mutually exclusive with MIRO conditioning.
+quality_weighting:
+  enabled: false
   w_min: 0.2
   alpha: 1.0
   wer_weight: 0.4

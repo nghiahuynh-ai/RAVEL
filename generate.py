@@ -605,6 +605,7 @@ def main():
             precision=args.precision,
             spk_guidance_scale=args.spk_guidance_scale,
             style_guidance_scale=args.style_guidance_scale,
+            **generate_by_metadata.reward_kwargs_from_args(args),
         ),
     )
 

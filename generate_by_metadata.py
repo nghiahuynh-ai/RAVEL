@@ -127,6 +127,41 @@ def output_vector_index(vector_path: str | None, vector_name: str) -> int:
     return int(numbers[-1])
 
 
+def _reward_bin(value: str) -> int:
+    index = int(value)
+    if index < 0:
+        raise argparse.ArgumentTypeError("Reward bin indices must be non-negative.")
+    return index
+
+
+def _reward_guidance_scale(value: str) -> float:
+    scale = float(value)
+    if not math.isfinite(scale) or scale < 0:
+        raise argparse.ArgumentTypeError("Reward guidance scale must be finite and non-negative.")
+    return scale
+
+
+def reward_synthesis_kwargs(reward_bins=None, negative_reward_bins=None, reward_guidance_scale=None) -> dict:
+    """Forward explicit quality controls while preserving checkpoint defaults."""
+    return {
+        name: value
+        for name, value in (
+            ("reward_bins", reward_bins),
+            ("negative_reward_bins", negative_reward_bins),
+            ("reward_guidance_scale", reward_guidance_scale),
+        )
+        if value is not None
+    }
+
+
+def reward_kwargs_from_args(args) -> dict:
+    return reward_synthesis_kwargs(
+        getattr(args, "reward_bins", None),
+        getattr(args, "negative_reward_bins", None),
+        getattr(args, "reward_guidance_scale", None),
+    )
+
+
 def build_argument_parser(
     *,
     description: str = "MoMoVoice synthesis script with configurable checkpoints and output directory.",
@@ -174,6 +209,18 @@ def build_argument_parser(
     add_sampling_arguments(parser)
     add_streaming_arguments(parser)
     parser.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature.")
+    parser.add_argument(
+        "--reward-bins", nargs=2, type=_reward_bin, default=None, metavar=("WER", "MOS"),
+        help="MIRO positive quality-bin targets; higher is better on both axes. Defaults to checkpoint maxima.",
+    )
+    parser.add_argument(
+        "--negative-reward-bins", nargs=2, type=_reward_bin, default=None, metavar=("WER", "MOS"),
+        help="MIRO negative quality-bin targets. Defaults to checkpoint minima.",
+    )
+    parser.add_argument(
+        "--reward-guidance-scale", type=_reward_guidance_scale, default=None,
+        help="MIRO omega: (1 + omega) * positive - omega * negative; 0 uses only the positive target.",
+    )
     parser.add_argument(
         "--spk-guidance-scale",
         type=float,
@@ -420,6 +467,9 @@ def synthesise(
     lang="vi",
     spk_guidance_scale=1.0,
     style_guidance_scale=1.0,
+    reward_bins=None,
+    negative_reward_bins=None,
+    reward_guidance_scale=None,
 ):
     """Generate mel spectrograms for a batch; waveform decoding is a separate step."""
     text_started = time.perf_counter()
@@ -438,6 +488,7 @@ def synthesise(
         return_alignment=False,
         spk_guidance_scale=spk_guidance_scale,
         style_guidance_scale=style_guidance_scale,
+        **reward_synthesis_kwargs(reward_bins, negative_reward_bins, reward_guidance_scale),
     )
     output.update({"start_t": start_t, **text_processed})
     if "ttfc_ms" in output:
@@ -563,6 +614,9 @@ def synthesise_batch(
     precision="fp32",
     spk_guidance_scale=1.0,
     style_guidance_scale=1.0,
+    reward_bins=None,
+    negative_reward_bins=None,
+    reward_guidance_scale=None,
 ):
     """Run synthesis and vocoding for a batch of texts on ``target_device``.
 
@@ -595,6 +649,7 @@ def synthesise_batch(
             lang=lang,
             spk_guidance_scale=spk_guidance_scale,
             style_guidance_scale=style_guidance_scale,
+            **reward_synthesis_kwargs(reward_bins, negative_reward_bins, reward_guidance_scale),
         )
         mel_lengths = output["mel_lengths"]
         mels = [output["mel"][index, :, : int(length)] for index, length in enumerate(mel_lengths)]
@@ -926,6 +981,7 @@ def main():
             precision=args.precision,
             spk_guidance_scale=args.spk_guidance_scale,
             style_guidance_scale=args.style_guidance_scale,
+            **reward_kwargs_from_args(args),
         ),
     )
 
