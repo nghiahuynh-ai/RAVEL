@@ -18,7 +18,8 @@ Calibration orders quality by `-WER` and `MOS`, so a higher bin means lower WER
 or higher MOS. WER above one remains distinguishable: scores are not clipped
 before quantile calibration.
 
-The default configuration is:
+To select MIRO on this branch, enable reward conditioning and disable quality
+loss weighting. The MIRO configuration is:
 
 ```yaml
 reward_conditioning:
@@ -64,7 +65,9 @@ Reward conditioning and the legacy reward-weighted loss are mutually exclusive.
 ```bash
 python momovoice/train.py experiment=emilia-20k \
   data.train_filelist_path=/path/train_scored.txt \
-  data.valid_filelist_path=/path/valid_scored.txt
+  data.valid_filelist_path=/path/valid_scored.txt \
+  model.reward_conditioning.enabled=true \
+  model.quality_weighting.enabled=false
 ```
 
 Older checkpoints do not contain trained quality tokens. Use the existing

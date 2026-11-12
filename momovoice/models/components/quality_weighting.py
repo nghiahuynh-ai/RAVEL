@@ -1,4 +1,4 @@
-"""Positive, batch-relative quality weights for supervised flow matching."""
+"""PAWM and exponential advantage weights for supervised flow matching."""
 
 import math
 
@@ -8,8 +8,19 @@ from torch import nn
 
 
 class QualityWeighting(nn.Module):
-    def __init__(self, w_min=0.2, alpha=1.0, wer_weight=0.4, mos_weight=0.6, eps=1e-6, sync_distributed=True):
+    def __init__(
+        self,
+        w_min=0.2,
+        alpha=1.0,
+        wer_weight=0.4,
+        mos_weight=0.6,
+        eps=1e-6,
+        sync_distributed=True,
+        method="pawm",
+    ):
         super().__init__()
+        if method not in ("pawm", "eawm"):
+            raise ValueError("quality_weighting.method must be 'pawm' or 'eawm'.")
         if not 0.0 < w_min < 1.0:
             raise ValueError("quality_weighting.w_min must be in (0, 1).")
         if not math.isfinite(alpha) or alpha <= 0.0:
@@ -26,6 +37,8 @@ class QualityWeighting(nn.Module):
         self.mos_weight = mos_weight
         self.eps = eps
         self.sync_distributed = sync_distributed
+        # Old checkpoint hyperparameters omit method; retain their PAWM behavior.
+        self.method = method
         # Follow model device moves without adding any optimizer or checkpoint state.
         self.register_buffer("_device", torch.empty(0), persistent=False)
         self.last_metrics = {}
@@ -65,14 +78,36 @@ class QualityWeighting(nn.Module):
         # Squaring before sqrt avoids undefined sqrt gradients for tied rewards.
         variance = centered.square().mean()
         advantages = centered / (variance + self.eps**2).sqrt()
-        weights = self.w_min + (1.0 - self.w_min) * (self.alpha * advantages).sigmoid()
+        if self.method == "pawm":
+            weights = self.w_min + (1.0 - self.w_min) * (self.alpha * advantages).sigmoid()
+        else:
+            # EAWM: f(r) = r, with the raw scale preserved. Log-space evaluation
+            # avoids an overflowing exp(alpha * A) when the final product is
+            # representable. Zero rewards stay exactly zero, with no weight floor.
+            log_weights = torch.where(rewards > 0.0, rewards.log() + self.alpha * advantages, -torch.inf)
+            weights = log_weights.exp()
+            # Preserve the exact baseline for neutral advantages, including
+            # singletons and tied groups, without a log/exp rounding round trip.
+            weights = torch.where(advantages == 0.0, rewards, weights)
+            if not torch.isfinite(weights).all():
+                raise FloatingPointError(
+                    "EAWM produced non-finite weights in float32. Reduce quality_weighting.alpha. "
+                    "Weights are not clipped or normalized because that changes the requested objective."
+                )
         local_weights = weights[offset : offset + wer.shape[0]]
+        # Rescale only this diagnostic to avoid an overflowing FP32 sum. The
+        # floor also handles all-zero/subnormal weights; loss weights stay raw.
+        if self.method == "pawm":
+            weight_mean = weights.mean()
+        else:
+            mean_scale = weights.max().clamp_min(torch.finfo(weights.dtype).tiny)
+            weight_mean = (weights / mean_scale).mean() * mean_scale
         self.last_metrics = {
             "wer_weight": rewards.new_tensor(self.wer_weight),
             "mos_weight": rewards.new_tensor(self.mos_weight),
             "reward_mean": rewards.mean().detach(),
             "reward_std": variance.detach().sqrt(),
-            "weight_mean": weights.mean().detach(),
+            "weight_mean": weight_mean.detach(),
             "weight_min": weights.min().detach(),
             "weight_max": weights.max().detach(),
         }

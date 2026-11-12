@@ -30,11 +30,11 @@ validation_generation_steps: 64
 dur_loss_weight: 0.2
 align_loss_weight: 0.2
 diff_loss_weight: 1.0
-# MIRO conditions on separate WER/MOS quantile-bin tokens; the FM loss is unweighted.
+# Optional MIRO conditions on WER/MOS quantile-bin tokens; its FM loss is unweighted.
 # Calibrate once from training metadata before the first sanity validation. The
 # fixed boundaries are checkpoint buffers, so inference never needs the filelist.
 reward_conditioning:
-  enabled: true
+  enabled: false
   num_bins: 64
   bin_edges: null # Optional [2, num_bins - 1] boundaries in (-WER, MOS) reward order.
   calibration_max_samples: 100000
@@ -42,10 +42,13 @@ reward_conditioning:
   positive_bins: null # Default [63, 63] when num_bins=64; higher always means better.
   negative_bins: null # Default [0, 0].
   guidance_scale: 1.0 # MIRO omega: (1 + omega) * v(high) - omega * v(low).
-# Legacy ablation, mutually exclusive with MIRO conditioning.
+# EAWM uses r * exp(alpha * A), with global-batch standardized advantages.
+# The raw weights multiply only training FM loss; validation stays unweighted.
+# MIRO conditioning and quality loss weighting are mutually exclusive.
 quality_weighting:
-  enabled: false
-  w_min: 0.2
+  enabled: true
+  method: eawm # eawm | pawm; PAWM remains the fallback for older checkpoints.
+  w_min: 0.2 # Used only by method=pawm; EAWM has no floor or sigmoid.
   alpha: 1.0
   wer_weight: 0.4
   mos_weight: 0.6

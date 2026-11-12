@@ -304,15 +304,25 @@ class BASECFM(torch.nn.Module, ABC):
     @staticmethod
     def _masked_flow_loss(velocity, target, mask, sample_weights=None):
         error = (velocity.float() - target.float()).square() * mask
+        # Keep the unweighted valid-frame denominator, including for EAWM.
+        denominator = (mask.sum() * target.shape[1]).clamp_min(1.0)
         if sample_weights is not None:
             if sample_weights.ndim != 1 or sample_weights.shape[0] != target.shape[0]:
                 raise ValueError("sample_weights must have shape (batch,).")
             if not torch.isfinite(sample_weights).all() or (sample_weights < 0).any():
                 raise ValueError("sample_weights must be finite and non-negative.")
-            error = error * sample_weights[:, None, None]
-        # Keep the original unweighted frame count: normalizing by weighted
-        # lengths would cancel the intended loss scaling for uniform weights.
-        return error.sum() / (mask.sum() * target.shape[1]).clamp_min(1.0)
+            # Reduce and divide before multiplying large exponential weights.
+            # This preserves the exact objective while avoiding an overflowing
+            # weighted frame sum when its final mean is representable.
+            per_sample_loss = error.sum(dim=(1, 2)) / denominator
+            loss = (per_sample_loss * sample_weights).sum()
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    "Quality-weighted FM loss is non-finite. Check model outputs and targets; "
+                    "for EAWM, reduce quality_weighting.alpha to limit exponential weights."
+                )
+            return loss
+        return error.sum() / denominator
 
     def compute_loss(
         self,

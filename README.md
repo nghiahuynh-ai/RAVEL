@@ -361,23 +361,22 @@ Before launching a run, update the selected data configuration with the paths to
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
-MIRO reward conditioning is enabled by default through
-`model.reward_conditioning.enabled=true`. Supply six-column metadata for both
-training and validation. Separate WER and MOS quantile bins become quality
-tokens in the generator; every sample trains with the ordinary unweighted
-flow-matching loss. Calibration uses training metadata once and saves its
-boundaries in the checkpoint. The default is 64 bins, with higher indices
-meaning better quality on both axes.
+This branch enables exponential advantage weighting (EAWM) by default:
+`model.quality_weighting.enabled=true` and `method=eawm`. The combined reward is
+`r = 0.4 * clip(1 - WER, 0, 1) + 0.6 * clip((MOS - 1) / 4, 0, 1)`, and the
+training flow loss uses `w = r * exp(alpha * A)`. Advantages use the current
+distributed minibatch's mean and population variance; the default `alpha` is
+`1.0`. No floor, sigmoid, weight clipping, or weight normalization is applied.
+Training requires six-column metadata; unweighted validation also accepts
+four-column metadata. Duration and alignment losses retain their usual weights.
+See [EAWM configuration and behavior](docs/eawm.md) for launches, numerical
+checks, and ablations.
 
-All three generation scripts accept `--reward-bins WER MOS`,
-`--negative-reward-bins WER MOS`, and `--reward-guidance-scale OMEGA`. For example,
-`--reward-bins 63 63 --negative-reward-bins 0 0 --reward-guidance-scale 1`
-contrasts high- and low-quality targets using the same text, speaker, and style.
-Omitting these flags uses the checkpoint's defaults. See [MIRO training and
-generation](docs/miro.md) for calibration, guidance, and the adaptations from
-the image-generation paper. Set `model.reward_conditioning.enabled=false` for
-legacy training without quality tokens; legacy `quality_weighting` and MIRO
-conditioning cannot be enabled together.
+EAWM uses the ordinary generator at inference, without quality tokens or reward
+targets. PAWM remains available through `model.quality_weighting.method=pawm`.
+[MIRO reward conditioning](docs/miro.md) is retained but disabled by default;
+enable it with `model.reward_conditioning.enabled=true` only after setting
+`model.quality_weighting.enabled=false`.
 
 ### Per-speaker text cleaners
 
