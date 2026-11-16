@@ -11,7 +11,7 @@ class QualityWeighting(nn.Module):
     def __init__(
         self,
         w_min=0.2,
-        alpha=1.0,
+        beta=None,
         wer_weight=0.4,
         mos_weight=0.6,
         eps=1e-6,
@@ -19,8 +19,18 @@ class QualityWeighting(nn.Module):
         method="pawm",
         use_reward_factor=True,
         exponential_input="advantage",
+        *,
+        alpha=None,
     ):
         super().__init__()
+        # Keep old checkpoint/config keywords and positional calls compatible.
+        # None distinguishes an omitted beta from an explicitly supplied value.
+        if alpha is not None:
+            if beta is not None and beta != alpha:
+                raise ValueError("quality_weighting.beta and legacy alpha must agree when both are provided.")
+            beta = alpha
+        if beta is None:
+            beta = 1.0
         if method not in ("pawm", "eawm"):
             raise ValueError("quality_weighting.method must be 'pawm' or 'eawm'.")
         if not isinstance(use_reward_factor, bool):
@@ -29,8 +39,8 @@ class QualityWeighting(nn.Module):
             raise ValueError("quality_weighting.exponential_input must be 'advantage' or 'reward'.")
         if not 0.0 < w_min < 1.0:
             raise ValueError("quality_weighting.w_min must be in (0, 1).")
-        if not math.isfinite(alpha) or alpha <= 0.0:
-            raise ValueError("quality_weighting.alpha must be finite and positive.")
+        if not math.isfinite(beta) or beta <= 0.0:
+            raise ValueError("quality_weighting.beta must be finite and positive.")
         if not all(math.isfinite(value) and value >= 0.0 for value in (wer_weight, mos_weight)):
             raise ValueError("quality_weighting.wer_weight and mos_weight must be finite and non-negative.")
         if not math.isclose(wer_weight + mos_weight, 1.0, rel_tol=1e-6, abs_tol=1e-6):
@@ -38,7 +48,7 @@ class QualityWeighting(nn.Module):
         if not math.isfinite(eps) or eps <= 0.0:
             raise ValueError("quality_weighting.eps must be finite and positive.")
         self.w_min = w_min
-        self.alpha = alpha
+        self.beta = beta
         self.wer_weight = wer_weight
         self.mos_weight = mos_weight
         self.eps = eps
@@ -87,14 +97,14 @@ class QualityWeighting(nn.Module):
         variance = centered.square().mean()
         advantages = centered / (variance + self.eps**2).sqrt()
         if self.method == "pawm":
-            weights = self.w_min + (1.0 - self.w_min) * (self.alpha * advantages).sigmoid()
+            weights = self.w_min + (1.0 - self.w_min) * (self.beta * advantages).sigmoid()
         else:
             # Select f(r) and the exponential input independently. Log-space
             # evaluation preserves the raw scale without clipping/normalization.
             base_weights = rewards if self.use_reward_factor else torch.ones_like(rewards)
             exponential_values = advantages if self.exponential_input == "advantage" else rewards
             log_weights = torch.where(
-                base_weights > 0.0, base_weights.log() + self.alpha * exponential_values, -torch.inf
+                base_weights > 0.0, base_weights.log() + self.beta * exponential_values, -torch.inf
             )
             weights = log_weights.exp()
             # Preserve f(r) exactly when the selected exponent input is zero.
@@ -102,7 +112,7 @@ class QualityWeighting(nn.Module):
             weights = torch.where(exponential_values == 0.0, base_weights, weights)
             if not torch.isfinite(weights).all():
                 raise FloatingPointError(
-                    "EAWM produced non-finite weights in float32. Reduce quality_weighting.alpha. "
+                    "EAWM produced non-finite weights in float32. Reduce quality_weighting.beta. "
                     "Weights are not clipped or normalized because that changes the requested objective."
                 )
         local_weights = weights[offset : offset + wer.shape[0]]

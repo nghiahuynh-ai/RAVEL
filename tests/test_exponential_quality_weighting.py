@@ -16,7 +16,7 @@ from momovoice.models.components.quality_weighting import QualityWeighting  # no
 @pytest.mark.parametrize("use_reward_factor", [True, False])
 def test_eawm_matches_selected_base_times_population_standardized_exponential(use_reward_factor):
     weighting = QualityWeighting(
-        method="eawm", wer_weight=0.25, mos_weight=0.75, alpha=1.5,
+        method="eawm", wer_weight=0.25, mos_weight=0.75, beta=1.5,
         sync_distributed=False, use_reward_factor=use_reward_factor,
     )
 
@@ -92,15 +92,15 @@ def test_eawm_has_no_sigmoid_floor_and_ignores_the_legacy_w_min():
 
 
 @pytest.mark.parametrize("use_reward_factor", [True, False])
-def test_larger_alpha_increases_all_positive_reward_pair_ratios_and_tilted_mean(use_reward_factor):
+def test_larger_beta_increases_all_positive_reward_pair_ratios_and_tilted_mean(use_reward_factor):
     rewards = torch.tensor([0.1, 0.4, 0.7, 1.0])
     wer, mos = 1 - rewards, 1 + 4 * rewards
     weights = torch.stack(
         [
             QualityWeighting(
-                method="eawm", alpha=alpha, sync_distributed=False, use_reward_factor=use_reward_factor
+                method="eawm", beta=beta, sync_distributed=False, use_reward_factor=use_reward_factor
             )(wer, mos)
-            for alpha in (0.1, 0.8, 2.0)
+            for beta in (0.1, 0.8, 2.0)
         ]
     )
     ratios = torch.stack([weights[:, j] / weights[:, i] for i in range(4) for j in range(i + 1, 4)], dim=1)
@@ -146,7 +146,7 @@ def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypa
     all_wer = torch.tensor([0.1, 0.4, 0.7, 0.2, 0.8])
     all_mos = torch.tensor([1.5, 4.2, 3.5, 4.7, 2.5])
     options = {
-        "method": "eawm", "wer_weight": 0.35, "mos_weight": 0.65, "alpha": 0.7,
+        "method": "eawm", "wer_weight": 0.35, "mos_weight": 0.65, "beta": 0.7,
         "use_reward_factor": use_reward_factor,
     }
     reference = QualityWeighting(**options, sync_distributed=False)
@@ -201,16 +201,16 @@ def test_eawm_local_statistics_do_not_gather_scores(monkeypatch):
 
 
 def test_eawm_reports_fp32_overflow_instead_of_clipping_or_normalizing():
-    weighting = QualityWeighting(method="eawm", alpha=1000.0, sync_distributed=False)
+    weighting = QualityWeighting(method="eawm", beta=1000.0, sync_distributed=False)
 
-    with pytest.raises(FloatingPointError, match="alpha|overflow|finite|FP32"):
+    with pytest.raises(FloatingPointError, match="beta|overflow|finite|FP32"):
         weighting(torch.tensor([1.0, 0.0]), torch.tensor([1.0, 5.0]))
 
 
 def test_eawm_log_space_avoids_intermediate_overflow_for_representable_final_weights():
-    # A tiny mixture coefficient gives r~1e-38. alpha*A~100 overflows exp
-    # in FP32, while r*exp(alpha*A) remains about 2.7e5 and is representable.
-    weighting = QualityWeighting(method="eawm", wer_weight=1e-38, mos_weight=1.0, alpha=2e34, sync_distributed=False)
+    # A tiny mixture coefficient gives r~1e-38. beta*A~100 overflows exp
+    # in FP32, while r*exp(beta*A) remains about 2.7e5 and is representable.
+    weighting = QualityWeighting(method="eawm", wer_weight=1e-38, mos_weight=1.0, beta=2e34, sync_distributed=False)
 
     weights = weighting(torch.tensor([0.0, 1.0]), torch.tensor([1.0, 1.0]))
 
@@ -220,7 +220,7 @@ def test_eawm_log_space_avoids_intermediate_overflow_for_representable_final_wei
 
 
 def test_eawm_keeps_representable_huge_weights_and_their_mean_finite():
-    weighting = QualityWeighting(method="eawm", alpha=89.0, sync_distributed=False)
+    weighting = QualityWeighting(method="eawm", beta=89.0, sync_distributed=False)
 
     weights = weighting(torch.tensor([1.0, 1.0, 0.5, 0.5]), torch.tensor([1.0, 1.0, 3.0, 3.0]))
 
@@ -232,9 +232,9 @@ def test_eawm_keeps_representable_huge_weights_and_their_mean_finite():
 
 
 @pytest.mark.parametrize("use_reward_factor", [True, False])
-def test_eawm_neutral_advantages_remain_finite_for_a_huge_finite_alpha(use_reward_factor):
+def test_eawm_neutral_advantages_remain_finite_for_a_huge_finite_beta(use_reward_factor):
     weighting = QualityWeighting(
-        method="eawm", alpha=1e300, sync_distributed=False, use_reward_factor=use_reward_factor
+        method="eawm", beta=1e300, sync_distributed=False, use_reward_factor=use_reward_factor
     )
 
     weights = weighting(torch.tensor([0.2, 0.2]), torch.tensor([4.0, 4.0]))
@@ -266,7 +266,7 @@ def test_disabling_reward_factor_preserves_score_dependent_advantages():
 def test_reward_exponent_uses_normalized_clipped_mixed_reward_and_independent_base(use_reward_factor):
     weighting = QualityWeighting(
         method="eawm", exponential_input="reward", use_reward_factor=use_reward_factor,
-        wer_weight=0.25, mos_weight=0.75, alpha=1.5, sync_distributed=False,
+        wer_weight=0.25, mos_weight=0.75, beta=1.5, sync_distributed=False,
     )
 
     weights = weighting(torch.tensor([2.0, 0.5, 0.25, -2.0]), torch.tensor([-3.0, 3.0, 2.0, 9.0]))
@@ -322,7 +322,7 @@ def test_default_exponential_input_preserves_explicit_advantage_weights_bit_for_
 
 def test_pawm_is_bit_identical_with_either_valid_reward_factor_flag():
     wer, mos = torch.tensor([1.0, 0.5, 0.25, 0.0]), torch.tensor([1.0, 3.0, 2.0, 5.0])
-    options = {"method": "pawm", "wer_weight": 0.25, "mos_weight": 0.75, "alpha": 1.5, "sync_distributed": False}
+    options = {"method": "pawm", "wer_weight": 0.25, "mos_weight": 0.75, "beta": 1.5, "sync_distributed": False}
     expected = QualityWeighting(**options)(wer, mos)
 
     assert torch.equal(expected, QualityWeighting(**options, use_reward_factor=True)(wer, mos))
@@ -336,6 +336,29 @@ def test_pawm_ignores_valid_exponential_input_choices():
 
     assert torch.equal(default, QualityWeighting(**options, exponential_input="advantage")(wer, mos))
     assert torch.equal(default, QualityWeighting(**options, exponential_input="reward")(wer, mos))
+
+
+@pytest.mark.parametrize(
+    "method,use_reward_factor,exponential_input",
+    [
+        ("pawm", True, "advantage"),
+        ("eawm", True, "advantage"),
+        ("eawm", False, "advantage"),
+        ("eawm", True, "reward"),
+        ("eawm", False, "reward"),
+    ],
+)
+def test_legacy_alpha_and_canonical_beta_produce_identical_weights(method, use_reward_factor, exponential_input):
+    wer, mos = torch.tensor([1.0, 0.2, 0.0]), torch.tensor([1.0, 4.0, 5.0])
+    options = {
+        "method": method, "use_reward_factor": use_reward_factor,
+        "exponential_input": exponential_input, "sync_distributed": False,
+    }
+    canonical = QualityWeighting(**options, beta=2.5)
+    legacy = QualityWeighting(**options, alpha=2.5)
+
+    assert canonical.beta == legacy.beta == 2.5
+    assert torch.equal(canonical(wer, mos), legacy(wer, mos))
 
 
 @pytest.mark.parametrize("exponential_input", ["raw", "Reward", None])
@@ -356,7 +379,7 @@ def test_unknown_weighting_methods_are_rejected(method):
         QualityWeighting(method=method)
 
 
-@pytest.mark.parametrize("alpha", [0.0, -1.0, float("nan"), float("inf")])
-def test_eawm_requires_a_finite_positive_alpha(alpha):
-    with pytest.raises(ValueError, match="alpha"):
-        QualityWeighting(method="eawm", alpha=alpha)
+@pytest.mark.parametrize("beta", [0.0, -1.0, float("nan"), float("inf")])
+def test_eawm_requires_a_finite_positive_beta(beta):
+    with pytest.raises(ValueError, match="beta"):
+        QualityWeighting(method="eawm", beta=beta)

@@ -364,8 +364,8 @@ Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dim
 This branch enables exponential advantage weighting (EAWM) by default:
 `model.quality_weighting.enabled=true` and `method=eawm`. The combined reward is
 `r = 0.4 * clip(1 - WER, 0, 1) + 0.6 * clip((MOS - 1) / 4, 0, 1)`, and the
-training flow loss uses `w = r * exp(alpha * A)`. Advantages use the current
-distributed minibatch's mean and population variance; the default `alpha` is
+training flow loss uses `w = r * exp(beta * A)`. Advantages use the current
+distributed minibatch's mean and population variance; the default `beta` is
 `1.0`. No floor, sigmoid, weight clipping, or weight normalization is applied.
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
@@ -373,11 +373,11 @@ See [EAWM configuration and behavior](docs/eawm.md) for launches, numerical
 checks, and ablations.
 
 Set `model.quality_weighting.use_reward_factor=false` to use
-`w = exp(alpha * A)` instead. Rewards still determine advantages; the direct
-reward multiplier becomes `1`. The default `true` preserves `r * exp(alpha * A)`.
+`w = exp(beta * A)` instead. Rewards still determine advantages; the direct
+reward multiplier becomes `1`. The default `true` preserves `r * exp(beta * A)`.
 Set `model.quality_weighting.exponential_input=reward` to use the normalized
 mixed reward `r` in the exponent instead of its advantage. This independently
-selects `r * exp(alpha * r)` or `exp(alpha * r)` according to the factor switch;
+selects `r * exp(beta * r)` or `exp(beta * r)` according to the factor switch;
 the default `exponential_input=advantage` preserves the existing behavior.
 
 EAWM uses the ordinary generator at inference, without quality tokens or reward

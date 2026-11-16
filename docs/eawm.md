@@ -14,8 +14,8 @@ r_i=0.4\operatorname{clip}(1-\mathrm{WER}_i,0,1)
 \mu_B=\frac1B\sum_i r_i,\qquad
 \sigma_B^2=\frac1B\sum_i(r_i-\mu_B)^2,\qquad
 A_i=\frac{r_i-\mu_B}{\sqrt{\sigma_B^2+\varepsilon^2}},\qquad
-\boxed{w_i=f(r_i)\exp(\alpha x_i)},\quad
-x_i\in\{A_i,r_i\},\quad\alpha>0.
+\boxed{w_i=f(r_i)\exp(\beta x_i)},\quad
+x_i\in\{A_i,r_i\},\quad\beta>0.
 \]
 
 This implements the plain EAWM formula selected from the
@@ -35,7 +35,7 @@ quality_weighting:
   method: eawm
   use_reward_factor: true
   exponential_input: advantage
-  alpha: 1.0
+  beta: 1.0
   wer_weight: 0.4
   mos_weight: 0.6
   eps: 1.0e-6
@@ -62,7 +62,7 @@ python momovoice/train.py experiment=emilia-20k \
 
 To disable the direct reward factor, add
 `model.quality_weighting.use_reward_factor=false`. This sets `f(r) = 1`, giving
-`w = exp(alpha * A)` with the default exponential input.
+`w = exp(beta * A)` with the default exponential input.
 
 Set `model.quality_weighting.exponential_input=reward` to use the normalized,
 clipped mixed reward `r` directly in the exponent, without centering or
@@ -70,10 +70,10 @@ standardizing that input. These two controls are independent:
 
 | `exponential_input` | `use_reward_factor` | Weight |
 |---|---|---|
-| `advantage` (default) | `true` (default) | `r * exp(alpha * A)` |
-| `advantage` | `false` | `exp(alpha * A)` |
-| `reward` | `true` | `r * exp(alpha * r)` |
-| `reward` | `false` | `exp(alpha * r)` |
+| `advantage` (default) | `true` (default) | `r * exp(beta * A)` |
+| `advantage` | `false` | `exp(beta * A)` |
+| `reward` | `true` | `r * exp(beta * r)` |
+| `reward` | `false` | `exp(beta * r)` |
 
 WER and MOS remain required for training in every setting. PAWM ignores both
 controls. Reward-mode weights depend only on each recording's reward; batch
@@ -106,19 +106,19 @@ objective and accepts legacy four-column metadata.
 - With `use_reward_factor=true`, zero rewards have zero weight in either mode.
 - In advantage mode, singleton or tied-reward groups have `A = 0`, recovering
   `w = r` with the factor enabled or `w = 1` with it disabled.
-- In reward mode, tied rewards and singletons still use `exp(alpha * r)`;
+- In reward mode, tied rewards and singletons still use `exp(beta * r)`;
   their multiplier is one only when `r = 0`.
 - Weights are not clipped or divided by their sum or mean. The implementation
   does not subtract a maximum exponent to rescale each batch's loss.
 - A non-finite EAWM weight raises a numerical error instead of silently changing
   the objective. Log-space evaluation avoids intermediate exponent overflow
-  when the final weight is representable. Reduce `alpha` if weights overflow.
+  when the final weight is representable. Reduce `beta` if weights overflow.
 - The weighted loss divides each sample's error sum by the unweighted frame
   denominator before applying its weight, avoiding an unnecessary overflowing
   intermediate sum. An unrepresentable weighted loss also raises an error.
 
-Use, for example, `model.quality_weighting.alpha=3.0` for a stronger-contrast
-ablation. Raising `alpha` also changes the raw flow-loss magnitude and its
+Use, for example, `model.quality_weighting.beta=3.0` for a stronger-contrast
+ablation. Raising `beta` also changes the raw flow-loss magnitude and its
 balance with duration/alignment losses. Compare loss scales and held-out WER,
 MOS, and listening samples; stronger weighting is not an empirical quality
 guarantee.
@@ -138,6 +138,10 @@ hyperparameters; loading older quality-weighting configurations without a
 `method` field keeps PAWM behavior. Older EAWM configurations without
 `use_reward_factor` retain the original `f(r) = r` behavior. Configurations
 without `exponential_input` continue to use advantages in the exponent.
+The coefficient is now named `beta` for both PAWM and EAWM. Older checkpoints
+and Python configurations using `alpha` remain supported as a legacy alias.
+If both names are supplied, their values must agree. Use
+`model.quality_weighting.beta=3.0` for new Hydra command-line overrides.
 
 EAWM inference uses the normal generator and the existing text, speaker, and
 style inputs. It requires no reward scores, quality tokens, or MIRO reward-bin

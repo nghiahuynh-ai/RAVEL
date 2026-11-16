@@ -319,7 +319,7 @@ class BASECFM(torch.nn.Module, ABC):
             if not torch.isfinite(loss):
                 raise FloatingPointError(
                     "Quality-weighted FM loss is non-finite. Check model outputs and targets; "
-                    "for EAWM, reduce quality_weighting.alpha to limit exponential weights."
+                    "for EAWM, reduce quality_weighting.beta to limit exponential weights."
                 )
             return loss
         return error.sum() / denominator

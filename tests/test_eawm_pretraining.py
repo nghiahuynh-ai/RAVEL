@@ -205,19 +205,23 @@ def test_eawm_training_logs_raw_weights_above_one(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "use_reward_factor,exponential_input", [(True, "advantage"), (False, "advantage"), (False, "reward")]
+    "use_reward_factor,exponential_input,beta",
+    [(True, "advantage", 1.0), (False, "advantage", 3.0), (False, "reward", 1.0)],
 )
-def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_reward_factor, exponential_input):
+def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_reward_factor, exponential_input, beta):
     overrides = ["experiment=emilia-20k"]
     if not use_reward_factor:
         overrides.append("model.quality_weighting.use_reward_factor=false")
     if exponential_input != "advantage":
         overrides.append(f"model.quality_weighting.exponential_input={exponential_input}")
+    if beta != 1.0:
+        overrides.append(f"model.quality_weighting.beta={beta}")
     with initialize_config_dir(version_base="1.3", config_dir=str(PROJECT_ROOT / "configs")):
         config = compose(config_name="train", overrides=overrides)
     assert config.model.quality_weighting.enabled
     assert config.model.quality_weighting.method == "eawm"
-    assert config.model.quality_weighting.alpha == 1.0
+    assert config.model.quality_weighting.beta == beta
+    assert "alpha" not in config.model.quality_weighting
     assert config.model.quality_weighting.use_reward_factor is use_reward_factor
     assert config.model.quality_weighting.exponential_input == exponential_input
     assert not config.model.reward_conditioning.enabled
@@ -235,9 +239,11 @@ def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_rew
     model = instantiate(config.model)
 
     assert model.quality_weighting.method == "eawm"
+    assert model.quality_weighting.beta == beta
     assert model.quality_weighting.use_reward_factor is use_reward_factor
     assert model.quality_weighting.exponential_input == exponential_input
     assert model.hparams.quality_weighting["method"] == "eawm"
+    assert model.hparams.quality_weighting["beta"] == beta
     assert model.hparams.quality_weighting["use_reward_factor"] is use_reward_factor
     assert model.hparams.quality_weighting["exponential_input"] == exponential_input
     assert model.reward_conditioning is None
@@ -285,6 +291,7 @@ def test_lightning_checkpoint_restores_independent_weighting_controls_and_histor
     restored = MoMoVoice.load_from_checkpoint(checkpoint, map_location="cpu", weights_only=False)
 
     assert restored.quality_weighting.method == expected_method
+    assert restored.quality_weighting.beta == 1.0
     assert restored.quality_weighting.use_reward_factor is expected_factor
     assert restored.quality_weighting.exponential_input == expected_input
     if "use_reward_factor" in quality_options:
@@ -295,6 +302,42 @@ def test_lightning_checkpoint_restores_independent_weighting_controls_and_histor
     weights = restored.quality_weighting(torch.tensor([0.2]), torch.tensor([4.0]))
     torch.testing.assert_close(weights, torch.tensor([expected_weight]))
     assert not any("quality_weighting" in name for name in restored.state_dict())
+
+
+@pytest.mark.parametrize("coefficient_key", ["alpha", "beta"])
+@pytest.mark.parametrize("method", ["pawm", "eawm"])
+def test_lightning_restores_nondefault_legacy_alpha_and_new_beta_checkpoint_settings(
+    tmp_path, coefficient_key, method
+):
+    quality_options = {"enabled": True, "sync_distributed": False, coefficient_key: 2.5}
+    if method == "eawm":
+        quality_options["method"] = "eawm"
+    model = build_eawm_model(quality_weighting=quality_options)
+    checkpoint = tmp_path / "coefficient.ckpt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "hyper_parameters": dict(model.hparams),
+            "pytorch-lightning_version": lightning.__version__,
+            "epoch": 0,
+            "global_step": 0,
+        },
+        checkpoint,
+    )
+
+    restored = MoMoVoice.load_from_checkpoint(checkpoint, map_location="cpu", weights_only=False)
+
+    assert restored.quality_weighting.method == method
+    assert restored.quality_weighting.beta == 2.5
+    assert restored.hparams.quality_weighting[coefficient_key] == 2.5
+    wer, mos = torch.tensor([1.0, 0.0]), torch.tensor([1.0, 5.0])
+    actual = restored.quality_weighting(wer, mos)
+    if method == "pawm":
+        expected = 0.2 + 0.8 * torch.tensor([-2.5, 2.5]).sigmoid()
+    else:
+        expected = torch.tensor([0.0, math.exp(2.5)])
+    torch.testing.assert_close(actual, expected)
+    assert torch.equal(actual, model.quality_weighting(wer, mos))
 
 
 def test_huge_representable_weighted_flow_mean_and_gradients_remain_finite():

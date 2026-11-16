@@ -9,11 +9,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from momovoice.models.components.quality_weighting import QualityWeighting
+from momovoice.models.components.quality_weighting import QualityWeighting  # noqa: E402
 
 
 def test_weights_follow_normalization_mixing_and_population_advantage_formula():
-    weighting = QualityWeighting(wer_weight=0.25, mos_weight=0.75, alpha=1.5, sync_distributed=False)
+    weighting = QualityWeighting(wer_weight=0.25, mos_weight=0.75, beta=1.5, sync_distributed=False)
 
     # Normalized score pairs are (0, 0), (.5, .5), (.75, .25), (1, 1).
     # At WER/MOS weights .25/.75 this gives rewards [0, .5, .375, 1], mean .46875,
@@ -210,8 +210,8 @@ def test_distributed_synchronization_can_be_disabled(monkeypatch):
         ("w_min", 1.0),
         ("w_min", -0.2),
         ("w_min", 1.2),
-        ("alpha", 0.0),
-        ("alpha", -1.0),
+        ("beta", 0.0),
+        ("beta", -1.0),
         ("wer_weight", -0.1),
         ("mos_weight", -0.1),
         ("eps", 0.0),
@@ -219,7 +219,7 @@ def test_distributed_synchronization_can_be_disabled(monkeypatch):
     ]
     + [
         (parameter, value)
-        for parameter in ("w_min", "alpha", "wer_weight", "mos_weight", "eps")
+        for parameter in ("w_min", "beta", "wer_weight", "mos_weight", "eps")
         for value in (float("nan"), float("inf"))
     ],
 )
@@ -249,3 +249,31 @@ def test_reward_mix_must_sum_to_one(wer_weight, mos_weight):
 def test_invalid_score_batches_are_rejected(wer, mos):
     with pytest.raises(ValueError):
         QualityWeighting(sync_distributed=False)(wer, mos)
+
+
+@pytest.mark.parametrize("method", ["pawm", "eawm"])
+def test_coefficient_defaults_positional_calls_and_equal_legacy_alias_preserve_weights(method):
+    wer, mos = torch.tensor([0.1, 0.4, 0.7]), torch.tensor([1.5, 4.2, 3.5])
+    options = {"method": method, "sync_distributed": False}
+    default = QualityWeighting(**options)
+    explicit = QualityWeighting(**options, beta=1.0)
+    positional = QualityWeighting(0.2, 2.5, method=method, sync_distributed=False)
+    named = QualityWeighting(**options, beta=2.5)
+    equal_aliases = QualityWeighting(**options, beta=2.5, alpha=2.5)
+
+    assert default.beta == 1.0
+    assert torch.equal(default(wer, mos), explicit(wer, mos))
+    assert positional.beta == named.beta == equal_aliases.beta == 2.5
+    assert torch.equal(positional(wer, mos), named(wer, mos))
+    assert torch.equal(equal_aliases(wer, mos), named(wer, mos))
+
+
+def test_conflicting_canonical_and_legacy_coefficients_are_rejected():
+    with pytest.raises(ValueError, match="beta.*alpha|alpha.*beta"):
+        QualityWeighting(beta=2.5, alpha=1.5)
+
+
+@pytest.mark.parametrize("alpha", [0.0, -1.0, float("nan"), float("inf")])
+def test_legacy_alpha_alias_still_requires_a_finite_positive_coefficient(alpha):
+    with pytest.raises(ValueError, match="beta|alpha"):
+        QualityWeighting(alpha=alpha)
