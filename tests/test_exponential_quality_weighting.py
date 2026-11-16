@@ -262,6 +262,64 @@ def test_disabling_reward_factor_preserves_score_dependent_advantages():
     assert torch.equal(tied, torch.ones(2))
 
 
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_reward_exponent_uses_normalized_clipped_mixed_reward_and_independent_base(use_reward_factor):
+    weighting = QualityWeighting(
+        method="eawm", exponential_input="reward", use_reward_factor=use_reward_factor,
+        wer_weight=0.25, mos_weight=0.75, alpha=1.5, sync_distributed=False,
+    )
+
+    weights = weighting(torch.tensor([2.0, 0.5, 0.25, -2.0]), torch.tensor([-3.0, 3.0, 2.0, 9.0]))
+
+    rewards = [0.0, 0.5, 0.375, 1.0]
+    expected = [(reward if use_reward_factor else 1.0) * math.exp(1.5 * reward) for reward in rewards]
+    torch.testing.assert_close(weights, torch.tensor(expected), atol=1e-6, rtol=2e-6)
+    assert weights[0] == (0.0 if use_reward_factor else 1.0)
+
+
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_reward_exponent_does_not_treat_positive_singletons_or_ties_as_neutral(use_reward_factor):
+    weighting = QualityWeighting(
+        method="eawm", exponential_input="reward", use_reward_factor=use_reward_factor, sync_distributed=False
+    )
+
+    singleton = weighting(torch.tensor([0.2]), torch.tensor([4.0]))
+    tied = weighting(torch.tensor([0.2, 0.2]), torch.tensor([4.0, 4.0]))
+    all_zero = weighting(torch.ones(2), torch.ones(2))
+
+    expected = (0.77 if use_reward_factor else 1.0) * math.exp(0.77)
+    torch.testing.assert_close(singleton, torch.tensor([expected]))
+    torch.testing.assert_close(tied, torch.full((2,), expected))
+    torch.testing.assert_close(all_zero, torch.full((2,), 0.0 if use_reward_factor else 1.0))
+
+
+def test_reward_exponent_weights_are_batch_independent_and_keep_fp32_detached_scores():
+    weighting = QualityWeighting(
+        method="eawm", exponential_input="reward", use_reward_factor=False, sync_distributed=False
+    ).to(dtype=torch.float64)
+    wer = torch.tensor([0.1, 0.4, 0.7], requires_grad=True)
+    mos = torch.tensor([1.5, 4.2, 3.5], requires_grad=True)
+
+    together = weighting(wer, mos)
+    separate = torch.cat([weighting(wer[index:index + 1], mos[index:index + 1]) for index in range(3)])
+
+    assert torch.equal(together, separate)
+    assert together.dtype == torch.float32
+    assert not together.requires_grad and together.grad_fn is None
+    assert wer.grad is None and mos.grad is None
+    assert all(value.dtype == torch.float32 and not value.requires_grad for value in weighting.last_metrics.values())
+
+
+def test_default_exponential_input_preserves_explicit_advantage_weights_bit_for_bit():
+    wer, mos = torch.tensor([1.0, 0.2, 0.0]), torch.tensor([1.0, 4.0, 5.0])
+    options = {"method": "eawm", "sync_distributed": False}
+    default = QualityWeighting(**options)
+    explicit = QualityWeighting(**options, exponential_input="advantage")
+
+    assert default.exponential_input == "advantage"
+    assert torch.equal(default(wer, mos), explicit(wer, mos))
+
+
 def test_pawm_is_bit_identical_with_either_valid_reward_factor_flag():
     wer, mos = torch.tensor([1.0, 0.5, 0.25, 0.0]), torch.tensor([1.0, 3.0, 2.0, 5.0])
     options = {"method": "pawm", "wer_weight": 0.25, "mos_weight": 0.75, "alpha": 1.5, "sync_distributed": False}
@@ -269,6 +327,21 @@ def test_pawm_is_bit_identical_with_either_valid_reward_factor_flag():
 
     assert torch.equal(expected, QualityWeighting(**options, use_reward_factor=True)(wer, mos))
     assert torch.equal(expected, QualityWeighting(**options, use_reward_factor=False)(wer, mos))
+
+
+def test_pawm_ignores_valid_exponential_input_choices():
+    wer, mos = torch.tensor([1.0, 0.5, 0.25, 0.0]), torch.tensor([1.0, 3.0, 2.0, 5.0])
+    options = {"method": "pawm", "sync_distributed": False}
+    default = QualityWeighting(**options)(wer, mos)
+
+    assert torch.equal(default, QualityWeighting(**options, exponential_input="advantage")(wer, mos))
+    assert torch.equal(default, QualityWeighting(**options, exponential_input="reward")(wer, mos))
+
+
+@pytest.mark.parametrize("exponential_input", ["raw", "Reward", None])
+def test_unknown_exponential_inputs_are_rejected(exponential_input):
+    with pytest.raises(ValueError, match="exponential_input"):
+        QualityWeighting(method="eawm", exponential_input=exponential_input)
 
 
 @pytest.mark.parametrize("use_reward_factor", [0, "false", None])

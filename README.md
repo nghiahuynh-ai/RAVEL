@@ -375,6 +375,10 @@ checks, and ablations.
 Set `model.quality_weighting.use_reward_factor=false` to use
 `w = exp(alpha * A)` instead. Rewards still determine advantages; the direct
 reward multiplier becomes `1`. The default `true` preserves `r * exp(alpha * A)`.
+Set `model.quality_weighting.exponential_input=reward` to use the normalized
+mixed reward `r` in the exponent instead of its advantage. This independently
+selects `r * exp(alpha * r)` or `exp(alpha * r)` according to the factor switch;
+the default `exponential_input=advantage` preserves the existing behavior.
 
 EAWM uses the ordinary generator at inference, without quality tokens or reward
 targets. PAWM remains available through `model.quality_weighting.method=pawm`.

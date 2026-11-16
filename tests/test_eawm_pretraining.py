@@ -107,6 +107,35 @@ def test_eawm_keeps_the_unweighted_valid_mel_denominator(mode, schedule, monkeyp
 
 
 @pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_reward_exponent_routes_selected_base_and_raw_exponential_weights_into_fm(
+    mode, schedule, use_reward_factor, monkeypatch
+):
+    model = build_eawm_model(mode, schedule, quality_weighting={
+        "enabled": True, "method": "eawm", "exponential_input": "reward",
+        "use_reward_factor": use_reward_factor, "sync_distributed": False,
+    })
+    model.generator.estimator = estimator = ConstantEstimator()
+    batch = training_batch()
+    batch["y"].fill_(1.0)
+    monkeypatch.setattr(torch, "randn_like", torch.zeros_like)
+    captured = {}
+    handle = model.quality_weighting.register_forward_hook(lambda _, __, result: captured.update(weights=result))
+    try:
+        losses = model.get_losses(batch)
+    finally:
+        handle.remove()
+
+    reward = 0.4 * (1 - batch["wer"]).clamp(0, 1) + 0.6 * ((batch["mos"] - 1) / 4).clamp(0, 1)
+    expected_weights = (reward if use_reward_factor else torch.ones_like(reward)) * reward.exp()
+    torch.testing.assert_close(captured["weights"], expected_weights)
+    expected_loss = (expected_weights * batch["y_lengths"]).sum() / batch["y_lengths"].sum()
+    torch.testing.assert_close(losses["diff_loss"], expected_loss)
+    losses["diff_loss"].backward()
+    assert torch.isfinite(estimator.value.grad) and estimator.value.grad < 0
+
+
+@pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
 @pytest.mark.parametrize("wer,mos,scale", [(0.2, 4.0, 0.77), (1.0, 1.0, 0.0)])
 @pytest.mark.parametrize("use_reward_factor", [True, False])
 def test_eawm_changes_only_flow_loss_and_neutral_groups_use_selected_base(
@@ -175,17 +204,22 @@ def test_eawm_training_logs_raw_weights_above_one(monkeypatch):
     assert torch.isfinite(logged["quality/weight_mean"])
 
 
-@pytest.mark.parametrize("use_reward_factor", [True, False])
-def test_hydra_selects_eawm_and_preserves_default_or_overridden_reward_factor(use_reward_factor):
+@pytest.mark.parametrize(
+    "use_reward_factor,exponential_input", [(True, "advantage"), (False, "advantage"), (False, "reward")]
+)
+def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_reward_factor, exponential_input):
     overrides = ["experiment=emilia-20k"]
     if not use_reward_factor:
         overrides.append("model.quality_weighting.use_reward_factor=false")
+    if exponential_input != "advantage":
+        overrides.append(f"model.quality_weighting.exponential_input={exponential_input}")
     with initialize_config_dir(version_base="1.3", config_dir=str(PROJECT_ROOT / "configs")):
         config = compose(config_name="train", overrides=overrides)
     assert config.model.quality_weighting.enabled
     assert config.model.quality_weighting.method == "eawm"
     assert config.model.quality_weighting.alpha == 1.0
     assert config.model.quality_weighting.use_reward_factor is use_reward_factor
+    assert config.model.quality_weighting.exponential_input == exponential_input
     assert not config.model.reward_conditioning.enabled
     # Instantiate the real composed configuration with a tiny architecture;
     # filelists and vocoder weights are not loaded by the model constructor.
@@ -202,22 +236,32 @@ def test_hydra_selects_eawm_and_preserves_default_or_overridden_reward_factor(us
 
     assert model.quality_weighting.method == "eawm"
     assert model.quality_weighting.use_reward_factor is use_reward_factor
+    assert model.quality_weighting.exponential_input == exponential_input
     assert model.hparams.quality_weighting["method"] == "eawm"
     assert model.hparams.quality_weighting["use_reward_factor"] is use_reward_factor
+    assert model.hparams.quality_weighting["exponential_input"] == exponential_input
     assert model.reward_conditioning is None
 
 
 @pytest.mark.parametrize(
-    "quality_options,expected_method,expected_factor,expected_weight",
+    "quality_options,expected_method,expected_factor,expected_input,expected_weight",
     [
-        ({"enabled": True}, "pawm", True, 0.6),
-        ({"enabled": True, "method": "eawm"}, "eawm", True, 0.77),
-        ({"enabled": True, "method": "eawm", "use_reward_factor": True}, "eawm", True, 0.77),
-        ({"enabled": True, "method": "eawm", "use_reward_factor": False}, "eawm", False, 1.0),
+        ({"enabled": True}, "pawm", True, "advantage", 0.6),
+        ({"enabled": True, "method": "eawm"}, "eawm", True, "advantage", 0.77),
+        ({"enabled": True, "method": "eawm", "use_reward_factor": True}, "eawm", True, "advantage", 0.77),
+        ({"enabled": True, "method": "eawm", "use_reward_factor": False}, "eawm", False, "advantage", 1.0),
+        (
+            {"enabled": True, "method": "eawm", "use_reward_factor": True, "exponential_input": "reward"},
+            "eawm", True, "reward", 0.77 * math.exp(0.77),
+        ),
+        (
+            {"enabled": True, "method": "eawm", "use_reward_factor": False, "exponential_input": "reward"},
+            "eawm", False, "reward", math.exp(0.77),
+        ),
     ],
 )
-def test_lightning_checkpoint_restores_factor_selection_and_historical_semantics(
-    tmp_path, quality_options, expected_method, expected_factor, expected_weight
+def test_lightning_checkpoint_restores_independent_weighting_controls_and_historical_semantics(
+    tmp_path, quality_options, expected_method, expected_factor, expected_input, expected_weight
 ):
     model = build_eawm_model(quality_weighting=quality_options)
     parameters = dict(model.hparams)
@@ -242,8 +286,11 @@ def test_lightning_checkpoint_restores_factor_selection_and_historical_semantics
 
     assert restored.quality_weighting.method == expected_method
     assert restored.quality_weighting.use_reward_factor is expected_factor
+    assert restored.quality_weighting.exponential_input == expected_input
     if "use_reward_factor" in quality_options:
         assert restored.hparams.quality_weighting["use_reward_factor"] is expected_factor
+    if "exponential_input" in quality_options:
+        assert restored.hparams.quality_weighting["exponential_input"] == expected_input
     assert restored.reward_conditioning is None
     weights = restored.quality_weighting(torch.tensor([0.2]), torch.tensor([4.0]))
     torch.testing.assert_close(weights, torch.tensor([expected_weight]))
