@@ -24,7 +24,7 @@ from test_quality_pretraining import ConstantEstimator, GENERATOR_PARAMS, traini
 TRAINING_MODES = [("cfm", "parallel"), ("cfm_forcing", "parallel"), ("cfm_forcing", "streaming")]
 
 
-def build_eawm_model(mode="cfm", schedule="parallel", enabled=True, **overrides):
+def build_eawm_model(mode="cfm", schedule="parallel", enabled=True, use_reward_factor=True, **overrides):
     parameters = {
         "n_vocab": 16,
         "spk_emb_dim": 0,
@@ -39,7 +39,9 @@ def build_eawm_model(mode="cfm", schedule="parallel", enabled=True, **overrides)
         "vocoder": "vocos",
         "sample_rate": 24000,
         "out_size": None,
-        "quality_weighting": {"enabled": enabled, "method": "eawm", "sync_distributed": False},
+        "quality_weighting": {
+            "enabled": enabled, "method": "eawm", "sync_distributed": False, "use_reward_factor": use_reward_factor
+        },
         "reward_conditioning": {"enabled": False},
     }
     parameters.update(overrides)
@@ -47,8 +49,9 @@ def build_eawm_model(mode="cfm", schedule="parallel", enabled=True, **overrides)
 
 
 @pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
-def test_eawm_routes_raw_metadata_weights_through_each_training_path(mode, schedule, monkeypatch):
-    model = build_eawm_model(mode, schedule)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_routes_raw_metadata_weights_through_each_training_path(mode, schedule, monkeypatch, use_reward_factor):
+    model = build_eawm_model(mode, schedule, use_reward_factor=use_reward_factor)
     model.generator.estimator = estimator = ConstantEstimator()
     batch = training_batch()
     batch["y"].fill_(1.0)
@@ -72,7 +75,8 @@ def test_eawm_routes_raw_metadata_weights_through_each_training_path(mode, sched
     losses["diff_loss"].backward()
 
     reward = 0.4 * (1 - batch["wer"]).clamp(0, 1) + 0.6 * ((batch["mos"] - 1) / 4).clamp(0, 1)
-    expected = reward * ((reward - reward.mean()) / (reward.var(unbiased=False) + 1e-12).sqrt()).exp()
+    base = reward if use_reward_factor else torch.ones_like(reward)
+    expected = base * ((reward - reward.mean()) / (reward.var(unbiased=False) + 1e-12).sqrt()).exp()
     torch.testing.assert_close(captured["weights"], expected, rtol=2e-6, atol=1e-6)
     assert captured["scores"][0] is batch["wer"] and captured["scores"][1] is batch["mos"]
     assert captured["weights"].max() > 1.0
@@ -83,8 +87,9 @@ def test_eawm_routes_raw_metadata_weights_through_each_training_path(mode, sched
 
 
 @pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
-def test_eawm_keeps_the_unweighted_valid_mel_denominator(mode, schedule, monkeypatch):
-    model = build_eawm_model(mode, schedule)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_keeps_the_unweighted_valid_mel_denominator(mode, schedule, monkeypatch, use_reward_factor):
+    model = build_eawm_model(mode, schedule, use_reward_factor=use_reward_factor)
     model.generator.estimator = estimator = ConstantEstimator()
     monkeypatch.setattr(torch, "randn_like", torch.zeros_like)
     target = torch.tensor([[[1.0, 1.0, 1.0]], [[2.0, 999.0, 999.0]]]).expand(-1, 3, -1)
@@ -94,7 +99,8 @@ def test_eawm_keeps_the_unweighted_valid_mel_denominator(mode, schedule, monkeyp
 
     loss, _ = model.generator.compute_loss(target, mask, condition, sample_weights=weights)
 
-    expected = (3 * (0.2 / math.e) + 4 * (0.8 * math.e)) / 4
+    low_base, high_base = (0.2, 0.8) if use_reward_factor else (1.0, 1.0)
+    expected = (3 * (low_base / math.e) + 4 * (high_base * math.e)) / 4
     torch.testing.assert_close(loss, torch.tensor(expected), rtol=2e-6, atol=1e-6)
     loss.backward()
     assert torch.isfinite(estimator.value.grad) and estimator.value.grad < 0
@@ -102,8 +108,11 @@ def test_eawm_keeps_the_unweighted_valid_mel_denominator(mode, schedule, monkeyp
 
 @pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
 @pytest.mark.parametrize("wer,mos,scale", [(0.2, 4.0, 0.77), (1.0, 1.0, 0.0)])
-def test_eawm_changes_only_flow_loss_and_tied_rewards_scale_by_the_reward(mode, schedule, wer, mos, scale):
-    weighted = build_eawm_model(mode, schedule)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_changes_only_flow_loss_and_neutral_groups_use_selected_base(
+    mode, schedule, wer, mos, scale, use_reward_factor
+):
+    weighted = build_eawm_model(mode, schedule, use_reward_factor=use_reward_factor)
     baseline = build_eawm_model(mode, schedule, enabled=False)
     weighted.load_state_dict(baseline.state_dict(), strict=True)
     batch = training_batch()
@@ -116,12 +125,13 @@ def test_eawm_changes_only_flow_loss_and_tied_rewards_scale_by_the_reward(mode, 
 
     torch.testing.assert_close(actual["dur_loss"], unweighted["dur_loss"])
     torch.testing.assert_close(actual["align_loss"], unweighted["align_loss"])
-    torch.testing.assert_close(actual["diff_loss"], unweighted["diff_loss"] * scale)
+    torch.testing.assert_close(actual["diff_loss"], unweighted["diff_loss"] * (scale if use_reward_factor else 1.0))
 
 
 @pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
-def test_eawm_validation_is_unweighted_and_accepts_legacy_metadata(mode, schedule):
-    model = build_eawm_model(mode, schedule).eval()
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_validation_is_unweighted_and_accepts_legacy_metadata(mode, schedule, use_reward_factor):
+    model = build_eawm_model(mode, schedule, use_reward_factor=use_reward_factor).eval()
     batch = training_batch()
     torch.manual_seed(41)
     scored = model.get_losses(batch)
@@ -135,9 +145,21 @@ def test_eawm_validation_is_unweighted_and_accepts_legacy_metadata(mode, schedul
     assert model.quality_weighting.last_metrics == {}
 
 
-def test_eawm_cannot_be_combined_with_miro_conditioning():
+@pytest.mark.parametrize("mode,schedule", TRAINING_MODES)
+@pytest.mark.parametrize("missing", ["wer", "mos"])
+def test_disabling_reward_factor_still_requires_metadata_in_training(mode, schedule, missing):
+    model = build_eawm_model(mode, schedule, use_reward_factor=False)
+    batch = training_batch()
+    batch.pop(missing)
+
+    with pytest.raises(ValueError, match="requires WER and MOS"):
+        model.get_losses(batch)
+
+
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_cannot_be_combined_with_miro_conditioning(use_reward_factor):
     with pytest.raises(ValueError, match="mutually exclusive"):
-        build_eawm_model(reward_conditioning={"enabled": True, "num_bins": 4})
+        build_eawm_model(use_reward_factor=use_reward_factor, reward_conditioning={"enabled": True, "num_bins": 4})
 
 
 def test_eawm_training_logs_raw_weights_above_one(monkeypatch):
@@ -153,12 +175,17 @@ def test_eawm_training_logs_raw_weights_above_one(monkeypatch):
     assert torch.isfinite(logged["quality/weight_mean"])
 
 
-def test_hydra_defaults_select_eawm_disable_miro_and_preserve_method_in_hparams():
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_hydra_selects_eawm_and_preserves_default_or_overridden_reward_factor(use_reward_factor):
+    overrides = ["experiment=emilia-20k"]
+    if not use_reward_factor:
+        overrides.append("model.quality_weighting.use_reward_factor=false")
     with initialize_config_dir(version_base="1.3", config_dir=str(PROJECT_ROOT / "configs")):
-        config = compose(config_name="train", overrides=["experiment=emilia-20k"])
+        config = compose(config_name="train", overrides=overrides)
     assert config.model.quality_weighting.enabled
     assert config.model.quality_weighting.method == "eawm"
     assert config.model.quality_weighting.alpha == 1.0
+    assert config.model.quality_weighting.use_reward_factor is use_reward_factor
     assert not config.model.reward_conditioning.enabled
     # Instantiate the real composed configuration with a tiny architecture;
     # filelists and vocoder weights are not loaded by the model constructor.
@@ -174,16 +201,27 @@ def test_hydra_defaults_select_eawm_disable_miro_and_preserve_method_in_hparams(
     model = instantiate(config.model)
 
     assert model.quality_weighting.method == "eawm"
+    assert model.quality_weighting.use_reward_factor is use_reward_factor
     assert model.hparams.quality_weighting["method"] == "eawm"
+    assert model.hparams.quality_weighting["use_reward_factor"] is use_reward_factor
     assert model.reward_conditioning is None
 
 
-@pytest.mark.parametrize("historical", [False, True])
-def test_lightning_checkpoint_restores_eawm_or_historical_pawm_semantics(tmp_path, historical):
-    options = {"quality_weighting": {"enabled": True}} if historical else {}
-    model = build_eawm_model(**options)
+@pytest.mark.parametrize(
+    "quality_options,expected_method,expected_factor,expected_weight",
+    [
+        ({"enabled": True}, "pawm", True, 0.6),
+        ({"enabled": True, "method": "eawm"}, "eawm", True, 0.77),
+        ({"enabled": True, "method": "eawm", "use_reward_factor": True}, "eawm", True, 0.77),
+        ({"enabled": True, "method": "eawm", "use_reward_factor": False}, "eawm", False, 1.0),
+    ],
+)
+def test_lightning_checkpoint_restores_factor_selection_and_historical_semantics(
+    tmp_path, quality_options, expected_method, expected_factor, expected_weight
+):
+    model = build_eawm_model(quality_weighting=quality_options)
     parameters = dict(model.hparams)
-    if historical:
+    if "method" not in quality_options:
         # PAWM checkpoints saved before MIRO existed had neither a method key
         # nor a reward_conditioning constructor argument.
         assert "method" not in parameters["quality_weighting"]
@@ -202,11 +240,13 @@ def test_lightning_checkpoint_restores_eawm_or_historical_pawm_semantics(tmp_pat
 
     restored = MoMoVoice.load_from_checkpoint(checkpoint, map_location="cpu", weights_only=False)
 
-    expected_method = "pawm" if historical else "eawm"
     assert restored.quality_weighting.method == expected_method
+    assert restored.quality_weighting.use_reward_factor is expected_factor
+    if "use_reward_factor" in quality_options:
+        assert restored.hparams.quality_weighting["use_reward_factor"] is expected_factor
     assert restored.reward_conditioning is None
     weights = restored.quality_weighting(torch.tensor([0.2]), torch.tensor([4.0]))
-    torch.testing.assert_close(weights, torch.tensor([0.6 if historical else 0.77]))
+    torch.testing.assert_close(weights, torch.tensor([expected_weight]))
     assert not any("quality_weighting" in name for name in restored.state_dict())
 
 

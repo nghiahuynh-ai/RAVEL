@@ -42,12 +42,13 @@ reward_conditioning:
   positive_bins: null # Default [63, 63] when num_bins=64; higher always means better.
   negative_bins: null # Default [0, 0].
   guidance_scale: 1.0 # MIRO omega: (1 + omega) * v(high) - omega * v(low).
-# EAWM uses r * exp(alpha * A), with global-batch standardized advantages.
+# EAWM uses f(r) * exp(alpha * A), with global-batch standardized advantages.
 # The raw weights multiply only training FM loss; validation stays unweighted.
 # MIRO conditioning and quality loss weighting are mutually exclusive.
 quality_weighting:
   enabled: true
   method: eawm # eawm | pawm; PAWM remains the fallback for older checkpoints.
+  use_reward_factor: true # EAWM only: true gives f(r)=r; false gives f(r)=1.
   w_min: 0.2 # Used only by method=pawm; EAWM has no floor or sigmoid.
   alpha: 1.0
   wer_weight: 0.4

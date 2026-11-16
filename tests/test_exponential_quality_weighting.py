@@ -13,33 +13,45 @@ if str(PROJECT_ROOT) not in sys.path:
 from momovoice.models.components.quality_weighting import QualityWeighting  # noqa: E402
 
 
-def test_eawm_matches_raw_reward_times_population_standardized_exponential():
-    weighting = QualityWeighting(method="eawm", wer_weight=0.25, mos_weight=0.75, alpha=1.5, sync_distributed=False)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_matches_selected_base_times_population_standardized_exponential(use_reward_factor):
+    weighting = QualityWeighting(
+        method="eawm", wer_weight=0.25, mos_weight=0.75, alpha=1.5,
+        sync_distributed=False, use_reward_factor=use_reward_factor,
+    )
 
     # Independently calculated rewards [0, .5, .375, 1] have mean .46875
     # and population variance .1279296875. No batch normalization of w is applied.
     weights = weighting(torch.tensor([1.0, 0.5, 0.25, 0.0]), torch.tensor([1.0, 3.0, 2.0, 5.0]))
     expected = [
-        reward * math.exp(1.5 * (reward - 0.46875) / math.sqrt(0.1279296875 + 1e-12))
+        (reward if use_reward_factor else 1.0)
+        * math.exp(1.5 * (reward - 0.46875) / math.sqrt(0.1279296875 + 1e-12))
         for reward in (0.0, 0.5, 0.375, 1.0)
     ]
 
     torch.testing.assert_close(weights, torch.tensor(expected), atol=1e-6, rtol=2e-6)
     assert weights[-1] > 1.0
     assert weights.mean() > 1.0
-    assert weights[0] == 0.0
+    assert (weights[0] == 0.0) if use_reward_factor else (weights[0] > 0.0)
+    assert weighting.last_metrics["reward_mean"].item() == pytest.approx(0.46875)
+    assert weighting.last_metrics["reward_std"].item() == pytest.approx(math.sqrt(0.1279296875))
 
 
-def test_eawm_clips_individual_raw_rewards_before_the_fixed_mixture():
-    weights = QualityWeighting(method="eawm", wer_weight=0.8, mos_weight=0.2, sync_distributed=False)(
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_clips_individual_raw_rewards_before_the_fixed_mixture(use_reward_factor):
+    weights = QualityWeighting(
+        method="eawm", wer_weight=0.8, mos_weight=0.2, sync_distributed=False, use_reward_factor=use_reward_factor
+    )(
         torch.tensor([-2.0, 0.0, 1.0, 9.0]), torch.tensor([-3.0, 1.0, 5.0, 20.0])
     )
 
     # Clipped rewards are [.8, .8, .2, .2], with advantages approximately +/-1.
-    expected = torch.tensor([0.8 * math.e, 0.8 * math.e, 0.2 / math.e, 0.2 / math.e])
+    high_base, low_base = (0.8, 0.2) if use_reward_factor else (1.0, 1.0)
+    expected = torch.tensor([high_base * math.e, high_base * math.e, low_base / math.e, low_base / math.e])
     torch.testing.assert_close(weights, expected, atol=1e-6, rtol=2e-6)
 
 
+@pytest.mark.parametrize("use_reward_factor", [True, False])
 @pytest.mark.parametrize(
     "wer,mos,expected",
     [
@@ -49,19 +61,25 @@ def test_eawm_clips_individual_raw_rewards_before_the_fixed_mixture():
         ([0.0, 0.0], [5.0, 5.0], [1.0, 1.0]),
     ],
 )
-def test_eawm_singletons_and_tied_rewards_keep_their_raw_reward(wer, mos, expected):
-    weights = QualityWeighting(method="eawm", sync_distributed=False)(torch.tensor(wer), torch.tensor(mos))
+def test_eawm_singletons_and_tied_rewards_keep_their_selected_base(wer, mos, expected, use_reward_factor):
+    weights = QualityWeighting(method="eawm", sync_distributed=False, use_reward_factor=use_reward_factor)(
+        torch.tensor(wer), torch.tensor(mos)
+    )
 
-    torch.testing.assert_close(weights, torch.tensor(expected), atol=1e-7, rtol=1e-6)
+    expected = torch.tensor(expected) if use_reward_factor else torch.ones(len(expected))
+    torch.testing.assert_close(weights, expected, atol=1e-7, rtol=1e-6)
     assert torch.isfinite(weights).all()
 
 
-def test_eawm_tied_combined_rewards_do_not_require_tied_individual_scores():
-    weights = QualityWeighting(method="eawm", wer_weight=0.5, mos_weight=0.5, sync_distributed=False)(
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_tied_combined_rewards_do_not_require_tied_individual_scores(use_reward_factor):
+    weights = QualityWeighting(
+        method="eawm", wer_weight=0.5, mos_weight=0.5, sync_distributed=False, use_reward_factor=use_reward_factor
+    )(
         torch.tensor([0.0, 0.5, 1.0]), torch.tensor([1.0, 3.0, 5.0])
     )
 
-    torch.testing.assert_close(weights, torch.full((3,), 0.5))
+    torch.testing.assert_close(weights, torch.full((3,), 0.5 if use_reward_factor else 1.0))
 
 
 def test_eawm_has_no_sigmoid_floor_and_ignores_the_legacy_w_min():
@@ -73,11 +91,17 @@ def test_eawm_has_no_sigmoid_floor_and_ignores_the_legacy_w_min():
     torch.testing.assert_close(high_floor, low_floor)
 
 
-def test_larger_alpha_increases_all_positive_reward_pair_ratios_and_tilted_mean():
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_larger_alpha_increases_all_positive_reward_pair_ratios_and_tilted_mean(use_reward_factor):
     rewards = torch.tensor([0.1, 0.4, 0.7, 1.0])
     wer, mos = 1 - rewards, 1 + 4 * rewards
     weights = torch.stack(
-        [QualityWeighting(method="eawm", alpha=alpha, sync_distributed=False)(wer, mos) for alpha in (0.1, 0.8, 2.0)]
+        [
+            QualityWeighting(
+                method="eawm", alpha=alpha, sync_distributed=False, use_reward_factor=use_reward_factor
+            )(wer, mos)
+            for alpha in (0.1, 0.8, 2.0)
+        ]
     )
     ratios = torch.stack([weights[:, j] / weights[:, i] for i in range(4) for j in range(i + 1, 4)], dim=1)
     tilted_mean = (weights * rewards).sum(dim=1) / weights.sum(dim=1)
@@ -86,8 +110,11 @@ def test_larger_alpha_increases_all_positive_reward_pair_ratios_and_tilted_mean(
     assert (tilted_mean[1:] > tilted_mean[:-1]).all()
 
 
-def test_eawm_detaches_metadata_and_metrics_and_adds_no_checkpoint_state():
-    weighting = QualityWeighting(method="eawm", sync_distributed=False).to(dtype=torch.float64)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_detaches_metadata_and_metrics_and_adds_no_checkpoint_state(use_reward_factor):
+    weighting = QualityWeighting(
+        method="eawm", sync_distributed=False, use_reward_factor=use_reward_factor
+    ).to(dtype=torch.float64)
     wer = torch.tensor([0.1, 0.4, 0.7], requires_grad=True)
     mos = torch.tensor([1.5, 4.2, 3.5], requires_grad=True)
 
@@ -102,8 +129,9 @@ def test_eawm_detaches_metadata_and_metrics_and_adds_no_checkpoint_state():
     assert all(value.dtype == torch.float32 and not value.requires_grad for value in weighting.last_metrics.values())
 
 
-def test_eawm_low_precision_inputs_use_float32_statistics():
-    weighting = QualityWeighting(method="eawm", sync_distributed=False)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_low_precision_inputs_use_float32_statistics(use_reward_factor):
+    weighting = QualityWeighting(method="eawm", sync_distributed=False, use_reward_factor=use_reward_factor)
     wer = torch.tensor([0.1, 0.4, 0.7, 0.2], dtype=torch.float16)
     mos = torch.tensor([1.5, 4.2, 3.5, 4.7], dtype=torch.float16)
 
@@ -113,10 +141,14 @@ def test_eawm_low_precision_inputs_use_float32_statistics():
     torch.testing.assert_close(weights, weighting(wer.float(), mos.float()))
 
 
-def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypatch):
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypatch, use_reward_factor):
     all_wer = torch.tensor([0.1, 0.4, 0.7, 0.2, 0.8])
     all_mos = torch.tensor([1.5, 4.2, 3.5, 4.7, 2.5])
-    options = {"method": "eawm", "wer_weight": 0.35, "mos_weight": 0.65, "alpha": 0.7}
+    options = {
+        "method": "eawm", "wer_weight": 0.35, "mos_weight": 0.65, "alpha": 0.7,
+        "use_reward_factor": use_reward_factor,
+    }
     reference = QualityWeighting(**options, sync_distributed=False)
     expected = reference(all_wer, all_mos)
     sizes = [2, 3]
@@ -199,12 +231,50 @@ def test_eawm_keeps_representable_huge_weights_and_their_mean_finite():
     torch.testing.assert_close(weighting.last_metrics["weight_mean"], torch.tensor(expected / 2), rtol=1e-5, atol=0.0)
 
 
-def test_eawm_neutral_advantages_remain_finite_for_a_huge_finite_alpha():
-    weighting = QualityWeighting(method="eawm", alpha=1e300, sync_distributed=False)
+@pytest.mark.parametrize("use_reward_factor", [True, False])
+def test_eawm_neutral_advantages_remain_finite_for_a_huge_finite_alpha(use_reward_factor):
+    weighting = QualityWeighting(
+        method="eawm", alpha=1e300, sync_distributed=False, use_reward_factor=use_reward_factor
+    )
 
     weights = weighting(torch.tensor([0.2, 0.2]), torch.tensor([4.0, 4.0]))
 
-    torch.testing.assert_close(weights, torch.tensor([0.77, 0.77]))
+    torch.testing.assert_close(weights, torch.full((2,), 0.77 if use_reward_factor else 1.0))
+
+
+def test_default_reward_factor_matches_explicit_true_bit_for_bit():
+    wer, mos = torch.tensor([1.0, 0.2, 0.0]), torch.tensor([1.0, 4.0, 5.0])
+    default = QualityWeighting(method="eawm", sync_distributed=False)
+    explicit = QualityWeighting(method="eawm", sync_distributed=False, use_reward_factor=True)
+
+    assert default.use_reward_factor is True
+    assert torch.equal(default(wer, mos), explicit(wer, mos))
+
+
+def test_disabling_reward_factor_preserves_score_dependent_advantages():
+    weighting = QualityWeighting(method="eawm", sync_distributed=False, use_reward_factor=False)
+
+    distinct = weighting(torch.tensor([1.0, 0.0]), torch.tensor([1.0, 5.0]))
+    torch.testing.assert_close(distinct, torch.tensor([1 / math.e, math.e]))
+    assert weighting.last_metrics["reward_mean"].item() == pytest.approx(0.5)
+    assert weighting.last_metrics["reward_std"].item() == pytest.approx(0.5)
+    tied = weighting(torch.tensor([1.0, 1.0]), torch.tensor([1.0, 1.0]))
+    assert torch.equal(tied, torch.ones(2))
+
+
+def test_pawm_is_bit_identical_with_either_valid_reward_factor_flag():
+    wer, mos = torch.tensor([1.0, 0.5, 0.25, 0.0]), torch.tensor([1.0, 3.0, 2.0, 5.0])
+    options = {"method": "pawm", "wer_weight": 0.25, "mos_weight": 0.75, "alpha": 1.5, "sync_distributed": False}
+    expected = QualityWeighting(**options)(wer, mos)
+
+    assert torch.equal(expected, QualityWeighting(**options, use_reward_factor=True)(wer, mos))
+    assert torch.equal(expected, QualityWeighting(**options, use_reward_factor=False)(wer, mos))
+
+
+@pytest.mark.parametrize("use_reward_factor", [0, "false", None])
+def test_reward_factor_flag_requires_a_boolean(use_reward_factor):
+    with pytest.raises(ValueError, match="use_reward_factor"):
+        QualityWeighting(method="eawm", use_reward_factor=use_reward_factor)
 
 
 @pytest.mark.parametrize("method", ["unknown", "EAWM", "", None])

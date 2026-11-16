@@ -17,10 +17,13 @@ class QualityWeighting(nn.Module):
         eps=1e-6,
         sync_distributed=True,
         method="pawm",
+        use_reward_factor=True,
     ):
         super().__init__()
         if method not in ("pawm", "eawm"):
             raise ValueError("quality_weighting.method must be 'pawm' or 'eawm'.")
+        if not isinstance(use_reward_factor, bool):
+            raise ValueError("quality_weighting.use_reward_factor must be a boolean.")
         if not 0.0 < w_min < 1.0:
             raise ValueError("quality_weighting.w_min must be in (0, 1).")
         if not math.isfinite(alpha) or alpha <= 0.0:
@@ -39,6 +42,7 @@ class QualityWeighting(nn.Module):
         self.sync_distributed = sync_distributed
         # Old checkpoint hyperparameters omit method; retain their PAWM behavior.
         self.method = method
+        self.use_reward_factor = use_reward_factor
         # Follow model device moves without adding any optimizer or checkpoint state.
         self.register_buffer("_device", torch.empty(0), persistent=False)
         self.last_metrics = {}
@@ -81,14 +85,16 @@ class QualityWeighting(nn.Module):
         if self.method == "pawm":
             weights = self.w_min + (1.0 - self.w_min) * (self.alpha * advantages).sigmoid()
         else:
-            # EAWM: f(r) = r, with the raw scale preserved. Log-space evaluation
-            # avoids an overflowing exp(alpha * A) when the final product is
-            # representable. Zero rewards stay exactly zero, with no weight floor.
-            log_weights = torch.where(rewards > 0.0, rewards.log() + self.alpha * advantages, -torch.inf)
+            # EAWM: f(r) = r or 1, with the raw scale preserved. Rewards still
+            # determine advantages when their direct factor is disabled.
+            # Log-space evaluation avoids intermediate overflow when the final
+            # product is representable. There is no weight floor or normalization.
+            base_weights = rewards if self.use_reward_factor else torch.ones_like(rewards)
+            log_weights = torch.where(base_weights > 0.0, base_weights.log() + self.alpha * advantages, -torch.inf)
             weights = log_weights.exp()
             # Preserve the exact baseline for neutral advantages, including
             # singletons and tied groups, without a log/exp rounding round trip.
-            weights = torch.where(advantages == 0.0, rewards, weights)
+            weights = torch.where(advantages == 0.0, base_weights, weights)
             if not torch.isfinite(weights).all():
                 raise FloatingPointError(
                     "EAWM produced non-finite weights in float32. Reduce quality_weighting.alpha. "

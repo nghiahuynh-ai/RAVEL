@@ -1,7 +1,8 @@
 # Exponential advantage weighting (EAWM)
 
 EAWM weights supervised flow matching on heterogeneous training data using
-`f(r) = r` and an exponential advantage multiplier:
+an exponential advantage multiplier. By default `f(r) = r`; the reward factor
+can also be disabled to use `f(r) = 1`:
 
 \[
 r_i=0.4\operatorname{clip}(1-\mathrm{WER}_i,0,1)
@@ -12,7 +13,7 @@ r_i=0.4\operatorname{clip}(1-\mathrm{WER}_i,0,1)
 \mu_B=\frac1B\sum_i r_i,\qquad
 \sigma_B^2=\frac1B\sum_i(r_i-\mu_B)^2,\qquad
 A_i=\frac{r_i-\mu_B}{\sqrt{\sigma_B^2+\varepsilon^2}},\qquad
-\boxed{w_i=r_i\exp(\alpha A_i)},\quad\alpha>0.
+\boxed{w_i=f(r_i)\exp(\alpha A_i)},\quad\alpha>0.
 \]
 
 This implements the plain EAWM formula selected from the
@@ -30,6 +31,7 @@ reward_conditioning:
 quality_weighting:
   enabled: true
   method: eawm
+  use_reward_factor: true
   alpha: 1.0
   wer_weight: 0.4
   mos_weight: 0.6
@@ -55,6 +57,12 @@ python momovoice/train.py experiment=emilia-20k \
   model.quality_weighting.method=eawm
 ```
 
+To disable the direct reward factor, add
+`model.quality_weighting.use_reward_factor=false`. This sets `f(r) = 1`, giving
+`w = exp(alpha * A)`. WER and MOS are still required to compute the rewards and
+advantages; this switch does not replace the scores used for normalization.
+It affects EAWM only; PAWM ignores the switch.
+
 With `sync_distributed=true`, the advantage group combines the current
 minibatches from all training ranks, including unequal local batch sizes. Set
 it to `false` to use each rank's local minibatch. Gradient accumulation does
@@ -76,11 +84,13 @@ longer utterances retain their existing frame-count contribution. Duration and
 alignment keep their configured coefficients. Validation uses the unweighted
 objective and accepts legacy four-column metadata.
 
-- There is no EAWM floor or sigmoid. Negative advantages reduce a sample's
-  vanilla reward weight; positive advantages increase it. Weights can exceed
-  one.
-- A zero combined reward has zero weight. In a singleton or tied-reward group,
-  `A = 0`, so EAWM recovers the vanilla weights `w = r`.
+- There is no EAWM floor or sigmoid. Negative advantages reduce the selected
+  base weight `f(r)`; positive advantages increase it. Weights can exceed one.
+- With `use_reward_factor=true`, zero rewards have zero weight, and singleton
+  or tied-reward groups recover `w = r` because `A = 0`.
+- With `use_reward_factor=false`, zero rewards can still receive positive
+  weights. Every singleton or tied-reward group has `w = 1`, including a group
+  where all rewards are zero.
 - Weights are not clipped or divided by their sum or mean. The implementation
   does not subtract a maximum exponent to rescale each batch's loss.
 - A non-finite EAWM weight raises a numerical error instead of silently changing
@@ -108,7 +118,8 @@ validation metadata must both contain scores. See [MIRO](miro.md).
 EAWM and MIRO are mutually exclusive. EAWM adds no learnable parameters or
 model-state keys. New checkpoints retain the selected method in model
 hyperparameters; loading older quality-weighting configurations without a
-`method` field keeps PAWM behavior.
+`method` field keeps PAWM behavior. Older EAWM configurations without
+`use_reward_factor` retain the original `f(r) = r` behavior.
 
 EAWM inference uses the normal generator and the existing text, speaker, and
 style inputs. It requires no reward scores, quality tokens, or MIRO reward-bin
