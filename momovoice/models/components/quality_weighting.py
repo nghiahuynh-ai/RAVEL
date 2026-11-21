@@ -1,4 +1,4 @@
-"""PAWM and exponential advantage weights for supervised flow matching."""
+"""PAWM and EAWM weights, including separate reward weights for RW-Route."""
 
 import math
 
@@ -12,8 +12,8 @@ class QualityWeighting(nn.Module):
         self,
         w_min=0.2,
         beta=None,
-        wer_weight=0.4,
-        mos_weight=0.6,
+        wer_weight=None,
+        mos_weight=None,
         eps=1e-6,
         sync_distributed=True,
         method="pawm",
@@ -21,6 +21,7 @@ class QualityWeighting(nn.Module):
         exponential_input="advantage",
         *,
         alpha=None,
+        separate_rewards=False,
     ):
         super().__init__()
         # Keep old checkpoint/config keywords and positional calls compatible.
@@ -35,16 +36,28 @@ class QualityWeighting(nn.Module):
             raise ValueError("quality_weighting.method must be 'pawm' or 'eawm'.")
         if not isinstance(use_reward_factor, bool):
             raise ValueError("quality_weighting.use_reward_factor must be a boolean.")
+        if not isinstance(sync_distributed, bool):
+            raise ValueError("quality_weighting.sync_distributed must be a boolean.")
         if exponential_input not in ("advantage", "reward"):
             raise ValueError("quality_weighting.exponential_input must be 'advantage' or 'reward'.")
+        if not isinstance(separate_rewards, bool):
+            raise ValueError("separate_rewards must be a boolean.")
+        if separate_rewards and method != "eawm":
+            raise ValueError("RW-Route requires quality_weighting.method=eawm.")
+        # RW-Route uses independent loss coefficients. Retain the normalized
+        # reward-mixture defaults for single-head configurations/checkpoints.
+        if wer_weight is None:
+            wer_weight = 1.0 if separate_rewards else 0.4
+        if mos_weight is None:
+            mos_weight = 1.0 if separate_rewards else 0.6
         if not 0.0 < w_min < 1.0:
             raise ValueError("quality_weighting.w_min must be in (0, 1).")
         if not math.isfinite(beta) or beta <= 0.0:
             raise ValueError("quality_weighting.beta must be finite and positive.")
         if not all(math.isfinite(value) and value >= 0.0 for value in (wer_weight, mos_weight)):
             raise ValueError("quality_weighting.wer_weight and mos_weight must be finite and non-negative.")
-        if not math.isclose(wer_weight + mos_weight, 1.0, rel_tol=1e-6, abs_tol=1e-6):
-            raise ValueError("quality_weighting.wer_weight and mos_weight must sum to 1.")
+        if not separate_rewards and not math.isclose(wer_weight + mos_weight, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("Single-head quality_weighting.wer_weight and mos_weight must sum to 1.")
         if not math.isfinite(eps) or eps <= 0.0:
             raise ValueError("quality_weighting.eps must be finite and positive.")
         self.w_min = w_min
@@ -57,6 +70,7 @@ class QualityWeighting(nn.Module):
         self.method = method
         self.use_reward_factor = use_reward_factor
         self.exponential_input = exponential_input
+        self.separate_rewards = separate_rewards
         # Follow model device moves without adding any optimizer or checkpoint state.
         self.register_buffer("_device", torch.empty(0), persistent=False)
         self.last_metrics = {}
@@ -88,13 +102,15 @@ class QualityWeighting(nn.Module):
             raise ValueError("WER and MOS must contain only finite scores.")
         scores = torch.stack(((1.0 - wer).clamp(0.0, 1.0), ((mos - 1.0) / 4.0).clamp(0.0, 1.0)), dim=-1)
         scores, offset = self._gather_scores(scores)
-        rewards = self.wer_weight * scores[:, 0] + self.mos_weight * scores[:, 1]
+        # RW-Route keeps [intelligibility, quality] separate. Its fixed WER/MOS
+        # coefficients weight the two losses, never the rewards or advantages.
+        rewards = scores if self.separate_rewards else self.wer_weight * scores[:, 0] + self.mos_weight * scores[:, 1]
         # Subtract a common value first so a tied FP32 batch centers to exactly
         # zero instead of amplifying rounding error through the small epsilon.
         shifted = rewards - rewards[0]
-        centered = shifted - shifted.mean()
+        centered = shifted - shifted.mean(dim=0)
         # Squaring before sqrt avoids undefined sqrt gradients for tied rewards.
-        variance = centered.square().mean()
+        variance = centered.square().mean(dim=0)
         advantages = centered / (variance + self.eps**2).sqrt()
         if self.method == "pawm":
             weights = self.w_min + (1.0 - self.w_min) * (self.beta * advantages).sigmoid()
@@ -116,6 +132,19 @@ class QualityWeighting(nn.Module):
                     "Weights are not clipped or normalized because that changes the requested objective."
                 )
         local_weights = weights[offset : offset + wer.shape[0]]
+        self.last_metrics = {
+            "wer_weight": rewards.new_tensor(self.wer_weight),
+            "mos_weight": rewards.new_tensor(self.mos_weight),
+        }
+        if self.separate_rewards:
+            for index, name in enumerate(("intelligibility", "quality")):
+                metrics = self._weight_metrics(rewards[:, index], weights[:, index], variance[index])
+                self.last_metrics.update({f"{name}/{key}": value for key, value in metrics.items()})
+        else:
+            self.last_metrics.update(self._weight_metrics(rewards, weights, variance))
+        return local_weights
+
+    def _weight_metrics(self, rewards, weights, variance):
         # Rescale only this diagnostic to avoid an overflowing FP32 sum. The
         # floor also handles all-zero/subnormal weights; loss weights stay raw.
         if self.method == "pawm":
@@ -123,13 +152,10 @@ class QualityWeighting(nn.Module):
         else:
             mean_scale = weights.max().clamp_min(torch.finfo(weights.dtype).tiny)
             weight_mean = (weights / mean_scale).mean() * mean_scale
-        self.last_metrics = {
-            "wer_weight": rewards.new_tensor(self.wer_weight),
-            "mos_weight": rewards.new_tensor(self.mos_weight),
+        return {
             "reward_mean": rewards.mean().detach(),
             "reward_std": variance.detach().sqrt(),
             "weight_mean": weight_mean.detach(),
             "weight_min": weights.min().detach(),
             "weight_max": weights.max().detach(),
         }
-        return local_weights

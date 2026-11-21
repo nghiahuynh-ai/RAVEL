@@ -843,10 +843,18 @@ class Generator(nn.Module):
         style_emb_dim=0,
         local_time_conditioning=False,
         reward_num_bins=0,
+        rw_route=False,
+        rw_route_kappa=4.0,
     ):
         super().__init__()
         if not isinstance(reward_num_bins, int) or isinstance(reward_num_bins, bool) or reward_num_bins < 0:
             raise ValueError("reward_num_bins must be a non-negative integer.")
+        if not isinstance(rw_route, bool):
+            raise ValueError("rw_route must be a boolean.")
+        if rw_route and reward_num_bins:
+            raise ValueError("RW-Route and MIRO reward conditioning are mutually exclusive.")
+        if not math.isfinite(rw_route_kappa) or rw_route_kappa < 0:
+            raise ValueError("rw_route.kappa must be finite and non-negative.")
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.model_dim = model_dim
@@ -855,6 +863,8 @@ class Generator(nn.Module):
         self.style_emb_dim = style_emb_dim
         self.local_time_conditioning = local_time_conditioning
         self.reward_num_bins = reward_num_bins
+        self.rw_route = rw_route
+        self.rw_route_kappa = rw_route_kappa
 
         self.time_embed = TimestepEmbedding(self.model_dim)
         self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
@@ -885,6 +895,9 @@ class Generator(nn.Module):
 
         self.norm_out = AdaLayerNorm_Final(self.model_dim)
         self.proj_out = nn.Conv1d(self.model_dim, out_channels, kernel_size=1)
+        # Keep the original projection name for legacy checkpoints; in RW-Route
+        # it is the intelligibility head. Only the quality projection is new.
+        self.proj_out_quality = nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if rw_route else None
 
         self.initialize_weights()
 
@@ -914,6 +927,21 @@ class Generator(nn.Module):
         nn.init.constant_(self.norm_out.linear.bias, 0)
         nn.init.constant_(self.proj_out.weight, 0)
         nn.init.constant_(self.proj_out.bias, 0)
+        if self.proj_out_quality is not None:
+            nn.init.constant_(self.proj_out_quality.weight, 0)
+            nn.init.constant_(self.proj_out_quality.bias, 0)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # A single-head warm start must initialize BOTH independent readouts.
+        # Preserve distinct heads when resuming RW-Route; partial quality-head
+        # state is left to the usual strict-loading checks.
+        quality_keys = [prefix + "proj_out_quality." + name for name in ("weight", "bias")]
+        original_keys = [prefix + "proj_out." + name for name in ("weight", "bias")]
+        if self.rw_route and not any(key in state_dict for key in quality_keys):
+            if all(key in state_dict for key in original_keys):
+                for source, destination in zip(original_keys, quality_keys):
+                    state_dict[destination] = state_dict[source].clone()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(
         self,
@@ -926,8 +954,11 @@ class Generator(nn.Module):
         causal=False,
         window_size=None,
         reward_bins=None,
+        return_heads=False,
     ):
         batch, _, seq_len = x.shape
+        if return_heads and not self.rw_route:
+            raise ValueError("return_heads requires an RW-Route generator.")
         if window_size is not None and window_size <= 0:
             raise ValueError("window_size must be positive.")
         if self.reward_num_bins:
@@ -1059,12 +1090,23 @@ class Generator(nn.Module):
         if self.reward_num_bins:
             x = x[:, 2:]
         x = x.transpose(1, 2)
-        x = self.proj_out(x)
-
+        intelligibility = self.proj_out(x)
         if mask is not None:
-            x = x * mask
+            intelligibility = intelligibility * mask
+        if not self.rw_route:
+            return intelligibility
 
-        return x
+        quality = self.proj_out_quality(x)
+        if mask is not None:
+            quality = quality * mask
+        if return_heads:
+            return intelligibility, quality
+
+        # Use raw flow time, not the speaker/style-modulated embedding or the
+        # solver step index. Streaming uses one flow time per acoustic frame.
+        gate = torch.sigmoid(self.rw_route_kappa * (1.0 - 2.0 * t.float())).to(intelligibility.dtype)
+        gate = gate.unsqueeze(1) if self.local_time_conditioning else gate[:, None, None]
+        return gate * intelligibility + (1.0 - gate) * quality
 
     def _forward_reward_windows(self, x, mask, t, spk_vectors, style_vectors, cond, causal, window_size, reward_bins):
         """Give each independent training window its own reward-token prefix.

@@ -113,6 +113,12 @@ class BaseLightningClass(LightningModule, ABC):
                 {f"miro/{name}": value for name, value in self.reward_metrics.items()},
                 on_step=True, on_epoch=True, sync_dist=True, batch_size=batch["x"].shape[0],
             )
+        route_metrics = getattr(getattr(self, "generator", None), "last_route_metrics", {})
+        if route_metrics:
+            self.log_dict(
+                {f"rw_route/{name}": value for name, value in route_metrics.items()},
+                on_step=True, on_epoch=True, sync_dist=True, batch_size=batch["x"].shape[0],
+            )
         self.log(
             "step",
             float(self.global_step),

@@ -64,6 +64,7 @@ class MoMoVoice(BaseLightningClass):
         hop_length=256,
         quality_weighting=None,
         reward_conditioning=None,
+        rw_route=None,
     ):
         super().__init__()
 
@@ -97,6 +98,24 @@ class MoMoVoice(BaseLightningClass):
         self.quality_weighting = None
         self.reward_conditioning = None
         self.reward_metrics = {}
+        for name, options in (
+            ("rw_route", rw_route),
+            ("quality_weighting", quality_weighting),
+            ("reward_conditioning", reward_conditioning),
+        ):
+            if options is not None and not isinstance(options.get("enabled", False), bool):
+                raise ValueError(f"{name}.enabled must be a boolean.")
+        route_options = {} if rw_route is None else dict(rw_route)
+        unknown_route_options = set(route_options) - {"enabled", "kappa"}
+        if unknown_route_options:
+            raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
+        self.rw_route_enabled = route_options.get("enabled", False)
+        if self.rw_route_enabled and (
+            quality_weighting is None
+            or not quality_weighting.get("enabled", False)
+            or quality_weighting.get("method", "pawm") != "eawm"
+        ):
+            raise ValueError("RW-Route requires quality_weighting.enabled=true and method=eawm.")
         if reward_conditioning is not None and reward_conditioning.get("enabled", False):
             if quality_weighting is not None and quality_weighting.get("enabled", False):
                 raise ValueError("MIRO reward conditioning and quality loss weighting are mutually exclusive.")
@@ -120,7 +139,8 @@ class MoMoVoice(BaseLightningClass):
             )[0].tolist()
         if quality_weighting is not None and quality_weighting.get("enabled", False):
             self.quality_weighting = QualityWeighting(
-                **{name: value for name, value in quality_weighting.items() if name != "enabled"}
+                **{name: value for name, value in quality_weighting.items() if name != "enabled"},
+                separate_rewards=self.rw_route_enabled,
             )
 
         if vocoder != "vocos":
@@ -209,6 +229,12 @@ class MoMoVoice(BaseLightningClass):
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
             reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
+            rw_route=self.rw_route_enabled,
+            rw_route_kappa=route_options.get("kappa", 4.0),
+            rw_route_loss_weights=(
+                (self.quality_weighting.wer_weight, self.quality_weighting.mos_weight)
+                if self.rw_route_enabled else (1.0, 1.0)
+            ),
         )
 
     def _ensure_reward_calibration(self):
@@ -861,7 +887,7 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, max_text_length)
             wer, mos (torch.Tensor, optional): raw metadata quality scores.
                 Each has shape (batch_size,); required in MIRO training and
-                validation, or during legacy quality-weighted training.
+                validation, or during RW-Route/single-head quality-weighted training.
 
         Classifier-free guidance, when ``spk_drop_prob``/``style_drop_prob``/
         ``joint_drop_prob`` turn it on, replaces a condition with its learned null

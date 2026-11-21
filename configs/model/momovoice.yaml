@@ -42,20 +42,30 @@ reward_conditioning:
   positive_bins: null # Default [63, 63] when num_bins=64; higher always means better.
   negative_bins: null # Default [0, 0].
   guidance_scale: 1.0 # MIRO omega: (1 + omega) * v(high) - omega * v(low).
+# Shared reward-weight calculator, used by RW-Route and single-head baselines.
+# With RW-Route enabled this computes separate WER/MOS weights for the two
+# head losses; it does not add a second loss or a mixed-reward weight.
 # EAWM uses f(r) * exp(beta * x), with x chosen as advantage A or reward r.
 # The raw weights multiply only training FM loss; validation stays unweighted.
 # MIRO conditioning and quality loss weighting are mutually exclusive.
 quality_weighting:
-  enabled: true
+  enabled: true # Required by RW-Route; computes w_I and w_Q during training only.
   method: eawm # eawm | pawm; PAWM remains the fallback for older checkpoints.
   use_reward_factor: true # EAWM only: true gives f(r)=r; false gives f(r)=1.
-  exponential_input: advantage # EAWM only: advantage | reward (normalized mixed r).
+  exponential_input: advantage # EAWM only: advantage | reward (per reward with RW-Route).
   w_min: 0.2 # Used only by method=pawm; EAWM has no floor or sigmoid.
   beta: 1.0
-  wer_weight: 0.4
-  mos_weight: 0.6
+  wer_weight: 1.0 # RW-Route intelligibility loss coefficient; no sum-to-one constraint.
+  mos_weight: 1.0 # RW-Route quality loss coefficient; single-head reward mixes must sum to one.
   eps: 1.0e-6
   sync_distributed: true
+# RW-Route shares the DiT and final AdaLN, with independent linear WER/MOS heads.
+# Requires enabled EAWM above; wer_weight/mos_weight become the head-loss lambdas.
+# Each reward has its own advantage and raw EAWM weight. Validation uses the
+# unweighted blended velocity; inference needs no scores or gate training.
+rw_route:
+  enabled: true # Branch default; disable explicitly for single-head EAWM/PAWM or MIRO.
+  kappa: 4.0 # Fixed g(t)=sigmoid(kappa*(1-2*t)); 0 gives constant 50/50 mixing.
 # Bootstrap the new acoustic prior before MAS is allowed to label it. This
 # matters when warm-starting a checkpoint whose MAS paths had already collapsed.
 alignment_bootstrap_steps: 10000

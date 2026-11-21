@@ -216,6 +216,11 @@ def test_distributed_synchronization_can_be_disabled(monkeypatch):
         ("mos_weight", -0.1),
         ("eps", 0.0),
         ("eps", -1e-6),
+        ("sync_distributed", "false"),
+        ("sync_distributed", "true"),
+        ("sync_distributed", 0),
+        ("sync_distributed", 1),
+        ("sync_distributed", None),
     ]
     + [
         (parameter, value)

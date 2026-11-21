@@ -209,7 +209,12 @@ def test_eawm_training_logs_raw_weights_above_one(monkeypatch):
     [(True, "advantage", 1.0), (False, "advantage", 3.0), (False, "reward", 1.0)],
 )
 def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_reward_factor, exponential_input, beta):
-    overrides = ["experiment=emilia-20k"]
+    overrides = [
+        "experiment=emilia-20k",
+        "model.rw_route.enabled=false",
+        "model.quality_weighting.wer_weight=0.4",
+        "model.quality_weighting.mos_weight=0.6",
+    ]
     if not use_reward_factor:
         overrides.append("model.quality_weighting.use_reward_factor=false")
     if exponential_input != "advantage":
@@ -247,6 +252,8 @@ def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_rew
     assert model.hparams.quality_weighting["use_reward_factor"] is use_reward_factor
     assert model.hparams.quality_weighting["exponential_input"] == exponential_input
     assert model.reward_conditioning is None
+    assert not model.rw_route_enabled
+    assert model.generator.estimator.proj_out_quality is None
 
 
 @pytest.mark.parametrize(

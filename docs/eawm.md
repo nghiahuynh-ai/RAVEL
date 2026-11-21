@@ -1,5 +1,10 @@
 # Exponential advantage weighting (EAWM)
 
+This page describes the single-head EAWM baseline. The branch defaults to
+[RW-Route](rw_route.md), which applies EAWM separately to two reward-specific
+heads. Set `model.rw_route.enabled=false` and restore the normalized reward
+mixture (`wer_weight=0.4`, `mos_weight=0.6`) to use the baseline below.
+
 EAWM weights supervised flow matching on heterogeneous training data using
 an exponential multiplier. By default it uses advantages and `f(r) = r`.
 The exponent can instead use the reward directly, and the reward factor can
@@ -25,9 +30,11 @@ different proposal and is not used here.
 
 ## Configuration and launch
 
-Defaults in `configs/model/momovoice.yaml` are:
+Use the existing EAWM settings with RW-Route explicitly disabled:
 
 ```yaml
+rw_route:
+  enabled: false
 reward_conditioning:
   enabled: false
 quality_weighting:
@@ -55,9 +62,12 @@ finite scores for every training row:
 python momovoice/train.py experiment=emilia-20k \
   data.train_filelist_path=/path/train_scored.txt \
   data.valid_filelist_path=/path/valid.txt \
+  model.rw_route.enabled=false \
   model.reward_conditioning.enabled=false \
   model.quality_weighting.enabled=true \
-  model.quality_weighting.method=eawm
+  model.quality_weighting.method=eawm \
+  model.quality_weighting.wer_weight=0.4 \
+  model.quality_weighting.mos_weight=0.6
 ```
 
 To disable the direct reward factor, add
@@ -125,6 +135,7 @@ guarantee.
 
 ## Other strategies and checkpoints
 
+The strategies below also require `model.rw_route.enabled=false`.
 To select PAWM, add `model.quality_weighting.method=pawm`; its positive sigmoid
 floor still uses `w_min`. For an unweighted baseline, set both
 `model.quality_weighting.enabled=false` and

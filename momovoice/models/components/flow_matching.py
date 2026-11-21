@@ -38,12 +38,23 @@ class BASECFM(torch.nn.Module, ABC):
         speaker_dropout=False,
         style_dropout=False,
         reward_num_bins=0,
+        rw_route=False,
+        rw_route_loss_weights=(1.0, 1.0),
     ):
         super().__init__()
         self.n_feats = n_feats
         self.spk_emb_dim = spk_emb_dim
         self.style_emb_dim = style_emb_dim
         self.reward_num_bins = reward_num_bins
+        if not isinstance(rw_route, bool):
+            raise ValueError("rw_route must be a boolean.")
+        if len(rw_route_loss_weights) != 2 or not all(
+            math.isfinite(value) and value >= 0 for value in rw_route_loss_weights
+        ):
+            raise ValueError("RW-Route loss weights must be two finite non-negative values.")
+        self.rw_route = rw_route
+        self.rw_route_loss_weights = tuple(rw_route_loss_weights)
+        self.last_route_metrics = {}
         self.solver = cfm_params.solver
         self.configure_sampling(
             scheduler=getattr(cfm_params, "sampling_scheduler", "uniform"),
@@ -166,6 +177,16 @@ class BASECFM(torch.nn.Module, ABC):
         }
 
     def _training_reward_kwargs(self, reward_bins, sample_weights, x):
+        if self.rw_route:
+            if reward_bins is not None:
+                raise ValueError("RW-Route and MIRO reward conditioning are mutually exclusive.")
+            if self.training:
+                if sample_weights is None or sample_weights.shape != (x.shape[0], 2):
+                    raise ValueError("RW-Route training requires sample_weights with shape (batch, 2).")
+                return {"return_heads": True}
+            if sample_weights is not None:
+                raise ValueError("RW-Route validation uses unweighted blended predictions; omit sample_weights.")
+            return {}
         if self.reward_num_bins:
             if sample_weights is not None:
                 raise ValueError("MIRO uses an unweighted FM loss; sample_weights must be omitted.")
@@ -324,6 +345,20 @@ class BASECFM(torch.nn.Module, ABC):
             return loss
         return error.sum() / denominator
 
+    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None):
+        if self.rw_route and self.training:
+            intelligibility, quality = velocity
+            loss_i = self._masked_flow_loss(intelligibility, target, mask, sample_weights[:, 0])
+            loss_q = self._masked_flow_loss(quality, target, mask, sample_weights[:, 1])
+            self.last_route_metrics = {
+                "intelligibility_loss": loss_i.detach(),
+                "quality_loss": loss_q.detach(),
+            }
+            return self.rw_route_loss_weights[0] * loss_i + self.rw_route_loss_weights[1] * loss_q
+        # Validation measures the deployed blend with ordinary, unweighted MSE.
+        self.last_route_metrics = {}
+        return self._masked_flow_loss(velocity, target, mask, sample_weights)
+
     def compute_loss(
         self,
         x1,
@@ -380,7 +415,7 @@ class BASECFM(torch.nn.Module, ABC):
         xt = t * x1 + (1 - t) * x0
         u = x1 - x0
 
-        loss = self._masked_flow_loss(
+        loss = self._flow_matching_loss(
             self.estimator(
                 xt,
                 mask,
@@ -410,6 +445,9 @@ class FlowMatchingGenerator(BASECFM):
         speaker_dropout=False,
         style_dropout=False,
         reward_num_bins=0,
+        rw_route=False,
+        rw_route_kappa=4.0,
+        rw_route_loss_weights=(1.0, 1.0),
     ):
         super().__init__(
             n_feats=in_channels,
@@ -419,6 +457,8 @@ class FlowMatchingGenerator(BASECFM):
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
             reward_num_bins=reward_num_bins,
+            rw_route=rw_route,
+            rw_route_loss_weights=rw_route_loss_weights,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -428,6 +468,8 @@ class FlowMatchingGenerator(BASECFM):
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
             reward_num_bins=reward_num_bins,
+            rw_route=rw_route,
+            rw_route_kappa=rw_route_kappa,
             **generator_params,
         )
 
@@ -459,6 +501,9 @@ class CFMForcingGenerator(BASECFM):
         sample_rate=24000,
         hop_length=256,
         reward_num_bins=0,
+        rw_route=False,
+        rw_route_kappa=4.0,
+        rw_route_loss_weights=(1.0, 1.0),
     ):
         super().__init__(
             n_feats=in_channels,
@@ -468,6 +513,8 @@ class CFMForcingGenerator(BASECFM):
             speaker_dropout=speaker_dropout,
             style_dropout=style_dropout,
             reward_num_bins=reward_num_bins,
+            rw_route=rw_route,
+            rw_route_loss_weights=rw_route_loss_weights,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -518,6 +565,8 @@ class CFMForcingGenerator(BASECFM):
             spk_emb_dim=spk_emb_dim,
             style_emb_dim=style_emb_dim,
             reward_num_bins=reward_num_bins,
+            rw_route=rw_route,
+            rw_route_kappa=rw_route_kappa,
             **generator_kwargs,
         )
 
@@ -750,5 +799,5 @@ class CFMForcingGenerator(BASECFM):
             **estimator_kwargs,
         )
         target = x1 - noise
-        loss = self._masked_flow_loss(velocity, target, mask, sample_weights)
+        loss = self._flow_matching_loss(velocity, target, mask, sample_weights)
         return loss, xt

@@ -66,6 +66,7 @@ Reward conditioning and the legacy reward-weighted loss are mutually exclusive.
 python momovoice/train.py experiment=emilia-20k \
   data.train_filelist_path=/path/train_scored.txt \
   data.valid_filelist_path=/path/valid_scored.txt \
+  model.rw_route.enabled=false \
   model.reward_conditioning.enabled=true \
   model.quality_weighting.enabled=false
 ```

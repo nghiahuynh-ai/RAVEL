@@ -361,30 +361,39 @@ Before launching a run, update the selected data configuration with the paths to
 
 Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dimensions must agree with `model.spk_emb_dim` and `model.style_emb_dim` in [`configs/model/momovoice.yaml`](configs/model/momovoice.yaml).
 
-This branch enables exponential advantage weighting (EAWM) by default:
-`model.quality_weighting.enabled=true` and `method=eawm`. The combined reward is
-`r = 0.4 * clip(1 - WER, 0, 1) + 0.6 * clip((MOS - 1) / 4, 0, 1)`, and the
-training flow loss uses `w = r * exp(beta * A)`. Advantages use the current
-distributed minibatch's mean and population variance; the default `beta` is
-`1.0`. No floor, sigmoid, weight clipping, or weight normalization is applied.
+This branch enables [RW-Route](docs/rw_route.md) by default:
+`model.rw_route.enabled=true`, `model.quality_weighting.enabled=true`, and
+`method=eawm`. Two linear velocity heads share the DiT backbone. Each reward
+has its own EAWM weight `w_k = r_k * exp(beta * A_k)`, using
+`r_I = clip(1 - WER, 0, 1)` and `r_Q = clip((MOS - 1) / 4, 0, 1)`.
+Advantages use each reward's distributed minibatch mean and population
+variance; the default `beta` is `1.0`. The WER/MOS loss coefficients both
+default to `1.0`, summing the two head losses without averaging. No floor,
+sigmoid, weight clipping, or weight normalization is applied to the EAWM weights.
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
-See [EAWM configuration and behavior](docs/eawm.md) for launches, numerical
-checks, and ablations.
+
+Inference blends the heads with `g(t) = sigmoid(4 * (1 - 2*t))`. Gate sharpness
+is controlled by `model.rw_route.kappa`; no gate training or inference-time
+reward scores are needed. See [RW-Route configuration and behavior](docs/rw_route.md)
+for training and warm-start commands.
 
 Set `model.quality_weighting.use_reward_factor=false` to use
 `w = exp(beta * A)` instead. Rewards still determine advantages; the direct
 reward multiplier becomes `1`. The default `true` preserves `r * exp(beta * A)`.
-Set `model.quality_weighting.exponential_input=reward` to use the normalized
-mixed reward `r` in the exponent instead of its advantage. This independently
+Set `model.quality_weighting.exponential_input=reward` to use each normalized
+reward `r_k` in the exponent instead of its advantage. This independently
 selects `r * exp(beta * r)` or `exp(beta * r)` according to the factor switch;
 the default `exponential_input=advantage` preserves the existing behavior.
 
-EAWM uses the ordinary generator at inference, without quality tokens or reward
-targets. PAWM remains available through `model.quality_weighting.method=pawm`.
+Set `model.rw_route.enabled=false`, `model.quality_weighting.wer_weight=0.4`,
+and `model.quality_weighting.mos_weight=0.6` for the original
+[single-head EAWM baseline](docs/eawm.md), which weights one loss using the
+combined reward `r = 0.4*r_I + 0.6*r_Q`. PAWM additionally requires
+`model.quality_weighting.method=pawm`.
 [MIRO reward conditioning](docs/miro.md) is retained but disabled by default;
 enable it with `model.reward_conditioning.enabled=true` only after setting
-`model.quality_weighting.enabled=false`.
+`model.rw_route.enabled=false` and `model.quality_weighting.enabled=false`.
 
 ### Per-speaker text cleaners
 
