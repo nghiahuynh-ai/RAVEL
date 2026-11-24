@@ -77,26 +77,85 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 
 ## Inference and validation
 
-For flow time `t=0` at noise and `t=1` at clean speech:
+Flow time runs from `t=0` (noise) to `t=1` (clean speech). `intel` selects the
+WER/intelligibility head; `nat` selects the MOS/naturalness head, stored under
+the existing `proj_out_quality` checkpoint name. Sampling uses
 
 \[
-g(t)=\sigma\bigl(\kappa(1-2t)\bigr),\qquad
 v_{\mathrm{route}}=g(t)v_I+[1-g(t)]v_Q.
 \]
 
-`model.rw_route.kappa` defaults to 4.0. It is a fixed non-negative finite
-hyperparameter, independent of EAWM's `beta`. Zero gives constant 50/50 mixing.
-The default gate assigns intelligibility approximately 98.2%, 50%, and 1.8%
-at times 0, 0.5, and 1. This is a scheduling hypothesis, not a demonstrated
-speech-quality guarantee.
+Five strategies are available via `model.rw_route.strategy`:
 
-The estimator evaluates both projections on the same hidden representation
-and blends their outputs. It uses actual flow times rather than solver indices,
-including nonuniform tapered schedules. CFM-Forcing uses the gate at each
-frame's local time, retaining existing streaming prefix behavior. Every
-classifier-free guidance branch uses the same time-based routing rule.
+| Strategy | Intel weight `g(t)` | Controls |
+|---|---|---|
+| `non-blending` | 1 for `intel`, 0 for `nat` | `head: intel` or `head: nat` |
+| `constant-blending` | `gamma` | `gamma` in [0, 1] |
+| `hard-switching` | 1 if `t <= tau`, 0 otherwise | `tau` in [0, 1] |
+| `linear-blend` | Two linear segments through (0, 1), (tau, 0.5), (1, 0) | `tau` strictly between 0 and 1 |
+| `exp-blend` (default) | `sigmoid(2*kappa*(tau-t))` | `tau` in [0, 1], `kappa >= 0` |
 
-Validation measures ordinary unweighted masked MSE of the blended velocity.
+For `linear-blend`, explicitly:
+
+\[
+g(t)=\begin{cases}
+1-\dfrac{t}{2\tau}, & t\le\tau,\\
+\dfrac{1-t}{2(1-\tau)}, & t>\tau.
+\end{cases}
+\]
+
+At `tau=0.5`, the linear schedule is `g(t)=1-t`. For either smooth schedule,
+`tau` is the equal-contribution crossover: intel dominates before it and nat
+after it (provided `kappa > 0` for exponential blending). It is independent of
+the training loss coefficients and EAWM weights. All numeric controls must be
+finite. The defaults are `tau=0.5`, `kappa=4.0`, `gamma=0.5`, and `head=intel`.
+The default exponential strategy exactly preserves the previous
+`sigmoid(kappa*(1-2*t))` rule. `kappa=0` gives constant 50/50 mixing.
+
+`non-blending` evaluates only the selected projection; both heads are still
+trained whenever RW-Route training runs. Other strategies evaluate the two
+projections on one shared hidden representation (constant ratios 0 and 1 also
+skip the unused projection). The solver updates `x_next = x + dt * v_route`.
+Routing uses actual flow times, including nonuniform tapered schedules.
+Hard switching uses the velocity at the start of each Euler step; a step that
+straddles `tau` is not split into extra steps. At exact equality, intel is used.
+CFM-Forcing uses each frame's local time, preserving frozen streaming context.
+Every classifier-free guidance branch uses the same routing rule.
+
+These options are available in `generate.py`, `generate_by_metadata.py`,
+`generate_long_by_metadata.py`, and the package CLI. Append the appropriate
+flags to an existing generation command:
+
+```bash
+--rw-route-strategy non-blending --rw-route-head intel
+--rw-route-strategy non-blending --rw-route-head nat
+--rw-route-strategy constant-blending --rw-route-gamma 0.7
+--rw-route-strategy hard-switching --rw-route-tau 0.3
+--rw-route-strategy linear-blend --rw-route-tau 0.3
+--rw-route-strategy exp-blend --rw-route-tau 0.3 --rw-route-kappa 4
+```
+
+Omitted flags retain checkpoint settings. Use separate output directories for
+strategy comparisons, especially with `--skip-existing`. The Streamlit
+playground exposes the same choices under **Reward head sampling**.
+
+Python callers can override settings for a single request, including streaming:
+
+```python
+output = model.synthesise(
+    x, x_lengths, n_timesteps=32,
+    spk_vectors=speaker, style_vectors=style,
+    rw_route_sampling={"strategy": "linear-blend", "tau": 0.3},
+)
+# The same rw_route_sampling argument is supported by model.synthesise_stream().
+```
+
+Per-call overrides leave the cached model defaults unchanged. Explicit routing
+overrides require an RW-Route checkpoint; single-head checkpoints reject them.
+No WER/MOS metadata or retraining is needed to change inference strategy.
+These schedules remain hypotheses to compare through speech evaluation.
+
+Validation measures ordinary unweighted masked MSE of the configured velocity.
 It accepts four-column metadata. Both training modes (`cfm` and `cfm_forcing`,
 including streaming-window training) support RW-Route.
 
@@ -119,18 +178,21 @@ Use a weights-only warm start when changing architecture; do not resume the
 single-head optimizer state. The generator-only warm-start helper also copies
 both projections.
 
-RW-Route checkpoints save the routing configuration in model hyperparameters
+RW-Route checkpoints save the configured sampling defaults in model hyperparameters
 and preserve both heads. Normal checkpoint loading restores the correct
 architecture and blend automatically; existing inference entry points need
 no new reward inputs or gate-fitting step.
+Earlier RW-Route checkpoints without the new strategy fields default to
+`exp-blend` with `tau=0.5` and their saved `kappa`.
 Older checkpoints without an RW-Route configuration still load as single-head
 models; the new branch default applies to newly configured training runs.
 
 ## Verification
 
-`tests/test_rw_route.py` covers independent reward statistics, distributed
+`tests/test_rw_route.py` and `tests/test_rw_route_sampling.py` cover independent reward statistics, distributed
 weighting, distinct head gradients, shared-backbone gradients, padding,
 unweighted validation, global and per-frame gates, uniform and tapered
 sampling, classifier-free guidance, streaming, and checkpoint migration and
-restoration. These checks validate behavior; they do not establish a speech
+restoration, all five routing strategies, crossover boundaries, single-head
+projection selection, and independent per-request overrides. These checks validate behavior; they do not establish a speech
 quality improvement without training and evaluating a model.

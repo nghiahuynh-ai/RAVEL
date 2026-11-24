@@ -21,6 +21,8 @@ from librosa.filters import mel as librosa_mel_fn
 from torch import nn
 from x_transformers.x_transformers import apply_rotary_pos_emb
 
+from momovoice.models.components.sampling import RWRouteSampling
+
 
 mel_basis_cache = {}
 hann_window_cache = {}
@@ -845,6 +847,7 @@ class Generator(nn.Module):
         reward_num_bins=0,
         rw_route=False,
         rw_route_kappa=4.0,
+        rw_route_sampling=None,
     ):
         super().__init__()
         if not isinstance(reward_num_bins, int) or isinstance(reward_num_bins, bool) or reward_num_bins < 0:
@@ -853,8 +856,6 @@ class Generator(nn.Module):
             raise ValueError("rw_route must be a boolean.")
         if rw_route and reward_num_bins:
             raise ValueError("RW-Route and MIRO reward conditioning are mutually exclusive.")
-        if not math.isfinite(rw_route_kappa) or rw_route_kappa < 0:
-            raise ValueError("rw_route.kappa must be finite and non-negative.")
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.model_dim = model_dim
@@ -864,7 +865,7 @@ class Generator(nn.Module):
         self.local_time_conditioning = local_time_conditioning
         self.reward_num_bins = reward_num_bins
         self.rw_route = rw_route
-        self.rw_route_kappa = rw_route_kappa
+        self.rw_route_sampling = RWRouteSampling(kappa=rw_route_kappa).with_overrides(rw_route_sampling)
 
         self.time_embed = TimestepEmbedding(self.model_dim)
         self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
@@ -931,6 +932,19 @@ class Generator(nn.Module):
             nn.init.constant_(self.proj_out_quality.weight, 0)
             nn.init.constant_(self.proj_out_quality.bias, 0)
 
+    @property
+    def rw_route_kappa(self):
+        return self.rw_route_sampling.kappa
+
+    def resolve_rw_route_sampling(self, options=None):
+        if options is not None and not self.rw_route:
+            raise ValueError("RW-Route sampling options require a two-head RW-Route checkpoint.")
+        return self.rw_route_sampling.with_overrides(options)
+
+    def configure_rw_route_sampling(self, **options):
+        """Change defaults for subsequent calls (e.g. a command-line run)."""
+        self.rw_route_sampling = self.resolve_rw_route_sampling(options)
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         # A single-head warm start must initialize BOTH independent readouts.
         # Preserve distinct heads when resuming RW-Route; partial quality-head
@@ -955,8 +969,10 @@ class Generator(nn.Module):
         window_size=None,
         reward_bins=None,
         return_heads=False,
+        rw_route_sampling=None,
     ):
         batch, _, seq_len = x.shape
+        routing = self.resolve_rw_route_sampling(rw_route_sampling)
         if return_heads and not self.rw_route:
             raise ValueError("return_heads requires an RW-Route generator.")
         if window_size is not None and window_size <= 0:
@@ -985,6 +1001,7 @@ class Generator(nn.Module):
                     "Expected local per-frame flow times with shape "
                     f"({batch}, {seq_len}), got {tuple(t.shape)}."
                 )
+            flow_time = t
             t = t.to(dtype=x.dtype)
             t_emb = self.time_embed(t)
             if self.reward_num_bins:
@@ -998,6 +1015,7 @@ class Generator(nn.Module):
                 t = t.expand(batch)
             elif t.ndim > 1:
                 t = t.reshape(batch, -1)[:, 0]
+            flow_time = t
             t = t.to(dtype=x.dtype)
             t_emb = self.time_embed(t)
 
@@ -1090,6 +1108,12 @@ class Generator(nn.Module):
         if self.reward_num_bins:
             x = x[:, 2:]
         x = x.transpose(1, 2)
+        # A single-head inference request evaluates only that projection.
+        # Training always requests both heads, independent of sampling settings.
+        if self.rw_route and not return_heads and routing.single_head is not None:
+            projection = self.proj_out if routing.single_head == "intel" else self.proj_out_quality
+            velocity = projection(x)
+            return velocity * mask if mask is not None else velocity
         intelligibility = self.proj_out(x)
         if mask is not None:
             intelligibility = intelligibility * mask
@@ -1104,8 +1128,10 @@ class Generator(nn.Module):
 
         # Use raw flow time, not the speaker/style-modulated embedding or the
         # solver step index. Streaming uses one flow time per acoustic frame.
-        gate = torch.sigmoid(self.rw_route_kappa * (1.0 - 2.0 * t.float())).to(intelligibility.dtype)
+        gate = routing.intel_weight(flow_time).to(intelligibility.dtype)
         gate = gate.unsqueeze(1) if self.local_time_conditioning else gate[:, None, None]
+        if routing.strategy == "hard-switching":
+            return torch.where(gate.bool(), intelligibility, quality)
         return gate * intelligibility + (1.0 - gate) * quality
 
     def _forward_reward_windows(self, x, mask, t, spk_vectors, style_vectors, cond, causal, window_size, reward_bins):

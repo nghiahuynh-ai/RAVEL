@@ -1,9 +1,83 @@
-"""Step-size schedules for ODE sampling."""
+"""Step-size schedules and RW-Route velocity selection for ODE sampling."""
 
 import math
-from numbers import Integral
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, replace
+from numbers import Integral, Real
 
 import torch
+
+
+RW_ROUTE_STRATEGIES = ("non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend")
+
+
+@dataclass(frozen=True)
+class RWRouteSampling:
+    """Inference-only routing; tau is the intel-to-nat crossover in flow time."""
+
+    strategy: str = "exp-blend"
+    head: str = "intel"
+    gamma: float = 0.5
+    tau: float = 0.5
+    kappa: float = 4.0
+
+    def __post_init__(self):
+        if self.strategy not in RW_ROUTE_STRATEGIES:
+            raise ValueError(f"rw_route.strategy must be one of {RW_ROUTE_STRATEGIES}.")
+        if self.head not in ("intel", "nat"):
+            raise ValueError("rw_route.head must be 'intel' or 'nat'.")
+        for name in ("gamma", "tau", "kappa"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
+                raise ValueError(f"rw_route.{name} must be a finite number.")
+        if not 0 <= self.gamma <= 1:
+            raise ValueError("rw_route.gamma must be in [0, 1].")
+        if not 0 <= self.tau <= 1:
+            raise ValueError("rw_route.tau must be in [0, 1].")
+        if self.strategy == "linear-blend" and not 0 < self.tau < 1:
+            raise ValueError("rw_route.tau must be strictly between 0 and 1 for linear-blend.")
+        if self.kappa < 0:
+            raise ValueError("rw_route.kappa must be finite and non-negative.")
+
+    def with_overrides(self, options):
+        """Resolve an immutable per-call override without changing the model."""
+        if options is None:
+            return self
+        if isinstance(options, RWRouteSampling):
+            return options
+        if not isinstance(options, Mapping):
+            raise ValueError("rw_route_sampling must be a mapping or RWRouteSampling.")
+        unknown = set(options) - {field.name for field in fields(self)}
+        if unknown:
+            raise ValueError(f"Unknown RW-Route sampling options: {', '.join(sorted(unknown))}.")
+        return replace(self, **options)
+
+    @property
+    def single_head(self):
+        if self.strategy == "non-blending":
+            return self.head
+        if self.strategy == "constant-blending" and self.gamma in (0, 1):
+            return "intel" if self.gamma == 1 else "nat"
+        return None
+
+    def intel_weight(self, time):
+        """Return g(t) for global [B] or local [B, T] flow times."""
+        time = time.float()
+        if self.single_head is not None:
+            return torch.full_like(time, float(self.single_head == "intel"))
+        if self.strategy == "constant-blending":
+            return torch.full_like(time, self.gamma)
+        if self.strategy == "hard-switching":
+            return (time <= self.tau).to(time.dtype)
+        if self.strategy == "linear-blend":
+            # Two linear segments preserve endpoints and cross at (tau, 0.5).
+            return torch.where(
+                time <= self.tau,
+                1.0 - 0.5 * time / self.tau,
+                0.5 * (1.0 - time) / (1.0 - self.tau),
+            ).clamp(0.0, 1.0)
+        # At tau=0.5 this is exactly the original sigmoid(kappa * (1 - 2*t)).
+        return torch.sigmoid(self.kappa * (2.0 * self.tau - 2.0 * time))
 
 
 class TaperedStepSizeScheduler:

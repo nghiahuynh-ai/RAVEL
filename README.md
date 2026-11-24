@@ -373,10 +373,15 @@ sigmoid, weight clipping, or weight normalization is applied to the EAWM weights
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
 
-Inference blends the heads with `g(t) = sigmoid(4 * (1 - 2*t))`. Gate sharpness
-is controlled by `model.rw_route.kappa`; no gate training or inference-time
-reward scores are needed. See [RW-Route configuration and behavior](docs/rw_route.md)
-for training and warm-start commands.
+Inference supports `non-blending` (`intel` or `nat`), `constant-blending`
+(`gamma`), `hard-switching` (`tau`), `linear-blend` (`tau`), and `exp-blend`
+(`tau`, `kappa`). Select with `--rw-route-strategy` in the generation CLIs or
+the Streamlit playground's **Reward head sampling** control. The default
+`exp-blend` uses `g(t) = sigmoid(2*kappa*(tau-t))`, with `tau=0.5` and `kappa=4`,
+preserving the original gate. For linear/exponential blending, `tau` is the
+50/50 crossover. No gate training or inference-time reward scores are needed.
+See [RW-Route options and examples](docs/rw_route.md#inference-and-validation)
+for all flags, formulas, per-call Python overrides, and checkpoint behavior.
 
 Set `model.quality_weighting.use_reward_factor=false` to use
 `w = exp(beta * A)` instead. Rewards still determine advantages; the direct

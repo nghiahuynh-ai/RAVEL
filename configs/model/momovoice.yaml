@@ -62,10 +62,14 @@ quality_weighting:
 # RW-Route shares the DiT and final AdaLN, with independent linear WER/MOS heads.
 # Requires enabled EAWM above; wer_weight/mos_weight become the head-loss lambdas.
 # Each reward has its own advantage and raw EAWM weight. Validation uses the
-# unweighted blended velocity; inference needs no scores or gate training.
+# unweighted configured inference velocity; inference needs no scores or gate training.
 rw_route:
   enabled: true # Branch default; disable explicitly for single-head EAWM/PAWM or MIRO.
-  kappa: 4.0 # Fixed g(t)=sigmoid(kappa*(1-2*t)); 0 gives constant 50/50 mixing.
+  strategy: exp-blend # non-blending | constant-blending | hard-switching | linear-blend | exp-blend
+  head: intel # non-blending only: intel | nat (MOS/quality head).
+  gamma: 0.5 # constant-blending: gamma*v_intel + (1-gamma)*v_nat.
+  tau: 0.5 # Flow-time crossover; [0,1], strictly (0,1) for linear-blend.
+  kappa: 4.0 # exp-blend: g(t)=sigmoid(2*kappa*(tau-t)); 0 gives constant 50/50 mixing.
 # Bootstrap the new acoustic prior before MAS is allowed to label it. This
 # matters when warm-starting a checkpoint whose MAS paths had already collapsed.
 alignment_bootstrap_steps: 10000

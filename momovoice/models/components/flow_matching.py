@@ -96,6 +96,7 @@ class BASECFM(torch.nn.Module, ABC):
         reward_bins=None,
         negative_reward_bins=None,
         reward_guidance_scale=0.0,
+        rw_route_sampling=None,
     ):
         """Generate a mel-spectrogram from pure Gaussian noise.
 
@@ -126,8 +127,8 @@ class BASECFM(torch.nn.Module, ABC):
         self._validate_condition(cond, mask)
         self._validate_speaker_vectors(spk_vectors, cond.shape[0])
         self._validate_style_vectors(style_vectors, cond.shape[0])
-        reward_kwargs = self._prepare_reward_guidance(
-            cond, reward_bins, negative_reward_bins, reward_guidance_scale
+        reward_kwargs = self._prepare_inference_kwargs(
+            cond, reward_bins, negative_reward_bins, reward_guidance_scale, rw_route_sampling
         )
         x0 = (
             torch.randn(
@@ -153,18 +154,21 @@ class BASECFM(torch.nn.Module, ABC):
             **reward_kwargs,
         )
 
-    def _prepare_reward_guidance(self, cond, reward_bins, negative_reward_bins, scale):
-        """Prepare MIRO's high/low reward conditions on the same text and frame grid.
+    def _prepare_inference_kwargs(self, cond, reward_bins, negative_reward_bins, scale, rw_route_sampling=None):
+        """Resolve per-request routing or MIRO reward guidance before sampling.
 
         Unlike speaker/style CFG, MIRO contrasts two real reward levels, not a
         dropped condition. Its omega convention is (1 + omega) * high - omega * low.
         """
         if not math.isfinite(scale) or scale < 0.0:
             raise ValueError("reward_guidance_scale must be finite and non-negative.")
+        routing = {}
+        if rw_route_sampling is not None:
+            routing["rw_route_sampling"] = self.estimator.resolve_rw_route_sampling(rw_route_sampling)
         if not self.reward_num_bins:
             if reward_bins is not None or negative_reward_bins is not None or scale != 0.0:
                 raise ValueError("Reward guidance requires a MIRO reward-conditioned generator.")
-            return {}
+            return routing
         batch, device = cond.shape[0], cond.device
         if reward_bins is None:
             reward_bins = [self.reward_num_bins - 1] * 2
@@ -448,6 +452,7 @@ class FlowMatchingGenerator(BASECFM):
         rw_route=False,
         rw_route_kappa=4.0,
         rw_route_loss_weights=(1.0, 1.0),
+        rw_route_sampling=None,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -470,6 +475,7 @@ class FlowMatchingGenerator(BASECFM):
             reward_num_bins=reward_num_bins,
             rw_route=rw_route,
             rw_route_kappa=rw_route_kappa,
+            rw_route_sampling=rw_route_sampling,
             **generator_params,
         )
 
@@ -504,6 +510,7 @@ class CFMForcingGenerator(BASECFM):
         rw_route=False,
         rw_route_kappa=4.0,
         rw_route_loss_weights=(1.0, 1.0),
+        rw_route_sampling=None,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -567,6 +574,7 @@ class CFMForcingGenerator(BASECFM):
             reward_num_bins=reward_num_bins,
             rw_route=rw_route,
             rw_route_kappa=rw_route_kappa,
+            rw_route_sampling=rw_route_sampling,
             **generator_kwargs,
         )
 
@@ -649,7 +657,7 @@ class CFMForcingGenerator(BASECFM):
 
     def stream(
         self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None,
-        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0, rw_route_sampling=None,
     ):
         """Yield normalized mel chunks, retaining only emitted acoustic context.
 
@@ -659,21 +667,21 @@ class CFMForcingGenerator(BASECFM):
         """
         for window in self.stream_windows(
             cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance,
-            reward_bins, negative_reward_bins, reward_guidance_scale,
+            reward_bins, negative_reward_bins, reward_guidance_scale, rw_route_sampling,
         ):
             # Yield independently owned output rather than a view of the full window.
             yield window.output.clone()
 
     def stream_windows(
         self, cond, mask, n_timesteps, temperature=1.0, spk_vectors=None, style_vectors=None, guidance=None,
-        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=0.0, rw_route_sampling=None,
     ):
         """Yield bounded windows with frozen past and revisable lookahead."""
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         with torch.inference_mode():
             branches = self._prepare_branches(cond, spk_vectors, style_vectors, guidance)
-            reward_kwargs = self._prepare_reward_guidance(
-                cond, reward_bins, negative_reward_bins, reward_guidance_scale
+            reward_kwargs = self._prepare_inference_kwargs(
+                cond, reward_bins, negative_reward_bins, reward_guidance_scale, rw_route_sampling
             )
         prefix = cond.new_empty(cond.shape[0], self.n_feats, 0)
         context_length = 0
@@ -715,6 +723,7 @@ class CFMForcingGenerator(BASECFM):
         reward_bins=None,
         negative_reward_bins=None,
         reward_guidance_scale=0.0,
+        rw_route_sampling=None,
     ):
         """Return the full mel, collecting chunks when streaming is requested.
 
@@ -723,8 +732,8 @@ class CFMForcingGenerator(BASECFM):
         """
         self._validate_generation(cond, mask, n_timesteps, spk_vectors, style_vectors)
         mode = self._resolve_generation_mode(generation_mode)
-        reward_kwargs = self._prepare_reward_guidance(
-            cond, reward_bins, negative_reward_bins, reward_guidance_scale
+        reward_kwargs = self._prepare_inference_kwargs(
+            cond, reward_bins, negative_reward_bins, reward_guidance_scale, rw_route_sampling
         )
         if mode == "streaming":
             chunks = []

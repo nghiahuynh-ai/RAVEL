@@ -106,7 +106,7 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
-        unknown_route_options = set(route_options) - {"enabled", "kappa"}
+        unknown_route_options = set(route_options) - {"enabled", "kappa", "strategy", "head", "gamma", "tau"}
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
         self.rw_route_enabled = route_options.get("enabled", False)
@@ -231,6 +231,7 @@ class MoMoVoice(BaseLightningClass):
             reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
             rw_route=self.rw_route_enabled,
             rw_route_kappa=route_options.get("kappa", 4.0),
+            rw_route_sampling={key: value for key, value in route_options.items() if key not in ("enabled", "kappa")},
             rw_route_loss_weights=(
                 (self.quality_weighting.wer_weight, self.quality_weighting.mos_weight)
                 if self.rw_route_enabled else (1.0, 1.0)
@@ -693,7 +694,7 @@ class MoMoVoice(BaseLightningClass):
     def synthesise_stream(
         self, x, x_lengths, n_timesteps, temperature=1.0, spk_vectors=None,
         length_scale=1.0, style_vectors=None, spk_guidance_scale=1.0, style_guidance_scale=1.0,
-        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=None,
+        reward_bins=None, negative_reward_bins=None, reward_guidance_scale=None, rw_route_sampling=None,
     ):
         """Yield acoustic windows and emitted mel chunks, without waveform decoding.
 
@@ -712,6 +713,8 @@ class MoMoVoice(BaseLightningClass):
         reward_kwargs = self._prepare_reward_kwargs(
             x.shape[0], x.device, reward_bins, negative_reward_bins, reward_guidance_scale
         )
+        if rw_route_sampling is not None:
+            reward_kwargs["rw_route_sampling"] = rw_route_sampling
         for window in self.generator.stream_windows(
             cond, mask, n_timesteps, temperature, spk_vectors, style_vectors, guidance, **reward_kwargs
         ):
@@ -743,6 +746,7 @@ class MoMoVoice(BaseLightningClass):
         reward_bins=None,
         negative_reward_bins=None,
         reward_guidance_scale=None,
+        rw_route_sampling=None,
     ):
         """
         Generates mel-spectrogram from text. Returns:
@@ -783,6 +787,9 @@ class MoMoVoice(BaseLightningClass):
             reward_guidance_scale (float, optional): MIRO omega, using
                 (1 + omega) * v(positive) - omega * v(negative). Zero samples the
                 positive condition alone; None uses the checkpoint default.
+            rw_route_sampling (mapping, optional): per-call RW-Route overrides:
+                strategy, head (intel/nat), gamma, tau, kappa. Omitted fields use
+                checkpoint defaults. The model's defaults are not changed.
 
         Returns:
             dict: {
@@ -819,6 +826,8 @@ class MoMoVoice(BaseLightningClass):
             x.shape[0], x.device, reward_bins, negative_reward_bins, reward_guidance_scale
         )
         y_max_length = int(y_lengths.max())
+        if rw_route_sampling is not None:
+            reward_kwargs["rw_route_sampling"] = rw_route_sampling
         phoneme_condition = frame_condition
         cgl_ms = [] if streaming else None
         window_end_times = [] if streaming else None

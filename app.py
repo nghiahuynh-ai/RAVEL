@@ -140,6 +140,7 @@ def synthesise(
     spk_vectors=None,
     style_vectors=None,
     generation_mode=None,
+    rw_route_sampling=None,
 ):
     text_processed = process_text(text, device=device)
     start_t = dt.datetime.now()
@@ -152,6 +153,7 @@ def synthesise(
         style_vectors=style_vectors,
         length_scale=length_scale,
         generation_mode=generation_mode,
+        rw_route_sampling=rw_route_sampling,
     )
     output.update({"start_t": start_t, **text_processed})
     return output
@@ -260,6 +262,23 @@ def render_playground():
             "Pace (length scale)", min_value=0.6, max_value=1.3, value=0.9, step=0.05
         )
         temperature = st.slider("Temperature", min_value=0.3, max_value=1.2, value=0.67, step=0.05)
+        routing_strategy = st.selectbox(
+            "Reward head sampling",
+            ["Checkpoint default", "non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend"],
+            help="Select how an RW-Route checkpoint combines intelligibility and naturalness velocities.",
+        )
+        rw_route_sampling = None
+        if routing_strategy != "Checkpoint default":
+            rw_route_sampling = {"strategy": routing_strategy}
+            if routing_strategy == "non-blending":
+                rw_route_sampling["head"] = st.selectbox("Head", ["intel", "nat"])
+            elif routing_strategy == "constant-blending":
+                rw_route_sampling["gamma"] = st.slider("Intelligibility ratio (gamma)", 0.0, 1.0, 0.5, 0.01)
+            else:
+                lower, upper = (0.01, 0.99) if routing_strategy == "linear-blend" else (0.0, 1.0)
+                rw_route_sampling["tau"] = st.slider("Crossover time (tau)", lower, upper, 0.5, 0.01)
+                if routing_strategy == "exp-blend":
+                    rw_route_sampling["kappa"] = st.number_input("Blend sharpness (kappa)", min_value=0.0, value=4.0)
         st.caption("Vocoder: Vocos (24 kHz)")
 
     with col_right:
@@ -371,6 +390,7 @@ def render_playground():
                         spk_vectors=speaker_vector,
                         style_vectors=style_vector,
                         generation_mode=generation_mode,
+                        rw_route_sampling=rw_route_sampling,
                     )
                     waveform = to_waveform(output["mel"], vocoder)
 

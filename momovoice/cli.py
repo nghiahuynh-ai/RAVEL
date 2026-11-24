@@ -12,6 +12,7 @@ import torch
 from momovoice.data.filelist import load_speaker_vector as load_speaker_vector_file
 from momovoice.data.filelist import load_style_vector as load_style_vector_file
 from momovoice.models.momovoice import MoMoVoice
+from momovoice.models.components.sampling import RW_ROUTE_STRATEGIES
 from momovoice.text import sequence_to_text, text_to_sequence
 from momovoice.utils.utils import intersperse
 from momovoice.utils.generation_metrics import report_cgl, report_ttfc
@@ -34,6 +35,26 @@ def add_sampling_arguments(parser):
         default=None,
         help="Tapered step-size exponent p >= 1; checkpoint setting or 2 by default.",
     )
+    parser.add_argument(
+        "--rw-route-strategy", choices=RW_ROUTE_STRATEGIES, default=None,
+        help="RW-Route velocity selection; uses checkpoint settings (legacy: exp-blend) when omitted.",
+    )
+    parser.add_argument(
+        "--rw-route-head", choices=("intel", "nat"), default=None,
+        help="Head used by non-blending: intel (WER) or nat (MOS).",
+    )
+    parser.add_argument(
+        "--rw-route-gamma", type=float, default=None,
+        help="constant-blending intel ratio in [0,1]: gamma*intel + (1-gamma)*nat.",
+    )
+    parser.add_argument(
+        "--rw-route-tau", type=float, default=None,
+        help="Flow-time split/crossover in [0,1], strictly (0,1) for linear-blend; default 0.5.",
+    )
+    parser.add_argument(
+        "--rw-route-kappa", type=float, default=None,
+        help="exp-blend sharpness, finite and >=0; default 4. Zero gives 50/50 mixing.",
+    )
 
 
 def configure_sampling(model, args):
@@ -41,6 +62,12 @@ def configure_sampling(model, args):
     power = getattr(args, "sampling_power", None)
     if scheduler is not None or power is not None:
         model.generator.configure_sampling(scheduler=scheduler, power=power)
+    routing = {
+        key: value for key in ("strategy", "head", "gamma", "tau", "kappa")
+        if (value := getattr(args, f"rw_route_{key}", None)) is not None
+    }
+    if routing:
+        model.generator.estimator.configure_rw_route_sampling(**routing)
 
 
 def add_streaming_arguments(parser):
