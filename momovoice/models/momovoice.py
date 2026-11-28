@@ -20,6 +20,7 @@ from momovoice.models.components.conditioning import (
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.reward_conditioning import RewardConditioning
+from momovoice.models.components.reward_experts import RewardExperts
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
@@ -106,10 +107,11 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
-        unknown_route_options = set(route_options) - {"enabled", "kappa", "strategy", "head", "gamma", "tau"}
+        unknown_route_options = set(route_options) - {"enabled", "experts", "kappa", "strategy", "head", "gamma", "tau"}
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
         self.rw_route_enabled = route_options.get("enabled", False)
+        self.reward_experts = RewardExperts.from_options(route_options.get("experts")) if self.rw_route_enabled else None
         if self.rw_route_enabled and (
             quality_weighting is None
             or not quality_weighting.get("enabled", False)
@@ -141,6 +143,7 @@ class MoMoVoice(BaseLightningClass):
             self.quality_weighting = QualityWeighting(
                 **{name: value for name, value in quality_weighting.items() if name != "enabled"},
                 separate_rewards=self.rw_route_enabled,
+                reward_experts=self.reward_experts,
             )
 
         if vocoder != "vocos":
@@ -231,9 +234,12 @@ class MoMoVoice(BaseLightningClass):
             reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
             rw_route=self.rw_route_enabled,
             rw_route_kappa=route_options.get("kappa", 4.0),
-            rw_route_sampling={key: value for key, value in route_options.items() if key not in ("enabled", "kappa")},
+            rw_route_sampling={
+                key: value for key, value in route_options.items() if key not in ("enabled", "experts", "kappa")
+            },
+            rw_route_experts=self.reward_experts,
             rw_route_loss_weights=(
-                (self.quality_weighting.wer_weight, self.quality_weighting.mos_weight)
+                tuple(getattr(self.quality_weighting, f"{name}_weight") for name in self.reward_experts.names)
                 if self.rw_route_enabled else (1.0, 1.0)
             ),
         )
@@ -319,6 +325,7 @@ class MoMoVoice(BaseLightningClass):
             )
 
         load_strict = self.generator_pretrained_strict if strict is None else strict
+        self.generator.estimator.prepare_reward_expert_state(generator_state, "estimator.", drop_disabled=True)
         missing, unexpected = self.generator.load_state_dict(generator_state, strict=load_strict)
         if not load_strict:
             if missing:
@@ -344,6 +351,8 @@ class MoMoVoice(BaseLightningClass):
         if not isinstance(state_dict, dict):
             raise ValueError(f"Checkpoint {ckpt_path} does not contain a model state dictionary.")
 
+        state_dict = state_dict.copy()
+        self.generator.estimator.prepare_reward_expert_state(state_dict, "generator.estimator.", drop_disabled=True)
         target_state = self.state_dict()
         compatible_state = {}
         unexpected_keys = []
@@ -896,7 +905,8 @@ class MoMoVoice(BaseLightningClass):
                 shape: (batch_size, max_text_length)
             wer, mos (torch.Tensor, optional): raw metadata quality scores.
                 Each has shape (batch_size,); required in MIRO training and
-                validation, or during RW-Route/single-head quality-weighted training.
+                validation or single-head quality-weighted training. RW-Route
+                training requires only the scores of its enabled reward experts.
 
         Classifier-free guidance, when ``spk_drop_prob``/``style_drop_prob``/
         ``joint_drop_prob`` turn it on, replaces a condition with its learned null
@@ -923,14 +933,16 @@ class MoMoVoice(BaseLightningClass):
                 "mos_bin_mean": reward_bins[:, 1].float().mean().detach(),
             }
         if self.quality_weighting is not None and self.training:
-            if wer is None or mos is None:
+            names = self.reward_experts.names if self.rw_route_enabled else ("wer", "mos")
+            if any({"wer": wer, "mos": mos}[name] is None for name in names):
+                required = " and ".join(name.upper() for name in names)
                 raise ValueError(
-                    "Quality-weighted training requires WER and MOS for every sample. "
-                    "Use filepath|spk.npy|style.npy|text|wer|mos metadata."
+                    f"Quality-weighted training requires {required} for every sample. "
+                    "Use filepath|spk.npy|style.npy|text|wer|mos metadata; unused score columns may be empty."
                 )
             sample_weights = self.quality_weighting(wer, mos)
             if sample_weights.shape[0] != x.shape[0]:
-                raise ValueError("WER and MOS must have one score per training sample.")
+                raise ValueError("Each selected reward must have one score per training sample.")
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         drop_speaker, drop_style = sample_condition_dropout(

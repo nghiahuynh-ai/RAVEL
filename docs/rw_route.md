@@ -1,6 +1,6 @@
 # RW-Route
 
-RW-Route trains two linear velocity heads on a shared DiT backbone and final
+RW-Route trains the enabled linear reward-expert heads on a shared DiT backbone and final
 adaptive LayerNorm. The intelligibility head uses WER-derived weights; the
 quality head uses MOS-derived weights. Both predict the complete mel velocity
 at every sampled flow time, using the same noise, conditioning, and target.
@@ -19,17 +19,66 @@ The default configuration sets `model.rw_route.enabled=true`,
 `model.quality_weighting.mos_weight=0.6` for the original single-head EAWM baseline.
 RW-Route requires enabled EAWM; disable RW-Route before selecting PAWM,
 unweighted training, or MIRO reward conditioning.
-Training needs the same six-column WER/MOS metadata as EAWM. Validation and
+Training needs scores only for enabled experts, using fixed WER/MOS columns as
+described below. Validation and
 inference do not require scores.
 
 `quality_weighting` is the shared weight calculator. With RW-Route enabled,
-it returns separate WER and MOS weights for the two head losses; enabling it
+it returns one independent weight per enabled reward expert; enabling it
 does not add a single-head loss or apply mixed-reward weighting on top.
 With RW-Route disabled, it instead supplies one mixed-reward weight per sample
 to the single-head baseline. `w_min` only affects PAWM and has no effect here.
 
 The `enabled` flags and `sync_distributed` must be YAML booleans (`true`/`false`,
 without quotes). Unknown RW-Route options are rejected to catch misspellings.
+
+## Choose reward experts
+
+Both experts are enabled by default. Select them with independent booleans:
+
+```yaml
+rw_route:
+  enabled: true
+  experts:
+    wer: true
+    mos: false
+```
+
+This WER-only configuration creates only the intelligibility projection and
+trains it with WER-derived EAWM weights. There is no MOS projection, MOS loss,
+MOS statistic, or MOS-score requirement. Swap the booleans for MOS-only training.
+At least one expert must be enabled while `rw_route.enabled=true`.
+
+```bash
+# WER-only (the default WER switch stays true)
+python momovoice/train.py experiment=emilia-20k model.rw_route.experts.mos=false
+
+# MOS-only (the default MOS switch stays true)
+python momovoice/train.py experiment=emilia-20k model.rw_route.experts.wer=false
+```
+
+Keep the six-column order `audio|speaker.npy|style.npy|text|wer|mos`. An unused
+score column may be blank; full score pairs are also accepted and the disabled
+expert's score is ignored by reward weighting. For example:
+
+```text
+# WER-only row (trailing delimiter preserves the empty MOS column)
+/path/audio.wav|/path/speaker.npy|/path/style.npy|transcript|0.12|
+# MOS-only row
+/path/audio.wav|/path/speaker.npy|/path/style.npy|transcript||4.3
+```
+
+The comment lines above are explanatory and must not be put in the filelist.
+Within a batch, each score column must be present for every sample or absent
+for every sample. Missing an enabled expert's score raises a training error.
+Validation accepts four-column metadata with no scores.
+
+At inference, a single expert supplies the full velocity automatically, even
+with the default exponential strategy in the training YAML. WER-only uses
+`intel`; MOS-only uses `nat`. Explicit requests for a disabled head or a
+two-head blending/switching strategy raise an error. Constant-blending endpoints
+that select only the enabled head are also accepted. This applies to full
+sequence generation, streaming, and classifier-free guidance.
 
 ## Training
 
@@ -41,7 +90,7 @@ over the distributed minibatch. The default weights are
 The existing `beta`, `exponential_input`, `use_reward_factor`, `eps`, and
 `sync_distributed` options apply to each reward separately. No weight clipping,
 floor, or normalization is added. Distributed unequal batch sizes are supported;
-both reward columns are gathered together.
+only enabled reward columns are gathered together.
 
 With `m` the valid-frame mask and `C` the number of mel channels:
 
@@ -55,6 +104,10 @@ With `m` the valid-frame mask and `C` the number of mel channels:
 {C\sum_{i,n}m_{i,n}}.
 \]
 
+The expression above shows the default two-expert case. With only WER enabled,
+the objective contains only its first term; with only MOS enabled, only its
+second term. The unweighted valid-frame denominator is unchanged.
+
 `quality_weighting.wer_weight` and `mos_weight` become the head-loss
 coefficients `lambda_I` and `lambda_Q`, both defaulting to 1.0. They must be
 finite and non-negative, with no sum-to-one constraint or normalization.
@@ -64,16 +117,19 @@ and alignment losses retain their configured coefficients.
 Keep both coefficients positive for ordinary two-head training: setting one to
 zero removes that head's direct loss supervision while the inference gate still
 uses its predictions.
+Use `rw_route.experts` to remove an expert from the architecture entirely.
 
 Both heads are `Conv1d(model_dim, n_feats, kernel_size=1)` with independent
 weights and biases, shared input features, and no output activation. At the
 default 512/100 dimensions, the second head adds 51,300 parameters. Training
 uses one shared backbone pass and two projections. The fixed gate adds no
 trainable parameters and does not enter this loss.
+Single-expert training uses one projection on the same shared backbone.
 
 The logger reports per-reward statistics under `quality/intelligibility/*`
 and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
+Only enabled experts produce these metrics.
 
 ## Inference and validation
 
@@ -112,8 +168,8 @@ finite. The defaults are `tau=0.5`, `kappa=4.0`, `gamma=0.5`, and `head=intel`.
 The default exponential strategy exactly preserves the previous
 `sigmoid(kappa*(1-2*t))` rule. `kappa=0` gives constant 50/50 mixing.
 
-`non-blending` evaluates only the selected projection; both heads are still
-trained whenever RW-Route training runs. Other strategies evaluate the two
+`non-blending` evaluates only the selected projection; all enabled heads are
+trained whenever RW-Route training runs. With both experts enabled, other strategies evaluate the two
 projections on one shared hidden representation (constant ratios 0 and 1 also
 skip the unused projection). The solver updates `x_next = x + dt * v_route`.
 Routing uses actual flow times, including nonuniform tapered schedules.
@@ -151,7 +207,8 @@ output = model.synthesise(
 ```
 
 Per-call overrides leave the cached model defaults unchanged. Explicit routing
-overrides require an RW-Route checkpoint; single-head checkpoints reject them.
+overrides require an RW-Route checkpoint; legacy single-head checkpoints reject them.
+For a single-expert RW-Route checkpoint, overrides must select its available head.
 No WER/MOS metadata or retraining is needed to change inference strategy.
 These schedules remain hypotheses to compare through speech evaluation.
 
@@ -162,8 +219,9 @@ including streaming-window training) support RW-Route.
 ## Checkpoints
 
 The original `generator.estimator.proj_out` becomes the intelligibility head;
-`generator.estimator.proj_out_quality` is the new quality head. Existing
-single-head models retain their original state-dictionary structure.
+`generator.estimator.proj_out_quality` is the quality head. Disabled experts
+have no parameters or state-dictionary entries. Legacy single-head models
+retain their original state-dictionary structure.
 
 For a single-head warm start, use the existing `pretrained_ckpt` option:
 
@@ -172,18 +230,22 @@ python momovoice/train.py experiment=emilia-20k \
   pretrained_ckpt=/path/single_head.ckpt
 ```
 
-Loading single-head weights copies the original projection into both
-independent heads. Initially, the blend reproduces the original velocity.
-Use a weights-only warm start when changing architecture; do not resume the
-single-head optimizer state. The generator-only warm-start helper also copies
-both projections.
+Weights-only warm starts retain any matching enabled expert. If an enabled
+head is entirely absent, they clone the available complete projection into it;
+partially saved heads remain errors in strict mode. Disabled head tensors are
+dropped. Both full-model and generator-only warm starts support legacy,
+WER-only, MOS-only, and two-expert sources. A legacy warm start therefore
+initializes all enabled experts to the original velocity.
+Use a weights-only warm start when changing expert selection; do not resume
+optimizer state from a different architecture.
 
 RW-Route checkpoints save the configured sampling defaults in model hyperparameters
-and preserve both heads. Normal checkpoint loading restores the correct
+along with expert selection, and preserve all enabled heads. Normal checkpoint loading restores the correct
 architecture and blend automatically; existing inference entry points need
 no new reward inputs or gate-fitting step.
 Earlier RW-Route checkpoints without the new strategy fields default to
 `exp-blend` with `tau=0.5` and their saved `kappa`.
+Earlier RW-Route checkpoints without expert switches keep both experts enabled.
 Older checkpoints without an RW-Route configuration still load as single-head
 models; the new branch default applies to newly configured training runs.
 
@@ -196,3 +258,6 @@ sampling, classifier-free guidance, streaming, and checkpoint migration and
 restoration, all five routing strategies, crossover boundaries, single-head
 projection selection, and independent per-request overrides. These checks validate behavior; they do not establish a speech
 quality improvement without training and evaluating a model.
+`tests/test_reward_experts.py` additionally checks physical head removal,
+single-reward training and gradients, distributed statistics, inference,
+checkpoint restoration, and warm starts between expert selections.

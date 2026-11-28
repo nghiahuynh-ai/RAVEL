@@ -8,6 +8,7 @@ import torch
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
 from momovoice.models.components.generator import Generator
 from momovoice.models.components.reward_conditioning import validate_reward_bins
+from momovoice.models.components.reward_experts import RewardExperts
 from momovoice.models.components.sampling import TaperedStepSizeScheduler
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.pylogger import get_pylogger
@@ -39,7 +40,8 @@ class BASECFM(torch.nn.Module, ABC):
         style_dropout=False,
         reward_num_bins=0,
         rw_route=False,
-        rw_route_loss_weights=(1.0, 1.0),
+        rw_route_loss_weights=None,
+        rw_route_experts=None,
     ):
         super().__init__()
         self.n_feats = n_feats
@@ -48,10 +50,14 @@ class BASECFM(torch.nn.Module, ABC):
         self.reward_num_bins = reward_num_bins
         if not isinstance(rw_route, bool):
             raise ValueError("rw_route must be a boolean.")
-        if len(rw_route_loss_weights) != 2 or not all(
+        self.reward_experts = RewardExperts.from_options(rw_route_experts)
+        count = len(self.reward_experts.names)
+        if rw_route_loss_weights is None:
+            rw_route_loss_weights = (1.0,) * count
+        if len(rw_route_loss_weights) != count or not all(
             math.isfinite(value) and value >= 0 for value in rw_route_loss_weights
         ):
-            raise ValueError("RW-Route loss weights must be two finite non-negative values.")
+            raise ValueError(f"RW-Route loss weights must contain {count} finite non-negative values.")
         self.rw_route = rw_route
         self.rw_route_loss_weights = tuple(rw_route_loss_weights)
         self.last_route_metrics = {}
@@ -185,8 +191,9 @@ class BASECFM(torch.nn.Module, ABC):
             if reward_bins is not None:
                 raise ValueError("RW-Route and MIRO reward conditioning are mutually exclusive.")
             if self.training:
-                if sample_weights is None or sample_weights.shape != (x.shape[0], 2):
-                    raise ValueError("RW-Route training requires sample_weights with shape (batch, 2).")
+                count = len(self.reward_experts.names)
+                if sample_weights is None or sample_weights.shape != (x.shape[0], count):
+                    raise ValueError(f"RW-Route training requires sample_weights with shape (batch, {count}).")
                 return {"return_heads": True}
             if sample_weights is not None:
                 raise ValueError("RW-Route validation uses unweighted blended predictions; omit sample_weights.")
@@ -351,14 +358,16 @@ class BASECFM(torch.nn.Module, ABC):
 
     def _flow_matching_loss(self, velocity, target, mask, sample_weights=None):
         if self.rw_route and self.training:
-            intelligibility, quality = velocity
-            loss_i = self._masked_flow_loss(intelligibility, target, mask, sample_weights[:, 0])
-            loss_q = self._masked_flow_loss(quality, target, mask, sample_weights[:, 1])
+            if not isinstance(velocity, (tuple, list)) or len(velocity) != len(self.reward_experts.names):
+                raise ValueError("RW-Route training requires one velocity per enabled reward expert.")
+            losses = [
+                self._masked_flow_loss(prediction, target, mask, sample_weights[:, index])
+                for index, prediction in enumerate(velocity)
+            ]
             self.last_route_metrics = {
-                "intelligibility_loss": loss_i.detach(),
-                "quality_loss": loss_q.detach(),
+                f"{name}_loss": loss.detach() for name, loss in zip(self.reward_experts.metrics, losses)
             }
-            return self.rw_route_loss_weights[0] * loss_i + self.rw_route_loss_weights[1] * loss_q
+            return sum(coefficient * loss for coefficient, loss in zip(self.rw_route_loss_weights, losses))
         # Validation measures the deployed blend with ordinary, unweighted MSE.
         self.last_route_metrics = {}
         return self._masked_flow_loss(velocity, target, mask, sample_weights)
@@ -451,8 +460,9 @@ class FlowMatchingGenerator(BASECFM):
         reward_num_bins=0,
         rw_route=False,
         rw_route_kappa=4.0,
-        rw_route_loss_weights=(1.0, 1.0),
+        rw_route_loss_weights=None,
         rw_route_sampling=None,
+        rw_route_experts=None,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -464,6 +474,7 @@ class FlowMatchingGenerator(BASECFM):
             reward_num_bins=reward_num_bins,
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
+            rw_route_experts=rw_route_experts,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -476,6 +487,7 @@ class FlowMatchingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_kappa=rw_route_kappa,
             rw_route_sampling=rw_route_sampling,
+            rw_route_experts=self.reward_experts,
             **generator_params,
         )
 
@@ -509,8 +521,9 @@ class CFMForcingGenerator(BASECFM):
         reward_num_bins=0,
         rw_route=False,
         rw_route_kappa=4.0,
-        rw_route_loss_weights=(1.0, 1.0),
+        rw_route_loss_weights=None,
         rw_route_sampling=None,
+        rw_route_experts=None,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -522,6 +535,7 @@ class CFMForcingGenerator(BASECFM):
             reward_num_bins=reward_num_bins,
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
+            rw_route_experts=rw_route_experts,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -575,6 +589,7 @@ class CFMForcingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_kappa=rw_route_kappa,
             rw_route_sampling=rw_route_sampling,
+            rw_route_experts=self.reward_experts,
             **generator_kwargs,
         )
 

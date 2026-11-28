@@ -18,11 +18,11 @@ def iter_filelist(filelist_path, split_char="|"):
             if not line:
                 continue
             fields = [field.strip() for field in line.split(split_char)]
-            if len(fields) not in (4, 6) or not all(fields):
+            if len(fields) not in (4, 6) or not all(fields[:4]):
                 raise ValueError(
                     f"Invalid metadata at {filelist_path}:{line_number}. "
                     "Expected audio_path|speaker_emb_path.npy|style_emb_path.npy|text"
-                    " optionally followed by |wer|mos (both scores are required)."
+                    " optionally followed by |wer|mos (unused score columns may be empty)."
                 )
             for name, path in (("speaker embedding", fields[1]), ("style embedding", fields[2])):
                 # splitext matches Path.suffix here but skips building a Path per line;
@@ -32,6 +32,8 @@ def iter_filelist(filelist_path, split_char="|"):
                         f"Invalid {name} path at {filelist_path}:{line_number}. Expected a .npy file."
                     )
             for name, score in zip(("WER", "MOS"), fields[4:]):
+                if not score:
+                    continue
                 try:
                     finite = math.isfinite(float(score))
                 except ValueError:
@@ -47,6 +49,13 @@ def iter_filelist(filelist_path, split_char="|"):
 def parse_filelist(filelist_path, split_char="|"):
     """Read metadata with optional raw ``wer|mos`` quality columns."""
     return list(iter_filelist(filelist_path, split_char))
+
+
+def quality_scores_from_metadata(fields):
+    """Keep fixed WER/MOS column positions, with blank scores represented by None."""
+    if len(fields) != 6:
+        return None, None
+    return tuple(float(value) if value is not None and value != "" else None for value in fields[4:])
 
 
 def load_embedding_vector(embedding_path, name):
@@ -93,17 +102,18 @@ def stack_style_vectors(style_vectors):
 
 
 def stack_quality_scores(batch):
-    """Collate complete raw score pairs, preserving unscored legacy batches."""
-    scores = [(item.get("wer"), item.get("mos")) for item in batch]
-    if any((wer is None) != (mos is None) for wer, mos in scores):
-        raise ValueError("WER and MOS must both be provided for each scored sample.")
-    present = [wer is not None for wer, _ in scores]
-    if not any(present):
-        return None, None
-    if not all(present):
-        raise ValueError("Cannot mix samples with and without WER/MOS scores in a batch.")
-    wer = torch.tensor([pair[0] for pair in scores], dtype=torch.float32)
-    mos = torch.tensor([pair[1] for pair in scores], dtype=torch.float32)
-    if not torch.isfinite(wer).all() or not torch.isfinite(mos).all():
-        raise ValueError("WER and MOS scores must be finite float32 values.")
-    return wer, mos
+    """Collate each available score column independently; active experts require it."""
+    columns = []
+    for name in ("wer", "mos"):
+        values = [item.get(name) for item in batch]
+        present = [value is not None for value in values]
+        if not any(present):
+            columns.append(None)
+            continue
+        if not all(present):
+            raise ValueError(f"Cannot mix samples with and without {name.upper()} scores in a batch.")
+        scores = torch.tensor(values, dtype=torch.float32)
+        if not torch.isfinite(scores).all():
+            raise ValueError(f"{name.upper()} scores must be finite float32 values.")
+        columns.append(scores)
+    return tuple(columns)

@@ -373,6 +373,14 @@ sigmoid, weight clipping, or weight normalization is applied to the EAWM weights
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
 
+Select reward experts with `model.rw_route.experts.wer` and
+`model.rw_route.experts.mos` (both default to `true`). Set `mos=false` for a
+WER-only model or `wer=false` for a MOS-only model. A disabled expert has no
+projection or loss. Only enabled scores are required: keep the six-column
+order and leave the unused score blank (`...|0.12|` or `...||4.3`). A single
+expert supplies the full inference velocity automatically. At least one
+expert must stay enabled. See [expert configuration](docs/rw_route.md#choose-reward-experts).
+
 Inference supports `non-blending` (`intel` or `nat`), `constant-blending`
 (`gamma`), `hard-switching` (`tau`), `linear-blend` (`tau`), and `exp-blend`
 (`tau`, `kappa`). Select with `--rw-route-strategy` in the generation CLIs or

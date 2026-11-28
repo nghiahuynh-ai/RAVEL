@@ -103,7 +103,7 @@ def test_scored_metadata_preserves_transcript_vectors_and_source_basename(tmp_pa
         "style_vector_path": "style.npy",
     }]
 
-    for suffix in ("", "|0.12|4.3"):
+    for suffix in ("", "|0.12|4.3", "|0.12|", "||4.3"):
         text_file.write_text(f"{metadata}{suffix}\n", encoding="utf-8")
         assert generate_by_metadata.load_texts(args) == expected
 

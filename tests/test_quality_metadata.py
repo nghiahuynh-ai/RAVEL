@@ -46,12 +46,12 @@ def test_quality_filelist_rejects_invalid_scores_with_line_context(tmp_path, sco
     assert f"{filelist}:2" in str(error.value)
 
 
-@pytest.mark.parametrize("suffix", ["|0.1", "|0.1|", "||4.0", "|0.1|4.0|extra"])
-def test_quality_filelist_requires_complete_score_pair(tmp_path, suffix):
+@pytest.mark.parametrize("suffix", ["|0.1", "|0.1|4.0|extra"])
+def test_quality_filelist_requires_fixed_score_columns(tmp_path, suffix):
     filelist = tmp_path / "partial.txt"
     filelist.write_text(f"audio.wav|speaker.npy|style.npy|text{suffix}\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="both scores are required"):
+    with pytest.raises(ValueError, match="Expected audio_path"):
         parse_filelist(filelist)
 
 
@@ -96,10 +96,33 @@ def test_quality_scores_flow_from_metadata_to_batch(tmp_path, monkeypatch, datas
     "scores,error",
     [
         ([{"wer": 0.1, "mos": 4.0}, {}], "Cannot mix samples"),
-        ([{"wer": 0.1, "mos": None}], "must both be provided"),
+        ([{"wer": 0.1, "mos": 4.0}, {"wer": 0.2, "mos": None}], "Cannot mix samples"),
     ],
 )
-def test_quality_collate_rejects_missing_score_pairs(collate_class, scores, error):
+def test_quality_collate_rejects_incomplete_score_columns(collate_class, scores, error):
     # Scores are checked before audio/text collation, yielding a useful data error.
     with pytest.raises(ValueError, match=error):
         collate_class()(scores)
+
+
+@pytest.mark.parametrize("expert", ["wer", "mos"])
+@pytest.mark.parametrize(
+    "dataset_class,collate_class", [(TextMelDataset, TextMelBatchCollate), (MelDataset, MelBatchCollate)]
+)
+def test_single_reward_metadata_reaches_batch_without_dummy_scores(
+    tmp_path, monkeypatch, expert, dataset_class, collate_class
+):
+    filelist = tmp_path / "single_reward.txt"
+    suffixes = ["|0.15|", "|0.8|"] if expert == "wer" else ["||2.0", "||4.5"]
+    filelist.write_text("".join(f"{i}.wav|speaker.npy|style.npy|text{suffix}\n" for i, suffix in enumerate(suffixes)))
+    monkeypatch.setattr(dataset_class, "get_mel", lambda self, path: torch.ones(3, int(path[0]) + 2))
+    kwargs = {}
+    if dataset_class is TextMelDataset:
+        kwargs["cleaners"] = ["english_cleaners2"]
+        monkeypatch.setattr(dataset_class, "get_text", lambda *args, **kwargs: (torch.tensor([1, 2]), "text"))
+        monkeypatch.setattr(dataset_class, "get_speaker_vector", lambda *args: torch.ones(3))
+        monkeypatch.setattr(dataset_class, "get_style_vector", lambda *args: torch.ones(2))
+    dataset = dataset_class(filelist, **kwargs)
+    batch = collate_class()(sorted(list(dataset), key=lambda item: item["filepath"]))
+    torch.testing.assert_close(batch[expert], torch.tensor([0.15, 0.8] if expert == "wer" else [2.0, 4.5]))
+    assert batch["mos" if expert == "wer" else "wer"] is None

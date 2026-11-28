@@ -22,6 +22,7 @@ from torch import nn
 from x_transformers.x_transformers import apply_rotary_pos_emb
 
 from momovoice.models.components.sampling import RWRouteSampling
+from momovoice.models.components.reward_experts import RewardExperts
 
 
 mel_basis_cache = {}
@@ -848,6 +849,7 @@ class Generator(nn.Module):
         rw_route=False,
         rw_route_kappa=4.0,
         rw_route_sampling=None,
+        rw_route_experts=None,
     ):
         super().__init__()
         if not isinstance(reward_num_bins, int) or isinstance(reward_num_bins, bool) or reward_num_bins < 0:
@@ -865,7 +867,15 @@ class Generator(nn.Module):
         self.local_time_conditioning = local_time_conditioning
         self.reward_num_bins = reward_num_bins
         self.rw_route = rw_route
+        self.reward_experts = RewardExperts.from_options(rw_route_experts)
         self.rw_route_sampling = RWRouteSampling(kappa=rw_route_kappa).with_overrides(rw_route_sampling)
+        if rw_route and len(self.reward_experts.heads) == 1:
+            head = self.reward_experts.heads[0]
+            selected = self.rw_route_sampling.single_head
+            if selected is not None and selected != head:
+                raise ValueError(f"RW-Route head {selected!r} is disabled; the only enabled head is {head!r}.")
+            # One expert always supplies the full velocity; no blend attenuation.
+            self.rw_route_sampling = self.rw_route_sampling.with_overrides({"strategy": "non-blending", "head": head})
 
         self.time_embed = TimestepEmbedding(self.model_dim)
         self.speaker_projection = nn.Linear(spk_emb_dim, self.model_dim) if spk_emb_dim else None
@@ -895,10 +905,14 @@ class Generator(nn.Module):
         )
 
         self.norm_out = AdaLayerNorm_Final(self.model_dim)
-        self.proj_out = nn.Conv1d(self.model_dim, out_channels, kernel_size=1)
+        self.proj_out = (
+            nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if not rw_route or self.reward_experts.wer else None
+        )
         # Keep the original projection name for legacy checkpoints; in RW-Route
         # it is the intelligibility head. Only the quality projection is new.
-        self.proj_out_quality = nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if rw_route else None
+        self.proj_out_quality = (
+            nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if rw_route and self.reward_experts.mos else None
+        )
 
         self.initialize_weights()
 
@@ -926,11 +940,10 @@ class Generator(nn.Module):
 
         nn.init.constant_(self.norm_out.linear.weight, 0)
         nn.init.constant_(self.norm_out.linear.bias, 0)
-        nn.init.constant_(self.proj_out.weight, 0)
-        nn.init.constant_(self.proj_out.bias, 0)
-        if self.proj_out_quality is not None:
-            nn.init.constant_(self.proj_out_quality.weight, 0)
-            nn.init.constant_(self.proj_out_quality.bias, 0)
+        for projection in (self.proj_out, self.proj_out_quality):
+            if projection is not None:
+                nn.init.constant_(projection.weight, 0)
+                nn.init.constant_(projection.bias, 0)
 
     @property
     def rw_route_kappa(self):
@@ -938,23 +951,49 @@ class Generator(nn.Module):
 
     def resolve_rw_route_sampling(self, options=None):
         if options is not None and not self.rw_route:
-            raise ValueError("RW-Route sampling options require a two-head RW-Route checkpoint.")
-        return self.rw_route_sampling.with_overrides(options)
+            raise ValueError("RW-Route sampling options require an RW-Route reward-expert checkpoint.")
+        routing = self.rw_route_sampling.with_overrides(options)
+        if self.rw_route and len(self.reward_experts.heads) == 1:
+            head = self.reward_experts.heads[0]
+            if routing.single_head != head:
+                raise ValueError(
+                    f"Only RW-Route head {head!r} is enabled. Select that head with non-blending; "
+                    "blending and switching between heads require both reward experts."
+                )
+        return routing
 
     def configure_rw_route_sampling(self, **options):
         """Change defaults for subsequent calls (e.g. a command-line run)."""
         self.rw_route_sampling = self.resolve_rw_route_sampling(options)
 
-    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # A single-head warm start must initialize BOTH independent readouts.
-        # Preserve distinct heads when resuming RW-Route; partial quality-head
-        # state is left to the usual strict-loading checks.
-        quality_keys = [prefix + "proj_out_quality." + name for name in ("weight", "bias")]
-        original_keys = [prefix + "proj_out." + name for name in ("weight", "bias")]
-        if self.rw_route and not any(key in state_dict for key in quality_keys):
-            if all(key in state_dict for key in original_keys):
-                for source, destination in zip(original_keys, quality_keys):
+    def prepare_reward_expert_state(self, state_dict, prefix, drop_disabled=False):
+        """Adapt weights-only warm starts while preserving existing expert heads.
+
+        Clone a complete readout when an enabled expert has no saved readout.
+        Partial heads are left for strict loading to reject. Only explicit warm
+        starts drop disabled projections; ordinary checkpoint loading stays strict.
+        """
+        if not self.rw_route:
+            return
+        keys = {
+            "wer": [prefix + "proj_out." + name for name in ("weight", "bias")],
+            "mos": [prefix + "proj_out_quality." + name for name in ("weight", "bias")],
+        }
+        for name in self.reward_experts.names:
+            destinations = keys[name]
+            sources = keys["mos" if name == "wer" else "wer"]
+            if not any(key in state_dict for key in destinations) and all(
+                key in state_dict and torch.is_tensor(state_dict[key]) for key in sources
+            ):
+                for source, destination in zip(sources, destinations):
                     state_dict[destination] = state_dict[source].clone()
+        if drop_disabled:
+            for name in set(keys) - set(self.reward_experts.names):
+                for key in keys[name]:
+                    state_dict.pop(key, None)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        self.prepare_reward_expert_state(state_dict, prefix)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(
@@ -1108,23 +1147,22 @@ class Generator(nn.Module):
         if self.reward_num_bins:
             x = x[:, 2:]
         x = x.transpose(1, 2)
-        # A single-head inference request evaluates only that projection.
-        # Training always requests both heads, independent of sampling settings.
-        if self.rw_route and not return_heads and routing.single_head is not None:
-            projection = self.proj_out if routing.single_head == "intel" else self.proj_out_quality
-            velocity = projection(x)
-            return velocity * mask if mask is not None else velocity
-        intelligibility = self.proj_out(x)
-        if mask is not None:
-            intelligibility = intelligibility * mask
         if not self.rw_route:
-            return intelligibility
+            velocity = self.proj_out(x)
+            return velocity * mask if mask is not None else velocity
 
-        quality = self.proj_out_quality(x)
+        # Training requests every enabled expert. A non-blending inference call
+        # evaluates only its selected projection, including single-expert models.
+        heads = self.reward_experts.heads if return_heads or routing.single_head is None else (routing.single_head,)
+        projections = {"intel": self.proj_out, "nat": self.proj_out_quality}
+        velocities = tuple(projections[head](x) for head in heads)
         if mask is not None:
-            quality = quality * mask
+            velocities = tuple(velocity * mask for velocity in velocities)
         if return_heads:
-            return intelligibility, quality
+            return velocities
+        if len(velocities) == 1:
+            return velocities[0]
+        intelligibility, quality = velocities
 
         # Use raw flow time, not the speaker/style-modulated embedding or the
         # solver step index. Streaming uses one flow time per acoustic frame.

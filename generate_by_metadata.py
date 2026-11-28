@@ -365,7 +365,7 @@ def load_texts(args) -> list[dict]:
                 fields = [field.strip() for field in line.split("|")]
                 if len(fields) in (4, 6):
                     audio_path, speaker_vector_path, style_vector_path, line = fields[:4]
-                    if not all(fields):
+                    if not all(fields[:4]):
                         raise ValueError(
                             f"Invalid metadata at {text_path}:{line_number}. "
                             "Expected audio_path|speaker.npy|style.npy|text, optionally followed by |wer|mos."

@@ -260,7 +260,7 @@ def test_invalid_sampling_options_fail_before_generation(options):
 
 def test_explicit_route_selection_rejects_single_head_checkpoint():
     model = build_eawm_model().eval()
-    with pytest.raises(ValueError, match="two-head"):
+    with pytest.raises(ValueError, match="RW-Route"):
         model.generator.estimator.configure_rw_route_sampling(strategy="non-blending", head="intel")
 
 

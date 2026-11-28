@@ -58,7 +58,7 @@ def source_path_from_line(line: str) -> str | None:
     else with a separator is ``source_path|text``. Plain text lines have no source audio.
     """
     fields = [field.strip() for field in line.split("|")]
-    if len(fields) in (4, 6) and all(fields):
+    if len(fields) in (4, 6) and all(fields[:4]):
         return fields[0]
     if len(fields) > 1:
         return line.rsplit("|", 1)[0].strip() or None

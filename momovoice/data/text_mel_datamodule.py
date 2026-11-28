@@ -17,6 +17,7 @@ from momovoice.data.filelist import (
     load_style_vector,
     parse_filelist,
     stack_quality_scores,
+    quality_scores_from_metadata,
     stack_speaker_vectors,
     stack_style_vectors,
 )
@@ -205,7 +206,7 @@ class TextMelDataset(torch.utils.data.Dataset):
 
     def get_datapoint(self, metadata):
         filepath, speaker_vector_path, style_vector_path, text = metadata[:4]
-        wer, mos = (float(value) for value in metadata[4:]) if len(metadata) == 6 else (None, None)
+        wer, mos = quality_scores_from_metadata(metadata)
         text, cleaned_text = self.get_text(
             text,
             add_blank=self.add_blank,

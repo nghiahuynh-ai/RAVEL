@@ -7,7 +7,7 @@ import torchaudio.transforms as T
 from lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
-from momovoice.data.filelist import parse_filelist, stack_quality_scores
+from momovoice.data.filelist import parse_filelist, quality_scores_from_metadata, stack_quality_scores
 from momovoice.utils.audio import mel_spectrogram_torchaudio
 
 
@@ -131,9 +131,7 @@ class MelDataset(torch.utils.data.Dataset):
 
     def get_datapoint(self, filepath_and_text):
         filepath = filepath_and_text[0]
-        wer, mos = (
-            (float(value) for value in filepath_and_text[4:]) if len(filepath_and_text) == 6 else (None, None)
-        )
+        wer, mos = quality_scores_from_metadata(filepath_and_text)
         mel = self.get_mel(filepath)
         return {"y": mel, "filepath": filepath, "wer": wer, "mos": mos}
 

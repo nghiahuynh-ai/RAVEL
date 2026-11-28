@@ -43,13 +43,13 @@ reward_conditioning:
   negative_bins: null # Default [0, 0].
   guidance_scale: 1.0 # MIRO omega: (1 + omega) * v(high) - omega * v(low).
 # Shared reward-weight calculator, used by RW-Route and single-head baselines.
-# With RW-Route enabled this computes separate WER/MOS weights for the two
+# With RW-Route enabled this computes separate weights for the enabled expert
 # head losses; it does not add a second loss or a mixed-reward weight.
 # EAWM uses f(r) * exp(beta * x), with x chosen as advantage A or reward r.
 # The raw weights multiply only training FM loss; validation stays unweighted.
 # MIRO conditioning and quality loss weighting are mutually exclusive.
 quality_weighting:
-  enabled: true # Required by RW-Route; computes w_I and w_Q during training only.
+  enabled: true # Required by RW-Route; computes selected reward weights during training only.
   method: eawm # eawm | pawm; PAWM remains the fallback for older checkpoints.
   use_reward_factor: true # EAWM only: true gives f(r)=r; false gives f(r)=1.
   exponential_input: advantage # EAWM only: advantage | reward (per reward with RW-Route).
@@ -65,6 +65,10 @@ quality_weighting:
 # unweighted configured inference velocity; inference needs no scores or gate training.
 rw_route:
   enabled: true # Branch default; disable explicitly for single-head EAWM/PAWM or MIRO.
+  experts: # At least one must be enabled. Disabled experts have no projection or loss.
+    wer: true # Intelligibility (intel); requires WER during training.
+    mos: true # Naturalness (nat); requires MOS during training.
+  # A single enabled expert supplies the full inference velocity automatically.
   strategy: exp-blend # non-blending | constant-blending | hard-switching | linear-blend | exp-blend
   head: intel # non-blending only: intel | nat (MOS/quality head).
   gamma: 0.5 # constant-blending: gamma*v_intel + (1-gamma)*v_nat.

@@ -6,6 +6,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from momovoice.models.components.reward_experts import RewardExperts
+
 
 class QualityWeighting(nn.Module):
     def __init__(
@@ -22,6 +24,7 @@ class QualityWeighting(nn.Module):
         *,
         alpha=None,
         separate_rewards=False,
+        reward_experts=None,
     ):
         super().__init__()
         # Keep old checkpoint/config keywords and positional calls compatible.
@@ -44,6 +47,9 @@ class QualityWeighting(nn.Module):
             raise ValueError("separate_rewards must be a boolean.")
         if separate_rewards and method != "eawm":
             raise ValueError("RW-Route requires quality_weighting.method=eawm.")
+        if reward_experts is not None and not separate_rewards:
+            raise ValueError("Reward expert selection requires separate_rewards=True.")
+        self.reward_experts = RewardExperts.from_options(reward_experts)
         # RW-Route uses independent loss coefficients. Retain the normalized
         # reward-mixture defaults for single-head configurations/checkpoints.
         if wer_weight is None:
@@ -86,21 +92,30 @@ class QualityWeighting(nn.Module):
         sizes = [torch.empty_like(size) for _ in range(world_size)]
         dist.all_gather(sizes, size)
         sizes = [int(value.item()) for value in sizes]
-        padded = scores.new_zeros((max(sizes), 2))
+        padded = scores.new_zeros((max(sizes), scores.shape[1]))
         padded[: scores.shape[0]] = scores
         gathered = [torch.empty_like(padded) for _ in sizes]
         dist.all_gather(gathered, padded)
         offset = sum(sizes[: dist.get_rank()])
         return torch.cat([value[:length] for value, length in zip(gathered, sizes)]), offset
 
-    def forward(self, wer, mos):
-        wer = torch.as_tensor(wer, device=self._device.device, dtype=torch.float32).detach()
-        mos = torch.as_tensor(mos, device=self._device.device, dtype=torch.float32).detach()
-        if wer.ndim != 1 or wer.numel() == 0 or mos.shape != wer.shape:
-            raise ValueError("WER and MOS must have the same nonempty shape (batch,).")
-        if not torch.isfinite(wer).all() or not torch.isfinite(mos).all():
-            raise ValueError("WER and MOS must contain only finite scores.")
-        scores = torch.stack(((1.0 - wer).clamp(0.0, 1.0), ((mos - 1.0) / 4.0).clamp(0.0, 1.0)), dim=-1)
+    def forward(self, wer=None, mos=None):
+        names = self.reward_experts.names if self.separate_rewards else ("wer", "mos")
+        label = " and ".join(name.upper() for name in names)
+        supplied = {"wer": wer, "mos": mos}
+        columns = []
+        for name in names:
+            if supplied[name] is None:
+                raise ValueError(f"Quality-weighted training requires {label} for every sample.")
+            score = torch.as_tensor(supplied[name], device=self._device.device, dtype=torch.float32).detach()
+            if score.ndim != 1 or score.numel() == 0 or (columns and score.shape != columns[0].shape):
+                raise ValueError(f"{label} must have the same nonempty shape (batch,).")
+            if not torch.isfinite(score).all():
+                raise ValueError(f"{label} must contain only finite scores.")
+            reward = 1.0 - score if name == "wer" else (score - 1.0) / 4.0
+            columns.append(reward.clamp(0.0, 1.0))
+        scores = torch.stack(columns, dim=-1)
+        batch_size = scores.shape[0]
         scores, offset = self._gather_scores(scores)
         # RW-Route keeps [intelligibility, quality] separate. Its fixed WER/MOS
         # coefficients weight the two losses, never the rewards or advantages.
@@ -131,13 +146,12 @@ class QualityWeighting(nn.Module):
                     "EAWM produced non-finite weights in float32. Reduce quality_weighting.beta. "
                     "Weights are not clipped or normalized because that changes the requested objective."
                 )
-        local_weights = weights[offset : offset + wer.shape[0]]
+        local_weights = weights[offset : offset + batch_size]
         self.last_metrics = {
-            "wer_weight": rewards.new_tensor(self.wer_weight),
-            "mos_weight": rewards.new_tensor(self.mos_weight),
+            f"{name}_weight": rewards.new_tensor(getattr(self, f"{name}_weight")) for name in names
         }
         if self.separate_rewards:
-            for index, name in enumerate(("intelligibility", "quality")):
+            for index, name in enumerate(self.reward_experts.metrics):
                 metrics = self._weight_metrics(rewards[:, index], weights[:, index], variance[index])
                 self.last_metrics.update({f"{name}/{key}": value for key, value in metrics.items()})
         else:
