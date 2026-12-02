@@ -382,20 +382,12 @@ expert supplies the full inference velocity automatically. At least one
 expert must stay enabled. See [expert configuration](docs/rw_route.md#choose-reward-experts).
 
 Inference supports `non-blending` (`intel` or `nat`), `constant-blending`
-(`gamma`), `hard-switching` (`tau`), `linear-blend` (`tau`), `exp-blend`
-(`tau`, `kappa`), and `oscillation` (`cycles`). Select with `--rw-route-strategy` in the generation CLIs or
+(`gamma`), `hard-switching` (`tau`), `linear-blend` (`tau`), and `exp-blend`
+(`tau`, `kappa`). Select with `--rw-route-strategy` in the generation CLIs or
 the Streamlit playground's **Reward head sampling** control. The default
 `exp-blend` uses `g(t) = sigmoid(2*kappa*(tau-t))`, with `tau=0.5` and `kappa=4`,
 preserving the original gate. For linear/exponential blending, `tau` is the
 50/50 crossover. No gate training or inference-time reward scores are needed.
-For oscillation, append `--rw-route-strategy oscillation --rw-route-cycles 3`
-to a generation command. Integer `cycles=N` gives `N+0.5` sine/cosine cycles
-per head, with decreasing intel peaks and increasing nat peaks. The two
-coefficients and the resulting velocity are **not normalized**. `cycles=0`
-gives one half-cycle; the default is `3`. Both experts are required for an
-explicit oscillation override. Set the saved defaults through
-`model.rw_route.strategy=oscillation model.rw_route.cycles=3`, or use a
-per-call `rw_route_sampling={"strategy": "oscillation", "cycles": 3}` override.
 See [RW-Route options and examples](docs/rw_route.md#inference-and-validation)
 for all flags, formulas, per-call Python overrides, and checkpoint behavior.
 

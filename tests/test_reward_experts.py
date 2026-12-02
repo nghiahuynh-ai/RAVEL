@@ -168,7 +168,6 @@ def test_sampling_overrides_cannot_select_disabled_expert(expert):
         {"strategy": "linear-blend"},
         {"strategy": "hard-switching"},
         {"strategy": "constant-blending", "gamma": 0.5},
-        {"strategy": "oscillation", "cycles": 3},
     ):
         with pytest.raises(ValueError, match="Only RW-Route head"):
             estimator.resolve_rw_route_sampling(options)

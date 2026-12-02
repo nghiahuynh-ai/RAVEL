@@ -29,8 +29,6 @@ ROUTES = [
     {"strategy": "hard-switching", "tau": 0.5},
     {"strategy": "linear-blend", "tau": 0.25},
     {"strategy": "exp-blend", "tau": 0.25, "kappa": 3.0},
-    {"strategy": "oscillation", "cycles": 0},
-    {"strategy": "oscillation", "cycles": 3},
 ]
 
 
@@ -48,86 +46,6 @@ def reference_gate(time, options):
             return 1 - time / (2 * tau)
         return (1 - time) / (2 * (1 - tau))
     return 1 / (1 + math.exp(2 * options["kappa"] * (time - tau)))
-
-
-def reference_weights(time, options):
-    if options["strategy"] != "oscillation":
-        intel = reference_gate(time, options)
-        return intel, 1 - intel
-    # Independently interpolate the plotted peak table with a half-cosine.
-    cycles = options["cycles"]
-    intel = [1 - j / (2 * (cycles + 1)) if j % 2 == 0 else 0 for j in range(2 * cycles + 2)]
-    nat = list(reversed(intel))
-    position = time * (2 * cycles + 1)
-    j = min(math.floor(position), 2 * cycles)
-    fraction = (1 - math.cos(math.pi * (position - j))) / 2
-    return tuple(values[j] * (1 - fraction) + values[j + 1] * fraction for values in (intel, nat))
-
-
-def reference_velocity(time, options):
-    intel, nat = reference_weights(time, options)
-    return 2 * intel - nat
-
-
-@pytest.mark.parametrize("cycles", [0, 1, 2, 3, 8])
-def test_oscillation_preserves_peak_sequence_endpoints_and_raw_sum(cycles):
-    routing = RWRouteSampling(strategy="oscillation", cycles=cycles)
-    times = torch.arange(2 * cycles + 2) / (2 * cycles + 1)
-    intel, nat = routing.head_weights(times)
-    expected_intel, expected_nat = torch.zeros_like(times), torch.zeros_like(times)
-    expected_intel[::2] = torch.arange(cycles + 1, 0, -1) / (cycles + 1)
-    expected_nat[1::2] = torch.arange(1, cycles + 2) / (cycles + 1)
-    torch.testing.assert_close(intel, expected_intel)
-    torch.testing.assert_close(nat, expected_nat)
-    assert intel[0] == 1 and nat[0] == 0 and intel[-1] == 0 and nat[-1] == 1
-    torch.testing.assert_close(intel[1] + nat[1], torch.tensor(1 / (cycles + 1)))
-    if cycles:
-        assert intel[1] + nat[1] < 1
-
-    times = torch.linspace(0, 1, 501)
-    intel, nat = routing.head_weights(times)
-    assert torch.all((intel >= 0) & (intel <= 1) & (nat >= 0) & (nat <= 1))
-    torch.testing.assert_close(intel, routing.head_weights(1 - times)[1], atol=3e-6, rtol=1e-5)
-    # Cycle count changes amplitudes as well as frequency. The exact integral
-    # of the sum is (N+1)/(2N+1), not one for N>0.
-    torch.testing.assert_close(
-        torch.trapezoid(intel + nat, times), torch.tensor((cycles + 1) / (2 * cycles + 1)), atol=1e-5, rtol=0
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
-@pytest.mark.parametrize("shape", [(), (1,), (2, 3)])
-def test_oscillation_weights_support_scalar_global_local_and_mixed_precision_times(dtype, shape):
-    routing = RWRouteSampling(strategy="oscillation", cycles=3)
-    times = torch.full(shape, 0.5, dtype=dtype)
-    intel, nat = routing.head_weights(times)
-    assert intel.shape == nat.shape == times.shape
-    assert intel.dtype == nat.dtype == torch.float32
-    torch.testing.assert_close(intel, torch.full(shape, 0.25))
-    torch.testing.assert_close(nat, torch.full(shape, 0.25))
-    torch.testing.assert_close(routing.intel_weight(times), intel)
-
-
-@pytest.mark.parametrize("options", ROUTES)
-def test_head_weight_api_matches_independent_reference(options):
-    times = torch.tensor([0, 0.031, 0.13, 0.3, 0.5, 0.79, 0.99, 1])
-    actual = RWRouteSampling(**options).head_weights(times)
-    expected = torch.tensor([reference_weights(float(time), options) for time in times])
-    torch.testing.assert_close(actual[0], expected[:, 0])
-    torch.testing.assert_close(actual[1], expected[:, 1])
-
-
-@pytest.mark.parametrize("local", [False, True])
-def test_oscillation_does_not_normalize_coefficients_or_velocity(local):
-    model = estimator(local_time_conditioning=local).eval()
-    constant_heads(model, 3, 6)
-    time = torch.full((1, 4) if local else (1,), 0.5)
-    result = model(
-        torch.zeros(1, 3, 4), None, time, cond=torch.zeros(1, 4, 4),
-        rw_route_sampling={"strategy": "oscillation", "cycles": 3},
-    )
-    # Both coefficients are 1/4 at the midpoint: 3/4 + 6/4 = 2.25.
-    torch.testing.assert_close(result, torch.full_like(result, 2.25))
 
 
 @pytest.mark.parametrize("tau", [0.2, 0.5, 0.8])
@@ -167,7 +85,7 @@ def test_each_strategy_uses_actual_global_or_frame_time_and_padding(options, loc
     x, cond, mask = torch.zeros(5, 3, 5), torch.zeros(5, 4, 5), torch.ones(5, 1, 5)
     mask[1, :, 3:] = 0
     times = torch.tensor([0, 0.25, 0.5, 0.75, 1.0])
-    expected = torch.tensor([reference_velocity(float(time), options) for time in times])
+    expected = torch.tensor([3 * reference_gate(float(time), options) - 1 for time in times])
     if local:
         times = times[None].expand(5, -1)
         expected = expected[None, None]
@@ -272,7 +190,7 @@ def test_all_routes_integrate_correctly_with_cfg_and_streaming(options, mode, sc
     branches = [ConditionBranch(2.0, cond), ConditionBranch(-1.0, cond + 1)]
     actual = flow(cond, mask, 4, temperature=0, guidance=branches, rw_route_sampling=options, **kwargs)
     grid = [0, 0.25, 0.5, 0.75, 1] if scheduler == "uniform" else [0, 7 / 16, 12 / 16, 15 / 16, 1]
-    expected = sum((end - start) * reference_velocity(start, options) for start, end in zip(grid, grid[1:]))
+    expected = sum((end - start) * (3 * reference_gate(start, options) - 1) for start, end in zip(grid, grid[1:]))
     torch.testing.assert_close(actual, (mask * expected).expand_as(actual))
 
 
@@ -295,11 +213,8 @@ def test_synthesis_and_interleaved_streams_keep_overrides_local():
     assert model.generator.estimator.rw_route_sampling == RWRouteSampling()
 
 
-@pytest.mark.parametrize("options", [
-    dict(strategy="linear-blend", head="nat", gamma=0.7, tau=0.3, kappa=2.0),
-    dict(strategy="oscillation", cycles=2),
-])
-def test_checkpoint_restores_new_sampling_defaults(tmp_path, options):
+def test_checkpoint_restores_new_sampling_defaults(tmp_path):
+    options = dict(strategy="linear-blend", head="nat", gamma=0.7, tau=0.3, kappa=2.0)
     model = route_model(rw_route={"enabled": True, **options})
     checkpoint = tmp_path / "route.ckpt"
     torch.save(
@@ -333,13 +248,6 @@ def test_checkpoint_restores_new_sampling_defaults(tmp_path, options):
         {"kappa": float("nan")},
         {"tau": "0.5"},
         {"gamma": True},
-        {"cycles": -1},
-        {"cycles": 1.5},
-        {"cycles": 3.0},
-        {"cycles": True},
-        {"cycles": "3"},
-        {"cycles": float("nan")},
-        {"cycles": float("inf")},
         {"stratgey": "non-blending"},
     ],
 )
@@ -405,17 +313,3 @@ def test_metadata_generation_parser_exposes_routing_options():
         ]
     )
     assert options.rw_route_strategy == "hard-switching" and options.rw_route_tau == 0.7
-
-
-@pytest.mark.parametrize("cycles", [0, 3])
-def test_metadata_cli_configures_oscillation_and_preserves_checkpoint_cycles(cycles):
-    from generate_by_metadata import build_argument_parser
-
-    parser = build_argument_parser()
-    base = ["--momovoice-checkpoint", "model.ckpt", "--output-dir", "outputs"]
-    model = route_model(rw_route={"enabled": True, "strategy": "oscillation", "cycles": 2})
-    configure_sampling(model, parser.parse_args(base))
-    assert model.generator.estimator.rw_route_sampling.cycles == 2
-    options = parser.parse_args(base + ["--rw-route-strategy", "oscillation", "--rw-route-cycles", str(cycles)])
-    configure_sampling(model, options)
-    assert model.generator.estimator.rw_route_sampling == RWRouteSampling(strategy="oscillation", cycles=cycles)

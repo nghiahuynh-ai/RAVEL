@@ -1166,14 +1166,6 @@ class Generator(nn.Module):
 
         # Use raw flow time, not the speaker/style-modulated embedding or the
         # solver step index. Streaming uses one flow time per acoustic frame.
-        if routing.strategy == "oscillation":
-            intel_weight, nat_weight = (weight.to(intelligibility.dtype) for weight in routing.head_weights(flow_time))
-            if self.local_time_conditioning:
-                intel_weight, nat_weight = intel_weight.unsqueeze(1), nat_weight.unsqueeze(1)
-            else:
-                intel_weight, nat_weight = intel_weight[:, None, None], nat_weight[:, None, None]
-            # Preserve the raw schedule amplitudes and velocity magnitudes.
-            return intel_weight * intelligibility + nat_weight * quality
         gate = routing.intel_weight(flow_time).to(intelligibility.dtype)
         gate = gate.unsqueeze(1) if self.local_time_conditioning else gate[:, None, None]
         if routing.strategy == "hard-switching":
