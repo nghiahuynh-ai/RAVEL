@@ -55,6 +55,10 @@ def add_sampling_arguments(parser):
         "--rw-route-kappa", type=float, default=None,
         help="exp-blend sharpness, finite and >=0; default 4. Zero gives 50/50 mixing.",
     )
+    parser.add_argument(
+        "--rw-route-cycles", type=int, default=None,
+        help="oscillation: non-negative integer N, giving N+0.5 cycles per head without normalization; default 3.",
+    )
 
 
 def configure_sampling(model, args):
@@ -63,7 +67,7 @@ def configure_sampling(model, args):
     if scheduler is not None or power is not None:
         model.generator.configure_sampling(scheduler=scheduler, power=power)
     routing = {
-        key: value for key in ("strategy", "head", "gamma", "tau", "kappa")
+        key: value for key in ("strategy", "head", "gamma", "tau", "kappa", "cycles")
         if (value := getattr(args, f"rw_route_{key}", None)) is not None
     }
     if routing:

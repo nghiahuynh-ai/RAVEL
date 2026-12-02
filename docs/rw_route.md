@@ -138,18 +138,22 @@ WER/intelligibility head; `nat` selects the MOS/naturalness head, stored under
 the existing `proj_out_quality` checkpoint name. Sampling uses
 
 \[
-v_{\mathrm{route}}=g(t)v_I+[1-g(t)]v_Q.
+v_{\mathrm{route}}=a_I(t)v_I+a_N(t)v_Q.
 \]
 
-Five strategies are available via `model.rw_route.strategy`:
+The first five strategies below use complementary coefficients
+`a_I(t)=g(t)` and `a_N(t)=1-g(t)`. `oscillation` uses two independent raw
+coefficients, without normalizing either their sum or the velocity.
+Six strategies are available via `model.rw_route.strategy`:
 
-| Strategy | Intel weight `g(t)` | Controls |
+| Strategy | Intel coefficient | Controls |
 |---|---|---|
 | `non-blending` | 1 for `intel`, 0 for `nat` | `head: intel` or `head: nat` |
 | `constant-blending` | `gamma` | `gamma` in [0, 1] |
 | `hard-switching` | 1 if `t <= tau`, 0 otherwise | `tau` in [0, 1] |
 | `linear-blend` | Two linear segments through (0, 1), (tau, 0.5), (1, 0) | `tau` strictly between 0 and 1 |
 | `exp-blend` (default) | `sigmoid(2*kappa*(tau-t))` | `tau` in [0, 1], `kappa >= 0` |
+| `oscillation` | Damped squared-sine/cosine peaks; nat has increasing peaks (formula below) | `cycles`: integer N >= 0; each head performs N+0.5 cycles |
 
 For `linear-blend`, explicitly:
 
@@ -160,13 +164,55 @@ g(t)=\begin{cases}
 \end{cases}
 \]
 
-At `tau=0.5`, the linear schedule is `g(t)=1-t`. For either smooth schedule,
+At `tau=0.5`, the linear schedule is `g(t)=1-t`. For linear and exponential blending,
 `tau` is the equal-contribution crossover: intel dominates before it and nat
 after it (provided `kappa > 0` for exponential blending). It is independent of
 the training loss coefficients and EAWM weights. All numeric controls must be
 finite. The defaults are `tau=0.5`, `kappa=4.0`, `gamma=0.5`, and `head=intel`.
 The default exponential strategy exactly preserves the previous
 `sigmoid(kappa*(1-2*t))` rule. `kappa=0` gives constant 50/50 mixing.
+
+### Oscillation
+
+Set `strategy: oscillation` and `cycles: N` (default `3`). `N` counts complete
+cycles; each head also has a final half-cycle, giving `2*N+1` half-cycle
+intervals over flow time [0, 1]. With `u=(2*N+1)*t`, the exact coefficients are
+
+\[
+a_I(t)=\left(1-\frac{\lfloor(u+1)/2\rfloor}{N+1}\right)
+\cos^2\!\left(\frac{\pi u}{2}\right),\qquad
+a_N(t)=\frac{\lfloor u/2\rfloor+1}{N+1}
+\sin^2\!\left(\frac{\pi u}{2}\right).
+\]
+
+Intel peaks decrease from 1 in increments of `1/(N+1)`; nat peaks increase
+from `1/(N+1)` to 1. The endpoints are exactly `(a_I,a_N)=(1,0)` and `(0,1)`.
+Weights and first derivatives are continuous because amplitude changes occur
+at the associated zero crossings. The implementation evaluates equivalent
+local half-cycle phases in float32 to avoid large trigonometric arguments.
+
+No sum-to-one or vector-norm normalization is applied. For `N=3`, at `t=0.5`
+both coefficients are 0.25, so the velocity is `0.25*v_intel + 0.25*v_nat`.
+`N=0` reduces to one cosine-squared/sine-squared transition; its coefficients
+sum to one naturally. `head`, `gamma`, `tau`, and `kappa` do not affect
+oscillation. Existing defaults and the `exp-blend` strategy name are unchanged.
+
+```yaml
+rw_route:
+  enabled: true
+  experts: {wer: true, mos: true}
+  strategy: oscillation
+  cycles: 3  # 3.5 cycles per head
+```
+
+Both reward experts must be available for an explicit oscillation override.
+The cycle count is independent of the Euler step count: use enough sampling
+steps to resolve the chosen cycles, including on tapered grids. The last Euler
+velocity evaluation occurs before `t=1`; endpoint values describe the continuous
+schedule, not an extra final update. Changing `N` changes both the oscillation
+frequency and the peak amplitudes.
+
+### Generation controls
 
 `non-blending` evaluates only the selected projection; all enabled heads are
 trained whenever RW-Route training runs. With both experts enabled, other strategies evaluate the two
@@ -189,6 +235,7 @@ flags to an existing generation command:
 --rw-route-strategy hard-switching --rw-route-tau 0.3
 --rw-route-strategy linear-blend --rw-route-tau 0.3
 --rw-route-strategy exp-blend --rw-route-tau 0.3 --rw-route-kappa 4
+--rw-route-strategy oscillation --rw-route-cycles 3
 ```
 
 Omitted flags retain checkpoint settings. Use separate output directories for
@@ -201,7 +248,7 @@ Python callers can override settings for a single request, including streaming:
 output = model.synthesise(
     x, x_lengths, n_timesteps=32,
     spk_vectors=speaker, style_vectors=style,
-    rw_route_sampling={"strategy": "linear-blend", "tau": 0.3},
+    rw_route_sampling={"strategy": "oscillation", "cycles": 3},
 )
 # The same rw_route_sampling argument is supported by model.synthesise_stream().
 ```
@@ -255,9 +302,12 @@ models; the new branch default applies to newly configured training runs.
 weighting, distinct head gradients, shared-backbone gradients, padding,
 unweighted validation, global and per-frame gates, uniform and tapered
 sampling, classifier-free guidance, streaming, and checkpoint migration and
-restoration, all five routing strategies, crossover boundaries, single-head
+restoration, all six routing strategies, crossover boundaries, single-head
 projection selection, and independent per-request overrides. These checks validate behavior; they do not establish a speech
 quality improvement without training and evaluating a model.
+Oscillation checks include the plotted peak sequences, half-cycle counts,
+exact endpoints, unnormalized velocity scale, scalar/per-frame times, cycle
+validation, CLI overrides, and checkpoint persistence.
 `tests/test_reward_experts.py` additionally checks physical head removal,
 single-reward training and gradients, distributed statistics, inference,
 checkpoint restoration, and warm starts between expert selections.

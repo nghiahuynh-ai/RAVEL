@@ -8,7 +8,7 @@ from numbers import Integral, Real
 import torch
 
 
-RW_ROUTE_STRATEGIES = ("non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend")
+RW_ROUTE_STRATEGIES = ("non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend", "oscillation")
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,7 @@ class RWRouteSampling:
     gamma: float = 0.5
     tau: float = 0.5
     kappa: float = 4.0
+    cycles: int = 3
 
     def __post_init__(self):
         if self.strategy not in RW_ROUTE_STRATEGIES:
@@ -38,6 +39,8 @@ class RWRouteSampling:
             raise ValueError("rw_route.tau must be strictly between 0 and 1 for linear-blend.")
         if self.kappa < 0:
             raise ValueError("rw_route.kappa must be finite and non-negative.")
+        if isinstance(self.cycles, bool) or not isinstance(self.cycles, Integral) or self.cycles < 0:
+            raise ValueError("rw_route.cycles must be a non-negative integer (N complete cycles plus a final half-cycle).")
 
     def with_overrides(self, options):
         """Resolve an immutable per-call override without changing the model."""
@@ -61,7 +64,9 @@ class RWRouteSampling:
         return None
 
     def intel_weight(self, time):
-        """Return g(t) for global [B] or local [B, T] flow times."""
+        """Return the intel coefficient; oscillation's nat coefficient is not 1-g(t)."""
+        if self.strategy == "oscillation":
+            return self.head_weights(time)[0]
         time = time.float()
         if self.single_head is not None:
             return torch.full_like(time, float(self.single_head == "intel"))
@@ -78,6 +83,33 @@ class RWRouteSampling:
             ).clamp(0.0, 1.0)
         # At tau=0.5 this is exactly the original sigmoid(kappa * (1 - 2*t)).
         return torch.sigmoid(self.kappa * (2.0 * self.tau - 2.0 * time))
+
+    def head_weights(self, time):
+        """Return (intel, nat) coefficients for global [B] or local [B, T] times.
+
+        Oscillation has N + 0.5 cycles per head, with decreasing intel peaks
+        and increasing nat peaks. Neither its coefficients nor their sum are
+        normalized. Other strategies retain complementary coefficients.
+        """
+        if self.strategy != "oscillation":
+            intel = self.intel_weight(time)
+            return intel, 1.0 - intel
+
+        # Work in float32 and a local half-cycle phase rather than evaluating
+        # large trigonometric arguments. Clamp roundoff at the flow endpoints.
+        position = time.float().clamp(0.0, 1.0) * (2 * self.cycles + 1)
+        interval = position.floor().clamp(max=2 * self.cycles)
+        phase = position - interval
+        rising = torch.sin((math.pi / 2) * phase).square()
+        # sin(pi/2 * (1-phase)) == cos(pi/2 * phase), with an exact zero at 1.
+        falling = torch.sin((math.pi / 2) * (1.0 - phase)).square()
+        even = interval.remainder(2) == 0
+        intel_peak = (self.cycles + 1 - ((interval + 1) / 2).floor()) / (self.cycles + 1)
+        nat_peak = ((interval / 2).floor() + 1) / (self.cycles + 1)
+        return (
+            intel_peak * torch.where(even, falling, rising),
+            nat_peak * torch.where(even, rising, falling),
+        )
 
 
 class TaperedStepSizeScheduler:

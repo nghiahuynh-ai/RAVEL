@@ -107,7 +107,9 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
-        unknown_route_options = set(route_options) - {"enabled", "experts", "kappa", "strategy", "head", "gamma", "tau"}
+        unknown_route_options = set(route_options) - {
+            "enabled", "experts", "kappa", "strategy", "head", "gamma", "tau", "cycles"
+        }
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
         self.rw_route_enabled = route_options.get("enabled", False)
@@ -797,7 +799,7 @@ class MoMoVoice(BaseLightningClass):
                 (1 + omega) * v(positive) - omega * v(negative). Zero samples the
                 positive condition alone; None uses the checkpoint default.
             rw_route_sampling (mapping, optional): per-call RW-Route overrides:
-                strategy, head (intel/nat), gamma, tau, kappa. Omitted fields use
+                strategy, head (intel/nat), gamma, tau, kappa, cycles. Omitted fields use
                 checkpoint defaults. The model's defaults are not changed.
 
         Returns:

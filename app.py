@@ -264,7 +264,10 @@ def render_playground():
         temperature = st.slider("Temperature", min_value=0.3, max_value=1.2, value=0.67, step=0.05)
         routing_strategy = st.selectbox(
             "Reward head sampling",
-            ["Checkpoint default", "non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend"],
+            [
+                "Checkpoint default", "non-blending", "constant-blending", "hard-switching",
+                "linear-blend", "exp-blend", "oscillation",
+            ],
             help="Select how an RW-Route checkpoint combines intelligibility and naturalness velocities.",
         )
         rw_route_sampling = None
@@ -274,6 +277,11 @@ def render_playground():
                 rw_route_sampling["head"] = st.selectbox("Head", ["intel", "nat"])
             elif routing_strategy == "constant-blending":
                 rw_route_sampling["gamma"] = st.slider("Intelligibility ratio (gamma)", 0.0, 1.0, 0.5, 0.01)
+            elif routing_strategy == "oscillation":
+                rw_route_sampling["cycles"] = st.number_input(
+                    "Complete cycles (N)", min_value=0, value=3, step=1,
+                    help="Each head performs N+0.5 cycles. Weights and the blended velocity are not normalized.",
+                )
             else:
                 lower, upper = (0.01, 0.99) if routing_strategy == "linear-blend" else (0.0, 1.0)
                 rw_route_sampling["tau"] = st.slider("Crossover time (tau)", lower, upper, 0.5, 0.01)

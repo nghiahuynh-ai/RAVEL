@@ -69,11 +69,12 @@ rw_route:
     wer: true # Intelligibility (intel); requires WER during training.
     mos: true # Naturalness (nat); requires MOS during training.
   # A single enabled expert supplies the full inference velocity automatically.
-  strategy: exp-blend # non-blending | constant-blending | hard-switching | linear-blend | exp-blend
+  strategy: exp-blend # non-blending | constant-blending | hard-switching | linear-blend | exp-blend | oscillation
   head: intel # non-blending only: intel | nat (MOS/quality head).
   gamma: 0.5 # constant-blending: gamma*v_intel + (1-gamma)*v_nat.
   tau: 0.5 # Flow-time crossover; [0,1], strictly (0,1) for linear-blend.
   kappa: 4.0 # exp-blend: g(t)=sigmoid(2*kappa*(tau-t)); 0 gives constant 50/50 mixing.
+  cycles: 3 # oscillation only: integer N >= 0 gives N+0.5 cycles per head; weights/velocity are not normalized.
 # Bootstrap the new acoustic prior before MAS is allowed to label it. This
 # matters when warm-starting a checkpoint whose MAS paths had already collapsed.
 alignment_bootstrap_steps: 10000
