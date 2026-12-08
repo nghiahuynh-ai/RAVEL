@@ -467,6 +467,60 @@ python scripts/extract_style_vectors.py \
   --device cuda
 ```
 
+### Masking aligned phoneme features
+
+New training runs enable `model.phoneme_masking` in
+[`configs/model/momovoice.yaml`](configs/model/momovoice.yaml). The generator receives a
+learned mask vector in place of selected aligned feature vectors. Sequence length,
+duration supervision, alignment supervision, target mels, and the acoustic loss mask
+stay intact. Validation and all synthesis paths use the complete condition.
+
+| Option | Default | Description |
+| --- | ---: | --- |
+| `enabled` | `true` | Enable training-only partial masking. |
+| `ratio` | `0.2` | Fraction of valid mel frames masked in a selected item, rounded down; must be in `[0, 1)`. |
+| `probability` | `0.8` | Probability of masking an item; the remaining 20% stay clean. |
+| `mode` | `boundary` | `frame`, `span`, or `boundary`. |
+| `span_frames` | `4` | Nominal span width in mel frames, at least two; unused in `frame` mode. |
+
+`frame` selects individual positions uniformly without replacement. `span` groups
+positions using randomly scored short spans. `boundary` prioritizes spans crossing
+transitions in the training alignment, then fills any remaining budget with ordinary
+spans. It also falls back to ordinary spans in crops containing no transitions.
+Adjacent spans can merge, and the last selected span can be truncated to meet the
+frame budget. Alignment transitions include inserted blank tokens. The ratio counts
+frames after any training crop, not phonemes or feature channels; at the defaults,
+about 16% of all valid training frames are masked on average, with rounding and
+utterance lengths affecting the realized proportion. At least one valid frame per
+item is retained. No phoneme CFG or inference masking is introduced.
+
+For controlled comparisons, append these overrides to your existing training command:
+
+```bash
+# Baseline (no new parameters or random draws)
+model.phoneme_masking.enabled=false
+
+# Individual-frame baseline or ordinary spans
+model.phoneme_masking.mode=frame
+model.phoneme_masking.mode=span
+
+# Boundary spans with alternative frame ratios
+model.phoneme_masking.mode=boundary model.phoneme_masking.ratio=0.1
+model.phoneme_masking.mode=boundary model.phoneme_masking.ratio=0.3
+```
+
+Compare ratios `0.0`, `0.1`, `0.2`, and `0.3` with the same data, training budget,
+and synthesis settings. Keep complete conditioning at inference. Evaluate normal
+speech and small boundary perturbations preserving total duration; report WER/CER,
+omissions/repetitions, and listener preference for rhythm. Masking regularizes
+alignment dependence; it does not make the duration predictor stochastic.
+
+Old checkpoints without `phoneme_masking` load with it disabled. To enable it when
+fine-tuning an old checkpoint, use `pretrained_ckpt=/path/to/model.ckpt
+pretrained_ckpt_strict=false ckpt_path=null` with the new training config. This
+warm-starts existing weights and initializes the mask vector to zero. Use `ckpt_path`
+only to resume a run with matching masking settings and optimizer parameter groups.
+
 ### Training for classifier-free guidance
 
 Guidance needs the model to know what it predicts *without* a condition, so training replaces one

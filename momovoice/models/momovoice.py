@@ -18,6 +18,7 @@ from momovoice.models.components.conditioning import (
     sample_condition_dropout,
 )
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
+from momovoice.models.components.phoneme_masking import PhonemeConditionMasking
 from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.reward_conditioning import RewardConditioning
 from momovoice.models.components.reward_experts import RewardExperts
@@ -66,6 +67,7 @@ class MoMoVoice(BaseLightningClass):
         quality_weighting=None,
         reward_conditioning=None,
         rw_route=None,
+        phoneme_masking=None,
     ):
         super().__init__()
 
@@ -242,6 +244,12 @@ class MoMoVoice(BaseLightningClass):
                 tuple(getattr(self.quality_weighting, f"{name}_weight") for name in self.reward_experts.names)
                 if self.rw_route_enabled else (1.0, 1.0)
             ),
+        )
+        # An absent option keeps old checkpoint state dictionaries and RNG behavior
+        # unchanged. New training configs explicitly enable the learned mask vector.
+        self.phoneme_masking = PhonemeConditionMasking(
+            channels=self.frontend.output_channels,
+            **({"enabled": False} if phoneme_masking is None else dict(phoneme_masking)),
         )
 
     def _ensure_reward_calibration(self):
@@ -960,6 +968,7 @@ class MoMoVoice(BaseLightningClass):
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
         mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, generator_features)
+        frame_condition = self.phoneme_masking(frame_condition, y_mask, attn)
         diff_loss, _ = self.generator.compute_loss(
             x1=y,
             mask=y_mask,

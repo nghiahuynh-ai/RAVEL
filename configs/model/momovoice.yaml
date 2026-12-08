@@ -30,6 +30,15 @@ validation_generation_steps: 64
 dur_loss_weight: 0.2
 align_loss_weight: 0.2
 diff_loss_weight: 1.0
+# Training-only replacement of aligned feature vectors. Ratio counts valid mel
+# frames per selected item (rounded down), after any training-segment crop.
+# Validation and synthesis always use the full condition. No phoneme CFG is added.
+phoneme_masking:
+  enabled: true
+  ratio: 0.2
+  probability: 0.8 # Apply partial masking to 80% of items; keep 20% clean.
+  mode: boundary # frame | span | boundary (prefer spans crossing phoneme transitions).
+  span_frames: 4 # Nominal span width; adjacent spans can merge. Unused in frame mode.
 # Optional MIRO conditions on WER/MOS quantile-bin tokens; its FM loss is unweighted.
 # Calibrate once from training metadata before the first sanity validation. The
 # fixed boundaries are checkpoint buffers, so inference never needs the filelist.
