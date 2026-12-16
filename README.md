@@ -373,6 +373,11 @@ sigmoid, weight clipping, or weight normalization is applied to the EAWM weights
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
 
+Use `experiment=emilia-20k-rank` or set `model.rw_route.ranking.enabled=true` to
+train both heads with [reward-aware ranking](docs/rw_route.md#reward-aware-ranking).
+This adds a training penalty when the preferred head misses its reconstruction
+margin on an utterance with conflicting rewards. Sampling stays unchanged.
+
 Select reward experts with `model.rw_route.experts.wer` and
 `model.rw_route.experts.mos` (both default to `true`). Set `mos=false` for a
 WER-only model or `wer=false` for a MOS-only model. A disabled expert has no

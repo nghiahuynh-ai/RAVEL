@@ -1,0 +1,13 @@
+# @package _global_
+
+defaults:
+  - emilia-20k
+  - _self_
+
+tags: ["emilia-20k", "reward-ranking"]
+run_name: emilia-20k-reward-rank
+
+model:
+  rw_route:
+    ranking:
+      enabled: true

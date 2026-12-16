@@ -334,40 +334,53 @@ class BASECFM(torch.nn.Module, ABC):
         return x
 
     @staticmethod
-    def _masked_flow_loss(velocity, target, mask, sample_weights=None):
+    def _flow_errors(velocity, target, mask, *, per_sample):
         error = (velocity.float() - target.float()).square() * mask
         # Keep the unweighted valid-frame denominator, including for EAWM.
         denominator = (mask.sum() * target.shape[1]).clamp_min(1.0)
-        if sample_weights is not None:
-            if sample_weights.ndim != 1 or sample_weights.shape[0] != target.shape[0]:
-                raise ValueError("sample_weights must have shape (batch,).")
-            if not torch.isfinite(sample_weights).all() or (sample_weights < 0).any():
-                raise ValueError("sample_weights must be finite and non-negative.")
-            # Reduce and divide before multiplying large exponential weights.
-            # This preserves the exact objective while avoiding an overflowing
-            # weighted frame sum when its final mean is representable.
-            per_sample_loss = error.sum(dim=(1, 2)) / denominator
-            loss = (per_sample_loss * sample_weights).sum()
-            if not torch.isfinite(loss):
-                raise FloatingPointError(
-                    "Quality-weighted FM loss is non-finite. Check model outputs and targets; "
-                    "for EAWM, reduce quality_weighting.beta to limit exponential weights."
-                )
-            return loss
-        return error.sum() / denominator
+        # Divide before multiplying by potentially large exponential weights.
+        return (error.sum(dim=(1, 2)) if per_sample else error.sum()) / denominator
 
-    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None):
+    @staticmethod
+    def _weighted_flow_loss(errors, sample_weights):
+        if sample_weights.shape != errors.shape:
+            raise ValueError("sample_weights must have shape (batch,).")
+        if not torch.isfinite(sample_weights).all() or (sample_weights < 0).any():
+            raise ValueError("sample_weights must be finite and non-negative.")
+        loss = (errors * sample_weights).sum()
+        if not torch.isfinite(loss):
+            raise FloatingPointError(
+                "Quality-weighted FM loss is non-finite. Check model outputs and targets; "
+                "for EAWM, reduce quality_weighting.beta to limit exponential weights."
+            )
+        return loss
+
+    @classmethod
+    def _masked_flow_loss(cls, velocity, target, mask, sample_weights=None):
+        errors = cls._flow_errors(velocity, target, mask, per_sample=sample_weights is not None)
+        return errors if sample_weights is None else cls._weighted_flow_loss(errors, sample_weights)
+
+    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None, ranking=None):
+        if ranking is not None and not (self.training and self.rw_route and len(self.reward_experts.names) == 2):
+            raise ValueError("Ranking is only available during two-expert RW-Route training.")
         if self.rw_route and self.training:
             if not isinstance(velocity, (tuple, list)) or len(velocity) != len(self.reward_experts.names):
                 raise ValueError("RW-Route training requires one velocity per enabled reward expert.")
+            errors = [self._flow_errors(prediction, target, mask, per_sample=True) for prediction in velocity]
             losses = [
-                self._masked_flow_loss(prediction, target, mask, sample_weights[:, index])
-                for index, prediction in enumerate(velocity)
+                self._weighted_flow_loss(error, sample_weights[:, index]) for index, error in enumerate(errors)
             ]
             self.last_route_metrics = {
                 f"{name}_loss": loss.detach() for name, loss in zip(self.reward_experts.metrics, losses)
             }
-            return sum(coefficient * loss for coefficient, loss in zip(self.rw_route_loss_weights, losses))
+            total = sum(coefficient * loss for coefficient, loss in zip(self.rw_route_loss_weights, losses))
+            if ranking is not None:
+                extra, metrics = ranking.loss(errors, sample_weights, self.rw_route_loss_weights)
+                self.last_route_metrics.update(metrics)
+                total = total + extra
+                if not torch.isfinite(total):
+                    raise FloatingPointError("Ranked RW-Route loss is non-finite. Check EAWM weights and head errors.")
+            return total
         # Validation measures the deployed blend with ordinary, unweighted MSE.
         self.last_route_metrics = {}
         return self._masked_flow_loss(velocity, target, mask, sample_weights)
@@ -383,6 +396,7 @@ class BASECFM(torch.nn.Module, ABC):
         drop_style=None,
         sample_weights=None,
         reward_bins=None,
+        ranking=None,
     ):
         """Computes diffusion loss
 
@@ -399,7 +413,8 @@ class BASECFM(torch.nn.Module, ABC):
                 shape: (batch_size, style_emb_dim)
             drop_speaker (torch.Tensor, optional): items whose speaker condition is
                 replaced by the learned null vector, for classifier-free guidance.
-                shape: (batch_size,)
+                shape: (batch_size,) or (batch_size, number of enabled experts).
+            ranking (RankingBatch, optional): training-only preferences and schedule.
             drop_style (torch.Tensor, optional): the same for the style condition.
                 shape: (batch_size,)
             sample_weights (torch.Tensor, optional): non-negative quality weights.
@@ -441,6 +456,7 @@ class BASECFM(torch.nn.Module, ABC):
             u,
             mask,
             sample_weights,
+            ranking,
         )
         return loss, xt
 
@@ -791,6 +807,7 @@ class CFMForcingGenerator(BASECFM):
         drop_style=None,
         sample_weights=None,
         reward_bins=None,
+        ranking=None,
     ):
         """Train every valid frame, isolating randomly sized chunks in streaming batches."""
         self._validate_condition(cond, mask)
@@ -823,5 +840,5 @@ class CFMForcingGenerator(BASECFM):
             **estimator_kwargs,
         )
         target = x1 - noise
-        loss = self._flow_matching_loss(velocity, target, mask, sample_weights)
+        loss = self._flow_matching_loss(velocity, target, mask, sample_weights, ranking)
         return loss, xt

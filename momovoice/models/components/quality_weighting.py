@@ -9,6 +9,12 @@ from torch import nn
 from momovoice.models.components.reward_experts import RewardExperts
 
 
+def quality_reward(name, score):
+    """Map raw metadata to the higher-is-better scale shared by weighting and ranking."""
+    reward = 1.0 - score if name == "wer" else (score - 1.0) / 4.0
+    return reward.clamp(0.0, 1.0)
+
+
 class QualityWeighting(nn.Module):
     def __init__(
         self,
@@ -112,8 +118,7 @@ class QualityWeighting(nn.Module):
                 raise ValueError(f"{label} must have the same nonempty shape (batch,).")
             if not torch.isfinite(score).all():
                 raise ValueError(f"{label} must contain only finite scores.")
-            reward = 1.0 - score if name == "wer" else (score - 1.0) / 4.0
-            columns.append(reward.clamp(0.0, 1.0))
+            columns.append(quality_reward(name, score))
         scores = torch.stack(columns, dim=-1)
         batch_size = scores.shape[0]
         scores, offset = self._gather_scores(scores)

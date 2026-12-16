@@ -131,6 +131,73 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+## Reward-aware ranking
+
+Use the ranked Emilia preset to add the bounded ranking loss to two-expert
+training. The existing `emilia-20k` preset leaves ranking disabled.
+
+```bash
+python momovoice/train.py experiment=emilia-20k-rank \
+  data.train_filelist_path=/path/train_scored.txt \
+  data.valid_filelist_path=/path/valid.txt
+```
+
+For another experiment, set `model.rw_route.ranking.enabled=true` with both
+experts enabled and positive head-loss coefficients. The model computes both
+errors on the same noisy input in one DiT pass. Ranking applies to regular CFM
+and both parallel and streaming CFM-Forcing training. Validation, generation,
+duration prediction and alignment keep their existing behavior.
+
+### Preference labels
+
+Before training, the model reads WER and MOS from the full training filelist.
+It converts them to the same clipped rewards as EAWM and ranks each column
+independently. A percentile is the fraction of training scores less than or
+equal to the item's reward. Ties receive the same percentile, including zero
+WER. The actual group sizes can therefore differ from the requested quantiles.
+
+| Label | Intelligibility percentile | Naturalness percentile | Preferred head |
+|---|---|---|---|
+| +1 (HL) | ≥ 0.75 | ≤ 0.25 | Intel |
+| −1 (LH) | ≤ 0.25 | ≥ 0.75 | Nat |
+| 0 | All remaining combinations | | Neither |
+
+The cutoffs come from `low_quantile` and `high_quantile`. The model saves four
+reward cutoffs in the checkpoint. A full resume with `ckpt_path` restores them
+and the optimizer step. Use `pretrained_ckpt` for a new training corpus or
+changed quantiles so calibration runs again. Custom training loops can call
+`model.reward_ranking.fit(wer, mos)` with corpus scores before the first batch.
+
+### Bounded margin
+
+Let \(e_p,e_o\) be the preferred and other head's masked squared errors for
+one utterance, each divided by the same batch-wide valid mel count used by
+the original loss. Let \(w_o\) include the other head's raw EAWM weight and
+its configured loss coefficient. The additional term is
+
+\[
+\lambda(s)\sum_{i:y_i\ne0} w_{o,i}
+\left[(1+m)e_{p,i}-(1-m)e_{o,i}\right]_+ .
+\]
+
+The hinge turns off once the preferred head leads by at least
+`margin` times the sum of the two errors. With `margin=0.001`, the required
+gap is 0.2% of their mean. When the hinge is active, the other head's effective
+weight is \(w_o[1-\lambda(s)(1-m)]\), which stays nonnegative. A zero competing
+weight gives no ranking gradient. This constraint alone does not guarantee
+better generated speech.
+
+The default `lambda_rank=0.5` is the maximum strength. It stays at zero for
+`warmup_steps=10000` optimizer updates, then ramps linearly over
+`ramp_steps=20000` updates. For a short pilot, set both to zero to apply
+the full strength immediately. All options live under `model.rw_route.ranking`.
+
+The `rw_route/` logs include `rank_loss` before scaling, `rank_lambda`,
+`rank_weighted_loss` added to the FM objective, and the fractions of the whole
+batch in HL, LH, margin violations and conflicts with zero competing weight
+(`rank_hl_fraction`, `rank_lh_fraction`, `rank_violation_fraction`,
+`rank_zero_weight_fraction`). A nonzero raw penalty during warmup is expected.
+
 ## Inference and validation
 
 Flow time runs from `t=0` (noise) to `t=1` (clean speech). `intel` selects the
@@ -261,3 +328,5 @@ quality improvement without training and evaluating a model.
 `tests/test_reward_experts.py` additionally checks physical head removal,
 single-reward training and gradients, distributed statistics, inference,
 checkpoint restoration, and warm starts between expert selections.
+`tests/test_reward_ranking.py` covers corpus percentiles, ties, the masked
+ranking objective, its gradients, the step schedule and checkpoint behavior.

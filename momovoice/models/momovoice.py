@@ -4,6 +4,7 @@ import datetime as dt
 import math
 import random
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
@@ -21,6 +22,7 @@ from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowM
 from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.reward_conditioning import RewardConditioning
 from momovoice.models.components.reward_experts import RewardExperts
+from momovoice.models.components.reward_ranking import RewardRanking
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
@@ -97,6 +99,7 @@ class MoMoVoice(BaseLightningClass):
         self.style_drop_prob = style_drop_prob
         self.joint_drop_prob = joint_drop_prob
         self.quality_weighting = None
+        self.reward_ranking = None
         self.reward_conditioning = None
         self.reward_metrics = {}
         for name, options in (
@@ -107,6 +110,9 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
+        ranking_options = route_options.pop("ranking", {})
+        if not isinstance(ranking_options, Mapping) or not isinstance(ranking_options.get("enabled", False), bool):
+            raise ValueError("rw_route.ranking must be a mapping with a boolean enabled flag.")
         unknown_route_options = set(route_options) - {"enabled", "experts", "kappa", "strategy", "head", "gamma", "tau"}
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
@@ -145,6 +151,12 @@ class MoMoVoice(BaseLightningClass):
                 separate_rewards=self.rw_route_enabled,
                 reward_experts=self.reward_experts,
             )
+        if ranking_options.get("enabled", False):
+            if not self.rw_route_enabled or len(self.reward_experts.names) != 2:
+                raise ValueError("rw_route.ranking requires RW-Route with both WER and MOS experts enabled.")
+            if min(self.quality_weighting.wer_weight, self.quality_weighting.mos_weight) <= 0:
+                raise ValueError("rw_route.ranking requires positive WER and MOS head-loss coefficients.")
+            self.reward_ranking = RewardRanking(**{k: v for k, v in ranking_options.items() if k != "enabled"})
 
         if vocoder != "vocos":
             raise ValueError("MoMoVoice supports only the Vocos vocoder.")
@@ -250,12 +262,22 @@ class MoMoVoice(BaseLightningClass):
         Persistent buffers preserve bin semantics on resume and inference.
         Calibration is never estimated from a training or validation minibatch.
         """
-        if self.reward_conditioning is None or bool(self.reward_conditioning.calibrated):
+        calibration = self.reward_ranking if self.reward_ranking is not None else self.reward_conditioning
+        if calibration is None or bool(calibration.calibrated):
             return
         trainer = self._trainer
         datamodule = getattr(trainer, "datamodule", None)
         trainset = getattr(datamodule, "trainset", None)
         metadata = getattr(trainset, "metadata", None)
+        if self.reward_ranking is not None:
+            if metadata is None:
+                raise RuntimeError(
+                    "RW-Route ranking requires training metadata. Attach a TextMelDataModule "
+                    "or call model.reward_ranking.fit(wer, mos) before training."
+                )
+            self.reward_ranking.fit_metadata(metadata)
+            log.info("Calibrated ranking cutoffs [low, high] for WER/MOS rewards: %s", calibration.cutoffs.tolist())
+            return
         if metadata is None:
             raise RuntimeError(
                 "MIRO needs fixed reward calibration from training metadata. Attach a TextMelDataModule, "
@@ -283,7 +305,9 @@ class MoMoVoice(BaseLightningClass):
         self._ensure_reward_calibration()
 
     def on_validation_start(self):
-        self._ensure_reward_calibration()
+        # Only MIRO consumes scores at validation. Ranking affects training only.
+        if self.reward_conditioning is not None:
+            self._ensure_reward_calibration()
 
     def _prepare_reward_kwargs(self, batch_size, device, reward_bins, negative_reward_bins, reward_guidance_scale):
         if self.reward_conditioning is None:
@@ -353,6 +377,9 @@ class MoMoVoice(BaseLightningClass):
 
         state_dict = state_dict.copy()
         self.generator.estimator.prepare_reward_expert_state(state_dict, "generator.estimator.", drop_disabled=True)
+        # Weights-only starts may change the corpus or quantiles. Only a full
+        # checkpoint resume should restore the previous ranking calibration.
+        state_dict.pop("reward_ranking.cutoffs", None)
         target_state = self.state_dict()
         compatible_state = {}
         unexpected_keys = []
@@ -378,6 +405,8 @@ class MoMoVoice(BaseLightningClass):
         if not compatible_state:
             raise ValueError(f"No compatible model tensors found in pretrained checkpoint: {ckpt_path}")
 
+        if self.reward_ranking is not None:
+            compatible_state["reward_ranking.cutoffs"] = self.reward_ranking.cutoffs
         missing_keys, ignored_keys = self.load_state_dict(compatible_state, strict=False)
         if strict and (missing_keys or unexpected_keys or shape_mismatches or ignored_keys):
             details = []
@@ -943,6 +972,8 @@ class MoMoVoice(BaseLightningClass):
             sample_weights = self.quality_weighting(wer, mos)
             if sample_weights.shape[0] != x.shape[0]:
                 raise ValueError("Each selected reward must have one score per training sample.")
+            if self.reward_ranking is not None:
+                reward_kwargs["ranking"] = self.reward_ranking(wer, mos, self.global_step)
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)
         style_vectors = self._prepare_style_vectors(style_vectors, x.shape[0], x.device)
         drop_speaker, drop_style = sample_condition_dropout(

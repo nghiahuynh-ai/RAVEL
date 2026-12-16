@@ -68,6 +68,17 @@ rw_route:
   experts: # At least one must be enabled. Disabled experts have no projection or loss.
     wer: true # Intelligibility (intel); requires WER during training.
     mos: true # Naturalness (nat); requires MOS during training.
+  # Optional training-only loss for conflicting corpus-level WER/MOS percentiles.
+  ranking:
+    enabled: false # Enabled in experiment=emilia-20k-rank. Requires both experts.
+    method: bounded
+    preference: quantile
+    low_quantile: 0.25
+    high_quantile: 0.75
+    margin: 0.001 # Minimum (other_error - preferred_error) / sum of errors.
+    lambda_rank: 0.5 # Maximum ranking coefficient, in [0, 1].
+    warmup_steps: 10000 # Optimizer steps with zero ranking weight.
+    ramp_steps: 20000 # Linear ramp after warmup. Set both to 0 for immediate use.
   # A single enabled expert supplies the full inference velocity automatically.
   strategy: exp-blend # non-blending | constant-blending | hard-switching | linear-blend | exp-blend
   head: intel # non-blending only: intel | nat (MOS/quality head).
