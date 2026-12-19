@@ -40,6 +40,70 @@ def constant_heads(model, intelligibility, quality):
         model.proj_out_quality.bias.fill_(quality)
 
 
+@pytest.mark.parametrize("name", ["num_layers", "num_intel_layers", "num_nat_layers"])
+@pytest.mark.parametrize("depth", [-1, 1.5, True, "2"])
+def test_dit_depths_require_non_negative_integers(name, depth):
+    with pytest.raises(ValueError, match=name):
+        estimator(**{name: depth})
+
+
+def test_hydra_configures_shared_and_private_dit_depths():
+    with initialize_config_dir(version_base="1.3", config_dir=str(PROJECT_ROOT / "configs")):
+        config = compose(
+            config_name="train",
+            overrides=[
+                "experiment=emilia-20k",
+                "model.generator.num_layers=16",
+                "model.generator.num_intel_layers=2",
+                "model.generator.num_nat_layers=2",
+            ],
+        )
+    config.model.generator.update({key: value for key, value in GENERATOR_PARAMS.items() if key != "num_layers"})
+    net = instantiate(config.model).generator.estimator
+    assert len(net.transformer_blocks) == 16
+    assert {head: len(blocks) for head, blocks in net.head_blocks.items()} == {"intel": 2, "nat": 2}
+    for blocks in net.head_blocks.values():
+        assert all(block.attn_norm.linear.weight.count_nonzero() == 0 for block in blocks)
+    assert net.proj_out.kernel_size == net.proj_out_quality.kernel_size == (1,)
+
+
+def test_private_blocks_keep_gradients_separate_and_respect_streaming_windows():
+    torch.manual_seed(24)
+    net = estimator(num_intel_layers=1, num_nat_layers=2, local_time_conditioning=True)
+    with torch.no_grad():
+        net.proj_out.weight.normal_(std=0.1)
+        net.proj_out_quality.weight.normal_(std=0.1)
+        for blocks in net.head_blocks.values():
+            for block in blocks:
+                block.attn_norm.linear.weight.normal_(std=0.1)
+
+    x, cond, times = torch.randn(2, 3, 6), torch.randn(2, 4, 6), torch.rand(2, 6)
+    mask = torch.ones(2, 1, 6)
+    mask[1, :, -1] = 0
+    heads = net(x, mask, times, cond=cond, window_size=3, return_heads=True)
+    for i, head in enumerate(("intel", "nat")):
+        net.zero_grad(set_to_none=True)
+        heads[i].square().sum().backward(retain_graph=i == 0)
+        assert net.input_proj.weight.grad.abs().sum() > 0
+        for name, blocks in net.head_blocks.items():
+            for block in blocks:
+                grad = block.attn.to_v.weight.grad
+                if name == head:
+                    assert grad is not None and grad.abs().sum() > 0
+                else:
+                    assert grad is None
+
+        isolated = net(
+            x[:, :, :3],
+            mask[:, :, :3],
+            times[:, :3],
+            cond=cond[:, :, :3],
+            rw_route_sampling={"strategy": "non-blending", "head": head},
+        )
+        torch.testing.assert_close(heads[i][:, :, :3], isolated)
+        assert heads[i][1, :, -1].count_nonzero() == 0
+
+
 @pytest.mark.parametrize("factor", [True, False])
 @pytest.mark.parametrize("exponent", ["advantage", "reward"])
 def test_separate_rewards_preserve_conflicting_preferences_and_raw_scale(factor, exponent):
@@ -219,7 +283,11 @@ def test_two_head_loss_preserves_padding_denominator_and_independent_sample_weig
 @pytest.mark.parametrize("checkpoint_activations", [False, True])
 def test_end_to_end_training_reaches_both_heads_and_shared_backbone_once(mode, schedule, checkpoint_activations):
     model = route_model(
-        mode, schedule, generator={**GENERATOR_PARAMS, "checkpoint_activations": checkpoint_activations}
+        mode,
+        schedule,
+        generator=dict(
+            GENERATOR_PARAMS, checkpoint_activations=checkpoint_activations, num_intel_layers=2, num_nat_layers=1
+        ),
     )
     net = model.generator.estimator
     with torch.no_grad():
@@ -240,6 +308,7 @@ def test_end_to_end_training_reaches_both_heads_and_shared_backbone_once(mode, s
         net.proj_out_quality.weight,
         net.input_proj.weight,
         net.norm_out.linear.weight,
+        *(block.attn_norm.linear.weight for blocks in net.head_blocks.values() for block in blocks),
     ):
         assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
         assert parameter.grad.abs().sum() > 0
@@ -319,6 +388,7 @@ def test_warm_start_helpers_initialize_both_heads(tmp_path, loader):
 @pytest.mark.parametrize("coefficients", [(1.0, 1.0), (0.4, 0.6), (2.0, 3.0)])
 def test_lightning_checkpoint_restores_architecture_gate_and_distinct_heads(tmp_path, coefficients):
     model = route_model(
+        generator=dict(GENERATOR_PARAMS, num_intel_layers=0, num_nat_layers=2),
         rw_route={"enabled": True, "kappa": 2.5},
         quality_weighting={
             "enabled": True,
@@ -343,6 +413,9 @@ def test_lightning_checkpoint_restores_architecture_gate_and_distinct_heads(tmp_
     assert restored.rw_route_enabled and restored.quality_weighting.separate_rewards
     assert restored.generator.estimator.rw_route_kappa == 2.5
     assert restored.generator.rw_route_loss_weights == coefficients
+    blocks = restored.generator.estimator.head_blocks
+    assert len(blocks["intel"]) == 0 and len(blocks["nat"]) == 2
+    torch.testing.assert_close(blocks.state_dict(), model.generator.estimator.head_blocks.state_dict())
     torch.testing.assert_close(restored.generator.estimator.proj_out.bias, torch.full((3,), 2.0))
     torch.testing.assert_close(restored.generator.estimator.proj_out_quality.bias, torch.full((3,), -1.0))
 

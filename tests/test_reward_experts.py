@@ -204,6 +204,21 @@ def test_warm_starts_preserve_available_heads_and_clone_only_new_ones(tmp_path, 
         torch.testing.assert_close(projection(target, name).bias, original.bias)
 
 
+@pytest.mark.parametrize("loader", ["load_pretrained_weights", "load_pretrained_generator"])
+def test_warm_start_copies_missing_branch_and_removes_disabled_blocks(tmp_path, loader):
+    params = dict(GENERATOR_PARAMS, num_intel_layers=2, num_nat_layers=2)
+    source = expert_model("mos", generator=params)
+    source_blocks = source.generator.estimator.head_blocks
+    assert list(source_blocks) == ["nat"]
+    checkpoint = tmp_path / "private.ckpt"
+    torch.save({"state_dict": source.state_dict()}, checkpoint)
+    target = expert_model("wer", generator=params)
+    getattr(target, loader)(checkpoint, strict=True)
+    target_blocks = target.generator.estimator.head_blocks
+    assert list(target_blocks) == ["intel"]
+    torch.testing.assert_close(target_blocks["intel"].state_dict(), source_blocks["nat"].state_dict())
+
+
 @pytest.mark.parametrize("expert", ["wer", "mos"])
 def test_single_expert_checkpoint_restores_architecture_and_inference(tmp_path, expert):
     model = expert_model(expert).eval()

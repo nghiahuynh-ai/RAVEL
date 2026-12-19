@@ -97,14 +97,15 @@ def test_each_strategy_uses_actual_global_or_frame_time_and_padding(options, loc
 
 
 @pytest.mark.parametrize("head", ["intel", "nat"])
-def test_non_blending_skips_unused_projection_and_its_nonfinite_values(head):
-    model = estimator().eval()
+def test_non_blending_skips_unused_blocks_projection_and_nonfinite_values(head):
+    model = estimator(num_intel_layers=1, num_nat_layers=2).eval()
     constant_heads(model, 2, -1)
     unused = model.proj_out_quality if head == "intel" else model.proj_out
+    unused_blocks = model.head_blocks["nat" if head == "intel" else "intel"]
     with torch.no_grad():
         unused.bias.fill_(float("nan"))
     calls = []
-    hook = unused.register_forward_hook(lambda *_: calls.append(1))
+    hooks = [module.register_forward_hook(lambda *_: calls.append(1)) for module in (*unused_blocks, unused)]
     try:
         result = model(
             torch.zeros(1, 3, 4),
@@ -114,7 +115,8 @@ def test_non_blending_skips_unused_projection_and_its_nonfinite_values(head):
             rw_route_sampling={"strategy": "non-blending", "head": head},
         )
     finally:
-        hook.remove()
+        for hook in hooks:
+            hook.remove()
     assert not calls
     torch.testing.assert_close(result, torch.full_like(result, 2 if head == "intel" else -1))
 

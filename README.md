@@ -363,7 +363,7 @@ Speaker and style arrays must be finite, one-dimensional NumPy arrays. Their dim
 
 This branch enables [RW-Route](docs/rw_route.md) by default:
 `model.rw_route.enabled=true`, `model.quality_weighting.enabled=true`, and
-`method=eawm`. Two linear velocity heads share the DiT backbone. Each reward
+`method=eawm`. The two velocity heads share a DiT backbone. Each reward
 has its own EAWM weight `w_k = r_k * exp(beta * A_k)`, using
 `r_I = clip(1 - WER, 0, 1)` and `r_Q = clip((MOS - 1) / 4, 0, 1)`.
 Advantages use each reward's distributed minibatch mean and population
@@ -372,6 +372,12 @@ default to `1.0`, summing the two head losses without averaging. No floor,
 sigmoid, weight clipping, or weight normalization is applied to the EAWM weights.
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
+
+Configure [DiT depth](docs/rw_route.md#configure-dit-depth) in
+[`configs/model/generator/default.yaml`](configs/model/generator/default.yaml).
+For 16 shared blocks and 2 blocks before each head's linear projection, use
+`model.generator.num_layers=16 model.generator.num_intel_layers=2 model.generator.num_nat_layers=2`.
+The defaults keep 20 shared blocks and zero extra blocks per head.
 
 Select reward experts with `model.rw_route.experts.wer` and
 `model.rw_route.experts.mos` (both default to `true`). Set `mos=false` for a

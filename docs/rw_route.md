@@ -1,8 +1,9 @@
 # RW-Route
 
-RW-Route trains the enabled linear reward-expert heads on a shared DiT backbone and final
-adaptive LayerNorm. The intelligibility head uses WER-derived weights; the
-quality head uses MOS-derived weights. Both predict the complete mel velocity
+RW-Route shares a DiT backbone and adaptive LayerNorm across reward experts.
+Each enabled head can run its own DiT blocks before its linear projection.
+The intelligibility head uses WER-derived weights and the naturalness head
+uses MOS-derived weights. Both predict the complete mel velocity
 at every sampled flow time, using the same noise, conditioning, and target.
 
 RW-Route is the branch default. Launch training with scored metadata:
@@ -44,8 +45,8 @@ rw_route:
     mos: false
 ```
 
-This WER-only configuration creates only the intelligibility projection and
-trains it with WER-derived EAWM weights. There is no MOS projection, MOS loss,
+This WER-only configuration creates only the intelligibility branch and
+trains it with WER-derived EAWM weights. There is no MOS branch, MOS loss,
 MOS statistic, or MOS-score requirement. Swap the booleans for MOS-only training.
 At least one expert must be enabled while `rw_route.enabled=true`.
 
@@ -79,6 +80,26 @@ with the default exponential strategy in the training YAML. WER-only uses
 two-head blending/switching strategy raise an error. Constant-blending endpoints
 that select only the enabled head are also accepted. This applies to full
 sequence generation, streaming, and classifier-free guidance.
+
+## Configure DiT depth
+
+Set the three counts in [the generator config](../configs/model/generator/default.yaml)
+or override them at training time. For 16 shared blocks and 2 blocks per head, run
+
+```bash
+python momovoice/train.py experiment=emilia-20k \
+  model.generator.num_layers=16 \
+  model.generator.num_intel_layers=2 \
+  model.generator.num_nat_layers=2
+```
+
+The shared stack runs once. Each head then applies its own two blocks and
+one linear projection, so each prediction passes through 18 DiT blocks.
+The two heads can have different depths. All counts must be non-negative
+integers. A head depth of zero sends the shared features straight to its
+projection. The defaults are 20 shared blocks and zero blocks in each head.
+Disabled experts allocate no blocks. With RW-Route disabled, only
+`num_layers` controls the DiT depth.
 
 ## Training
 
@@ -119,12 +140,10 @@ zero removes that head's direct loss supervision while the inference gate still
 uses its predictions.
 Use `rw_route.experts` to remove an expert from the architecture entirely.
 
-Both heads are `Conv1d(model_dim, n_feats, kernel_size=1)` with independent
-weights and biases, shared input features, and no output activation. At the
-default 512/100 dimensions, the second head adds 51,300 parameters. Training
-uses one shared backbone pass and two projections. The fixed gate adds no
-trainable parameters and does not enter this loss.
-Single-expert training uses one projection on the same shared backbone.
+Each head ends in a `Conv1d(model_dim, n_feats, kernel_size=1)` with independent
+weights and biases and no output activation. At the default 512/100 dimensions,
+each projection adds 51,300 parameters. The fixed gate adds no trainable
+parameters and does not enter this loss.
 
 The logger reports per-reward statistics under `quality/intelligibility/*`
 and `quality/quality/*`, plus the separately reward-weighted head losses under
@@ -168,10 +187,10 @@ finite. The defaults are `tau=0.5`, `kappa=4.0`, `gamma=0.5`, and `head=intel`.
 The default exponential strategy exactly preserves the previous
 `sigmoid(kappa*(1-2*t))` rule. `kappa=0` gives constant 50/50 mixing.
 
-`non-blending` evaluates only the selected projection; all enabled heads are
-trained whenever RW-Route training runs. With both experts enabled, other strategies evaluate the two
-projections on one shared hidden representation (constant ratios 0 and 1 also
-skip the unused projection). The solver updates `x_next = x + dt * v_route`.
+`non-blending` and constant ratios of 0 or 1 skip the unused head's blocks
+and projection. Other strategies evaluate both heads from the same shared
+features. Training always evaluates all enabled heads.
+The solver updates `x_next = x + dt * v_route`.
 Routing uses actual flow times, including nonuniform tapered schedules.
 Hard switching uses the velocity at the start of each Euler step; a step that
 straddles `tau` is not split into extra steps. At exact equality, intel is used.
@@ -218,10 +237,11 @@ including streaming-window training) support RW-Route.
 
 ## Checkpoints
 
-The original `generator.estimator.proj_out` becomes the intelligibility head;
-`generator.estimator.proj_out_quality` is the quality head. Disabled experts
-have no parameters or state-dictionary entries. Legacy single-head models
-retain their original state-dictionary structure.
+The projection keys remain `generator.estimator.proj_out` (intel) and
+`generator.estimator.proj_out_quality` (nat). The optional blocks live under
+`generator.estimator.head_blocks.intel` and `generator.estimator.head_blocks.nat`.
+Disabled experts have no parameters or state-dictionary entries.
+Checkpoints without head depths load with zero blocks per head.
 
 For a single-head warm start, use the existing `pretrained_ckpt` option:
 
@@ -230,14 +250,13 @@ python momovoice/train.py experiment=emilia-20k \
   pretrained_ckpt=/path/single_head.ckpt
 ```
 
-Weights-only warm starts retain any matching enabled expert. If an enabled
-head is entirely absent, they clone the available complete projection into it;
-partially saved heads remain errors in strict mode. Disabled head tensors are
-dropped. Both full-model and generator-only warm starts support legacy,
-WER-only, MOS-only, and two-expert sources. A legacy warm start therefore
-initializes all enabled experts to the original velocity.
-Use a weights-only warm start when changing expert selection; do not resume
-optimizer state from a different architecture.
+Weights-only warm starts retain matching experts and drop disabled branches.
+For an entirely absent head, they copy the other head's complete projection
+and any matching DiT blocks. Partially saved heads remain errors in strict mode.
+When changing depths, use a weights-only warm start with
+`pretrained_ckpt_strict=false` (or `model.generator_pretrained_strict=false`
+for a generator-only warm start). Unmatched blocks keep their fresh initialization.
+Changing the shared depth does not move shared weights into the heads.
 
 RW-Route checkpoints save the configured sampling defaults in model hyperparameters
 along with expert selection, and preserve all enabled heads. Normal checkpoint loading restores the correct

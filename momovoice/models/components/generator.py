@@ -19,6 +19,7 @@ import torch.nn.functional as F
 import torchaudio
 from librosa.filters import mel as librosa_mel_fn
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from x_transformers.x_transformers import apply_rotary_pos_emb
 
 from momovoice.models.components.sampling import RWRouteSampling
@@ -850,8 +851,17 @@ class Generator(nn.Module):
         rw_route_kappa=4.0,
         rw_route_sampling=None,
         rw_route_experts=None,
+        num_intel_layers=0,
+        num_nat_layers=0,
     ):
         super().__init__()
+        for name, depth in (
+            ("num_layers", num_layers),
+            ("num_intel_layers", num_intel_layers),
+            ("num_nat_layers", num_nat_layers),
+        ):
+            if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
+                raise ValueError(f"{name} must be a non-negative integer.")
         if not isinstance(reward_num_bins, int) or isinstance(reward_num_bins, bool) or reward_num_bins < 0:
             raise ValueError("reward_num_bins must be a non-negative integer.")
         if not isinstance(rw_route, bool):
@@ -888,8 +898,8 @@ class Generator(nn.Module):
         self.input_proj = nn.Conv1d(in_channels, self.model_dim, kernel_size=1)
         self.pos_embed = ConvPositionEmbedding(dim=self.model_dim) if use_conv_pos_emb else None
 
-        self.transformer_blocks = nn.ModuleList(
-            [
+        def make_blocks(depth):
+            return nn.ModuleList(
                 DiTBlock(
                     dim=self.model_dim,
                     heads=num_heads,
@@ -900,16 +910,21 @@ class Generator(nn.Module):
                     pe_attn_head=pe_attn_head,
                     attn_backend=attn_backend,
                 )
-                for _ in range(num_layers)
-            ]
-        )
+                for _ in range(depth)
+            )
 
+        self.transformer_blocks = make_blocks(num_layers)
         self.norm_out = AdaLayerNorm_Final(self.model_dim)
+        self.head_blocks = nn.ModuleDict()
+        if rw_route:
+            depths = {"intel": num_intel_layers, "nat": num_nat_layers}
+            for head in self.reward_experts.heads:
+                self.head_blocks[head] = make_blocks(depths[head])
+
+        # Keep the original projection names for checkpoint compatibility.
         self.proj_out = (
             nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if not rw_route or self.reward_experts.wer else None
         )
-        # Keep the original projection name for legacy checkpoints; in RW-Route
-        # it is the intelligibility head. Only the quality projection is new.
         self.proj_out_quality = (
             nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if rw_route and self.reward_experts.mos else None
         )
@@ -928,7 +943,7 @@ class Generator(nn.Module):
         nn.init.normal_(self.time_embed.time_mlp[0].weight, std=0.02)
         nn.init.normal_(self.time_embed.time_mlp[2].weight, std=0.02)
 
-        for block in self.transformer_blocks:
+        for block in self.modules():
             if isinstance(block, DiTBlock):
                 nn.init.constant_(block.attn_norm.linear.weight, 0)
                 nn.init.constant_(block.attn_norm.linear.bias, 0)
@@ -969,32 +984,43 @@ class Generator(nn.Module):
     def prepare_reward_expert_state(self, state_dict, prefix, drop_disabled=False):
         """Adapt weights-only warm starts while preserving existing expert heads.
 
-        Clone a complete readout when an enabled expert has no saved readout.
+        Clone the other expert's readout and matching blocks for an absent head.
         Partial heads are left for strict loading to reject. Only explicit warm
-        starts drop disabled projections; ordinary checkpoint loading stays strict.
+        starts drop disabled branches; ordinary checkpoint loading stays strict.
         """
         if not self.rw_route:
             return
-        keys = {
-            "wer": [prefix + "proj_out." + name for name in ("weight", "bias")],
-            "mos": [prefix + "proj_out_quality." + name for name in ("weight", "bias")],
-        }
-        for name in self.reward_experts.names:
-            destinations = keys[name]
-            sources = keys["mos" if name == "wer" else "wer"]
-            if not any(key in state_dict for key in destinations) and all(
-                key in state_dict and torch.is_tensor(state_dict[key]) for key in sources
-            ):
-                for source, destination in zip(sources, destinations):
-                    state_dict[destination] = state_dict[source].clone()
+        projections = {"intel": prefix + "proj_out.", "nat": prefix + "proj_out_quality."}
+        blocks = {head: prefix + f"head_blocks.{head}." for head in projections}
+        for head in self.head_blocks:
+            if any(key.startswith((projections[head], blocks[head])) for key in state_dict):
+                continue
+            other = "nat" if head == "intel" else "intel"
+            if not all(torch.is_tensor(state_dict.get(projections[other] + key)) for key in ("weight", "bias")):
+                continue
+            for key in ("weight", "bias"):
+                state_dict[projections[head] + key] = state_dict[projections[other] + key].clone()
+            for key in self.head_blocks[head].state_dict():
+                source = state_dict.get(blocks[other] + key)
+                if torch.is_tensor(source):
+                    state_dict[blocks[head] + key] = source.clone()
         if drop_disabled:
-            for name in set(keys) - set(self.reward_experts.names):
-                for key in keys[name]:
-                    state_dict.pop(key, None)
+            for head in projections.keys() - self.head_blocks.keys():
+                for key in list(state_dict):
+                    if key.startswith((projections[head], blocks[head])):
+                        del state_dict[key]
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         self.prepare_reward_expert_state(state_dict, prefix)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def _run_blocks(self, blocks, x, t_emb, **attention):
+        for block in blocks:
+            if self.checkpoint_activations:
+                x = checkpoint(block, x, t_emb, use_reentrant=False, **attention)
+            else:
+                x = block(x, t_emb, **attention)
+        return x
 
     def forward(
         self,
@@ -1126,40 +1152,26 @@ class Generator(nn.Module):
             chunk_ids = torch.arange(seq_len, device=x.device) // window_size
             attn_mask = (chunk_ids[:, None] == chunk_ids[None, :])[None, None]
 
-        for block in self.transformer_blocks:
-            if self.checkpoint_activations:
-                x = torch.utils.checkpoint.checkpoint(
-                    lambda hidden, time_condition, block=block: block(
-                        hidden,
-                        time_condition,
-                        mask=mask_bool,
-                        causal=causal,
-                        attn_mask=attn_mask,
-                    ),
-                    x,
-                    t_emb,
-                    use_reentrant=False,
-                )
-            else:
-                x = block(x, t_emb, mask=mask_bool, causal=causal, attn_mask=attn_mask)
-
+        attention = dict(mask=mask_bool, causal=causal, attn_mask=attn_mask)
+        x = self._run_blocks(self.transformer_blocks, x, t_emb, **attention)
         x = self.norm_out(x, t_emb)
-        if self.reward_num_bins:
-            x = x[:, 2:]
-        x = x.transpose(1, 2)
         if not self.rw_route:
-            velocity = self.proj_out(x)
+            if self.reward_num_bins:
+                x = x[:, 2:]
+            velocity = self.proj_out(x.transpose(1, 2))
             return velocity * mask if mask is not None else velocity
 
-        # Training requests every enabled expert. A non-blending inference call
-        # evaluates only its selected projection, including single-expert models.
+        # Each selected branch starts from the same shared features. Single-head
+        # inference skips both the other branch's blocks and its projection.
         heads = self.reward_experts.heads if return_heads or routing.single_head is None else (routing.single_head,)
         projections = {"intel": self.proj_out, "nat": self.proj_out_quality}
-        velocities = tuple(projections[head](x) for head in heads)
-        if mask is not None:
-            velocities = tuple(velocity * mask for velocity in velocities)
+        velocities = []
+        for head in heads:
+            hidden = self._run_blocks(self.head_blocks[head], x, t_emb, **attention)
+            velocity = projections[head](hidden.transpose(1, 2))
+            velocities.append(velocity * mask if mask is not None else velocity)
         if return_heads:
-            return velocities
+            return tuple(velocities)
         if len(velocities) == 1:
             return velocities[0]
         intelligibility, quality = velocities

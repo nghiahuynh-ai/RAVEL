@@ -1,5 +1,8 @@
 model_dim: 512
-num_layers: 20
+# DiT depths. For 16 shared blocks and 2 per RW-Route head, set these to 16, 2, 2.
+num_layers: 20 # Shared backbone.
+num_intel_layers: 0 # WER head, before its linear projection.
+num_nat_layers: 0 # MOS head, before its linear projection.
 num_heads: 8
 head_dim: 64
 ff_mult: 4
