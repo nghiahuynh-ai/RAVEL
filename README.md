@@ -405,11 +405,18 @@ reward `r_k` in the exponent instead of its advantage. This independently
 selects `r * exp(beta * r)` or `exp(beta * r)` according to the factor switch;
 the default `exponential_input=advantage` preserves the existing behavior.
 
-Set `model.rw_route.enabled=false`, `model.quality_weighting.wer_weight=0.4`,
-and `model.quality_weighting.mos_weight=0.6` for the original
-[single-head EAWM baseline](docs/eawm.md), which weights one loss using the
-combined reward `r = 0.4*r_I + 0.6*r_Q`. PAWM additionally requires
-`model.quality_weighting.method=pawm`.
+Two [single-field EAWM baselines](docs/eawm.md) are available with
+`model.rw_route.enabled=false`. Both require WER and MOS during training.
+
+- **Pre-R** combines the rewards before EAWM. Set `model.quality_weighting.wer_weight=0.4`
+  and `model.quality_weighting.mos_weight=0.6` for the original baseline.
+- **[Pre-W](docs/eawm.md#pre-w)** computes each reward's advantage and EAWM
+  weight independently, then combines the weights for one flow-matching loss.
+  Run `python momovoice/train.py experiment=emilia-20k-pre-w` for the 0.5/0.5
+  experiment. Add `model.quality_weighting.wer_weight=0.4 model.quality_weighting.mos_weight=0.6`
+  for the matched Pre-R comparison.
+
+PAWM uses Pre-R with `model.quality_weighting.method=pawm`.
 [MIRO reward conditioning](docs/miro.md) is retained but disabled by default;
 enable it with `model.reward_conditioning.enabled=true` only after setting
 `model.rw_route.enabled=false` and `model.quality_weighting.enabled=false`.

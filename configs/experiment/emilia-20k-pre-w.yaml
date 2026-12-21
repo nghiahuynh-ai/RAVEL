@@ -1,0 +1,26 @@
+# @package _global_
+
+defaults:
+  - emilia-20k
+  - _self_
+
+tags: ["emilia-20k", "pre-w"]
+run_name: emilia-20k-pre-w
+
+trainer:
+  max_steps: 1000000
+
+model:
+  cfm:
+    mode: cfm
+  rw_route:
+    enabled: false
+  quality_weighting:
+    enabled: true
+    method: eawm
+    aggregation: pre-w
+    use_reward_factor: true
+    exponential_input: advantage
+    beta: 1.0
+    wer_weight: 0.4
+    mos_weight: 0.6

@@ -142,12 +142,13 @@ def test_eawm_low_precision_inputs_use_float32_statistics(use_reward_factor):
 
 
 @pytest.mark.parametrize("use_reward_factor", [True, False])
-def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypatch, use_reward_factor):
+@pytest.mark.parametrize("aggregation", ["pre-r", "pre-w"])
+def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypatch, use_reward_factor, aggregation):
     all_wer = torch.tensor([0.1, 0.4, 0.7, 0.2, 0.8])
     all_mos = torch.tensor([1.5, 4.2, 3.5, 4.7, 2.5])
     options = {
         "method": "eawm", "wer_weight": 0.35, "mos_weight": 0.65, "beta": 0.7,
-        "use_reward_factor": use_reward_factor,
+        "use_reward_factor": use_reward_factor, "aggregation": aggregation,
     }
     reference = QualityWeighting(**options, sync_distributed=False)
     expected = reference(all_wer, all_mos)
@@ -183,8 +184,7 @@ def test_eawm_distributed_unequal_batches_match_one_global_reward_group(monkeypa
         weighting = QualityWeighting(**options)
         actual = weighting(all_wer[batch_slice], all_mos[batch_slice])
         torch.testing.assert_close(actual, expected[batch_slice])
-        torch.testing.assert_close(weighting.last_metrics["reward_mean"], reference.last_metrics["reward_mean"])
-        torch.testing.assert_close(weighting.last_metrics["weight_mean"], reference.last_metrics["weight_mean"])
+        torch.testing.assert_close(weighting.last_metrics, reference.last_metrics)
     assert calls == [(0, "sizes"), (0, "scores"), (1, "sizes"), (1, "scores")]
 
 

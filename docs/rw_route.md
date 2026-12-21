@@ -27,8 +27,9 @@ inference do not require scores.
 `quality_weighting` is the shared weight calculator. With RW-Route enabled,
 it returns one independent weight per enabled reward expert; enabling it
 does not add a single-head loss or apply mixed-reward weighting on top.
-With RW-Route disabled, it instead supplies one mixed-reward weight per sample
-to the single-head baseline. `w_min` only affects PAWM and has no effect here.
+With RW-Route disabled, each sample gets one weight for a single prediction.
+[Pre-R and Pre-W](eawm.md) combine rewards and training weights respectively.
+`w_min` only affects PAWM and has no effect here.
 
 The `enabled` flags and `sync_distributed` must be YAML booleans (`true`/`false`,
 without quotes). Unknown RW-Route options are rejected to catch misspellings.

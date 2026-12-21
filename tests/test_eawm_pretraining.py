@@ -261,6 +261,7 @@ def test_hydra_selects_eawm_and_preserves_independent_weighting_controls(use_rew
     [
         ({"enabled": True}, "pawm", True, "advantage", 0.6),
         ({"enabled": True, "method": "eawm"}, "eawm", True, "advantage", 0.77),
+        ({"enabled": True, "method": "eawm", "aggregation": "pre-w"}, "eawm", True, "advantage", 0.775),
         ({"enabled": True, "method": "eawm", "use_reward_factor": True}, "eawm", True, "advantage", 0.77),
         ({"enabled": True, "method": "eawm", "use_reward_factor": False}, "eawm", False, "advantage", 1.0),
         (
@@ -298,6 +299,7 @@ def test_lightning_checkpoint_restores_independent_weighting_controls_and_histor
     restored = MoMoVoice.load_from_checkpoint(checkpoint, map_location="cpu", weights_only=False)
 
     assert restored.quality_weighting.method == expected_method
+    assert restored.quality_weighting.aggregation == quality_options.get("aggregation", "pre-r")
     assert restored.quality_weighting.beta == 1.0
     assert restored.quality_weighting.use_reward_factor is expected_factor
     assert restored.quality_weighting.exponential_input == expected_input

@@ -1,9 +1,61 @@
 # Exponential advantage weighting (EAWM)
 
-This page describes the single-head EAWM baseline. The branch defaults to
-[RW-Route](rw_route.md), which applies EAWM separately to two reward-specific
-heads. Set `model.rw_route.enabled=false` and restore the normalized reward
-mixture (`wer_weight=0.4`, `mos_weight=0.6`) to use the baseline below.
+Both single-field baselines use one velocity prediction. With
+`model.rw_route.enabled=false`, select the order of operations through
+`model.quality_weighting.aggregation`. The default [RW-Route](rw_route.md)
+configuration keeps separate heads and uses `aggregation: null`.
+
+## Pre-W
+
+Pre-W combines training weights after EAWM. It normalizes WER and MOS as in
+RW-Route, then computes each column's advantage using its own minibatch mean
+and population variance. For each sample,
+
+\[
+r_I=\operatorname{clip}(1-\mathrm{WER},0,1),\qquad
+r_N=\operatorname{clip}((\mathrm{MOS}-1)/4,0,1),
+\]
+\[
+A_k=\frac{r_k-\mu_k}{\sqrt{\sigma_k^2+\varepsilon^2}},\qquad
+w_k=r_k\exp(\beta A_k),\qquad
+w=\lambda_I w_I+\lambda_N w_N.
+\]
+
+The single-field loss below uses this raw weight once. Its denominator counts
+valid frames and channels independently of the weights. This gives the same
+loss and gradients as computing two weighted losses on the same prediction
+and summing them with the same coefficients. There is no inference gate.
+
+The [Emilia 20k preset](../configs/experiment/emilia-20k-pre-w.yaml) uses
+full-sequence CFM, one output projection, `beta=1`, and 1,000,000 updates.
+It inherits the existing 1,200,000-step learning-rate schedule. Run either
+coefficient mix with scored training metadata.
+
+```bash
+# Equal coefficients for comparison with two equally weighted experts
+python momovoice/train.py experiment=emilia-20k-pre-w
+
+# Match the original Pre-R coefficients
+python momovoice/train.py experiment=emilia-20k-pre-w \
+  model.quality_weighting.wer_weight=0.4 model.quality_weighting.mos_weight=0.6 \
+  run_name=emilia-20k-pre-w-04-06
+```
+
+For a matched Pre-R control, use the same preset and coefficients with
+`model.quality_weighting.aggregation=pre-r` and a separate `run_name`.
+
+For other experiments, disable RW-Route, enable EAWM, select
+`model.quality_weighting.aggregation=pre-w`, and set the two coefficients
+to sum to one. Pre-W also supports CFM-Forcing parallel and streaming training.
+The logger reports per-reward statistics under `quality/intelligibility/*`
+and `quality/quality/*`, and the combined `quality/weight_mean`,
+`quality/weight_min`, and `quality/weight_max`. Validation and synthesis
+use the ordinary single-field model without scores.
+
+## Pre-R
+
+Pre-R combines the rewards first. Single-field configurations and checkpoints
+with a missing or null `aggregation` keep this behavior.
 
 EAWM weights supervised flow matching on heterogeneous training data using
 an exponential multiplier. By default it uses advantages and `f(r) = r`.
@@ -28,7 +80,7 @@ This implements the plain EAWM formula selected from the
 The later bounded, normalized multiplier with a bisection constraint is a
 different proposal and is not used here.
 
-## Configuration and launch
+### Configuration and launch
 
 Use the existing EAWM settings with RW-Route explicitly disabled:
 
@@ -40,6 +92,7 @@ reward_conditioning:
 quality_weighting:
   enabled: true
   method: eawm
+  aggregation: pre-r
   use_reward_factor: true
   exponential_input: advantage
   beta: 1.0
@@ -75,8 +128,8 @@ To disable the direct reward factor, add
 `w = exp(beta * A)` with the default exponential input.
 
 Set `model.quality_weighting.exponential_input=reward` to use the normalized,
-clipped mixed reward `r` directly in the exponent, without centering or
-standardizing that input. These two controls are independent:
+clipped reward `r` directly in the exponent. In Pre-R these controls apply to
+the mixed reward. In Pre-W they apply independently to each reward.
 
 | `exponential_input` | `use_reward_factor` | Weight |
 |---|---|---|
