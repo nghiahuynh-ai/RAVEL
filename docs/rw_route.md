@@ -150,6 +150,30 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+### Emilia-20k competitive weighting with shuffled or stratified sampling
+
+```bash
+python momovoice/train.py experiment=emilia-20k-competitive-weighting-shuffled
+python momovoice/train.py experiment=emilia-20k-competitive-weighting-stratified
+```
+
+Both presets train for one million optimizer updates.
+Each utterance keeps its total EAWM weight and splits it
+between the two heads in proportion to `w_I ** gamma` and `w_N ** gamma`.
+Two zero weights stay zero. The training exponent `quality/competition_gamma`
+ramps linearly from 1 to 3 over the first 100,000 optimizer updates, independently
+of the inference blend.
+
+The shuffled preset uses the standard training loader.
+The stratified preset assigns high and low labels using the top
+and bottom quartiles of each training reward, keeping tied scores together.
+The target global batch mix is 40% high on both, 25% high on intelligibility
+and low on naturalness, 25% the reverse, and 10% remaining. At batch size 12
+on one GPU this gives 5, 3, 3 and 1. Small pools are reshuffled and reused
+across batches. If a pool cannot fill its quota within one batch, its spare
+slots go to the other pools. The sampler logs pool sizes and batch counts
+at startup. Validation and inference are unchanged.
+
 ## Inference and validation
 
 Flow time runs from `t=0` (noise) to `t=1` (clean speech). `intel` selects the

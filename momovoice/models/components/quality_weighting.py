@@ -25,6 +25,8 @@ class QualityWeighting(nn.Module):
         alpha=None,
         separate_rewards=False,
         reward_experts=None,
+        competition_gamma=1.0,
+        competition_ramp_steps=0,
     ):
         super().__init__()
         # Keep old checkpoint/config keywords and positional calls compatible.
@@ -50,6 +52,19 @@ class QualityWeighting(nn.Module):
         if reward_experts is not None and not separate_rewards:
             raise ValueError("Reward expert selection requires separate_rewards=True.")
         self.reward_experts = RewardExperts.from_options(reward_experts)
+        if (
+            isinstance(competition_gamma, bool)
+            or not isinstance(competition_gamma, (int, float))
+            or not math.isfinite(competition_gamma)
+            or competition_gamma < 1
+        ):
+            raise ValueError("competition_gamma must be finite and at least 1.")
+        if type(competition_ramp_steps) is not int or competition_ramp_steps < 0:
+            raise ValueError("competition_ramp_steps must be a non-negative integer.")
+        if competition_gamma > 1 and (not separate_rewards or len(self.reward_experts.names) != 2):
+            raise ValueError("Competitive weighting requires both RW-Route experts.")
+        self.competition_gamma = competition_gamma
+        self.competition_ramp_steps = competition_ramp_steps
         # RW-Route uses independent loss coefficients. Retain the normalized
         # reward-mixture defaults for single-head configurations/checkpoints.
         if wer_weight is None:
@@ -99,7 +114,17 @@ class QualityWeighting(nn.Module):
         offset = sum(sizes[: dist.get_rank()])
         return torch.cat([value[:length] for value, length in zip(gathered, sizes)]), offset
 
-    def forward(self, wer=None, mos=None):
+    @staticmethod
+    def _compete(weights, gamma):
+        # Scale before taking powers and summing. For nonzero pairs the largest
+        # ratio is 1, so clamping the denominator only affects all-zero pairs.
+        scale = weights.amax(dim=1, keepdim=True)
+        ratios = weights / scale.masked_fill(scale == 0, 1.0)
+        powers = ratios.pow(gamma)
+        shares = powers / powers.sum(dim=1, keepdim=True).clamp_min(1.0)
+        return (shares * ratios.sum(dim=1, keepdim=True)) * scale
+
+    def forward(self, wer=None, mos=None, *, step=0):
         names = self.reward_experts.names if self.separate_rewards else ("wer", "mos")
         label = " and ".join(name.upper() for name in names)
         supplied = {"wer": wer, "mos": mos}
@@ -127,6 +152,7 @@ class QualityWeighting(nn.Module):
         # Squaring before sqrt avoids undefined sqrt gradients for tied rewards.
         variance = centered.square().mean(dim=0)
         advantages = centered / (variance + self.eps**2).sqrt()
+        gamma = self.competition_gamma
         if self.method == "pawm":
             weights = self.w_min + (1.0 - self.w_min) * (self.beta * advantages).sigmoid()
         else:
@@ -141,6 +167,10 @@ class QualityWeighting(nn.Module):
             # Preserve f(r) exactly when the selected exponent input is zero.
             # Tied rewards are neutral only in advantage mode, not reward mode.
             weights = torch.where(exponential_values == 0.0, base_weights, weights)
+            if self.competition_ramp_steps:
+                gamma = 1.0 + (gamma - 1.0) * min(1.0, step / self.competition_ramp_steps)
+            if gamma > 1.0:
+                weights = self._compete(weights, gamma)
             if not torch.isfinite(weights).all():
                 raise FloatingPointError(
                     "EAWM produced non-finite weights in float32. Reduce quality_weighting.beta. "
@@ -150,6 +180,8 @@ class QualityWeighting(nn.Module):
         self.last_metrics = {
             f"{name}_weight": rewards.new_tensor(getattr(self, f"{name}_weight")) for name in names
         }
+        if self.competition_gamma > 1.0:
+            self.last_metrics["competition_gamma"] = rewards.new_tensor(gamma)
         if self.separate_rewards:
             for index, name in enumerate(self.reward_experts.metrics):
                 metrics = self._weight_metrics(rewards[:, index], weights[:, index], variance[index])

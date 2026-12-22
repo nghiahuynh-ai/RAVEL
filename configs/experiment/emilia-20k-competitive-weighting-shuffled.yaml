@@ -1,0 +1,18 @@
+# @package _global_
+
+defaults:
+  - emilia-20k
+  - _self_
+
+tags: ["emilia-20k", "competitive-weighting", "shuffled"]
+run_name: emilia-20k-competitive-weighting-shuffled
+test: false
+
+trainer:
+  max_steps: 1000000
+  check_val_every_n_epoch: null
+
+model:
+  quality_weighting:
+    competition_gamma: 3.0
+    competition_ramp_steps: 100000

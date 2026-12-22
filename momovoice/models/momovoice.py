@@ -940,7 +940,7 @@ class MoMoVoice(BaseLightningClass):
                     f"Quality-weighted training requires {required} for every sample. "
                     "Use filepath|spk.npy|style.npy|text|wer|mos metadata; unused score columns may be empty."
                 )
-            sample_weights = self.quality_weighting(wer, mos)
+            sample_weights = self.quality_weighting(wer, mos, step=self.global_step)
             if sample_weights.shape[0] != x.shape[0]:
                 raise ValueError("Each selected reward must have one score per training sample.")
         spk_vectors = self._prepare_speaker_vectors(spk_vectors, x.shape[0], x.device)

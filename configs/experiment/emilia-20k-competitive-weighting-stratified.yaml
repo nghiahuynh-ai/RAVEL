@@ -1,0 +1,11 @@
+# @package _global_
+
+defaults:
+  - emilia-20k-competitive-weighting-shuffled
+  - _self_
+
+tags: ["emilia-20k", "competitive-weighting", "stratified"]
+run_name: emilia-20k-competitive-weighting-stratified
+
+data:
+  reward_stratified: true

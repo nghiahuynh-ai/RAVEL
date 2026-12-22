@@ -21,6 +21,7 @@ from momovoice.data.filelist import (
     stack_speaker_vectors,
     stack_style_vectors,
 )
+from momovoice.data.reward_sampler import RewardStratifiedSampler
 from momovoice.text import text_to_sequence
 from momovoice.text.speaker_cleaners import SpeakerCleanerSelector
 from momovoice.utils.audio import mel_spectrogram_torchaudio
@@ -64,8 +65,11 @@ class TextMelDataModule(LightningDataModule):
         timeout=0,
         prefetch_factor=None,
         speaker_cleaners=None,
+        reward_stratified=False,
     ):
         super().__init__()
+        if not isinstance(reward_stratified, bool):
+            raise TypeError("reward_stratified must be a boolean.")
 
         # this line allows to access init params with 'self.hparams' attribute
         # also ensures init params will be stored in ckpt
@@ -138,9 +142,19 @@ class TextMelDataModule(LightningDataModule):
         )
 
     def train_dataloader(self):
+        sampler = None
+        if self.hparams.reward_stratified:
+            sampler = RewardStratifiedSampler(
+                self.trainset,
+                self.hparams.batch_size,
+                self.hparams.seed,
+                num_replicas=self.trainer.world_size if self.trainer else 1,
+                rank=self.trainer.global_rank if self.trainer else 0,
+            )
         return DataLoader(
             dataset=self.trainset,
-            **self._dataloader_kwargs(shuffle=True),
+            sampler=sampler,
+            **self._dataloader_kwargs(shuffle=sampler is None),
         )
 
     def val_dataloader(self):
