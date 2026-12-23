@@ -3,8 +3,8 @@
 RW-Route shares a DiT backbone and adaptive LayerNorm across reward experts.
 Each enabled head can run its own DiT blocks before its linear projection.
 The intelligibility head uses WER-derived weights and the naturalness head
-uses MOS-derived weights. Both predict the complete mel velocity
-at every sampled flow time, using the same noise, conditioning, and target.
+uses MOS-derived weights. By default both predict the complete mel velocity
+for each utterance, using the same noise, conditioning, and target.
 
 RW-Route is the branch default. Launch training with scored metadata:
 
@@ -150,6 +150,28 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+### RAVEL with a random batch split
+
+```bash
+python momovoice/train.py experiment=emilia-20k-ravel-random-batch-split
+```
+
+With `model.rw_route.split_batch=true`, the shared DiT and final AdaLN process
+the full batch once. Each training forward randomly assigns half the utterances
+on each device to Intel and the remainder to Nat, independently of the scores.
+At the preset batch size of 12, each head runs its private blocks and projection
+on six utterances. Every utterance goes to exactly one head per forward.
+
+EAWM computes both reward columns with the usual full-batch statistics before
+the split. Intel uses the WER weights for its rows and Nat uses the MOS weights
+for its rows. Each head divides its weighted error by the number of valid mel
+elements in its own half. The sum of the two losses trains the shared backbone.
+
+Use an even per-device batch size of at least two. The preset drops incomplete
+training batches, keeps all validation samples and leaves inference unchanged.
+It uses standard shuffling and independent EAWM weights. NCL must stay off
+because it compares both heads on the same utterance.
+
 ### RAVEL with negative correlation learning (NCL)
 
 ```bash
@@ -242,7 +264,8 @@ The default exponential strategy exactly preserves the previous
 
 `non-blending` and constant ratios of 0 or 1 skip the unused head's blocks
 and projection. Other strategies evaluate both heads from the same shared
-features. Training always evaluates all enabled heads.
+features. Training evaluates all enabled heads, each on its assigned rows
+when random batch splitting is enabled.
 The solver updates `x_next = x + dt * v_route`.
 Routing uses actual flow times, including nonuniform tapered schedules.
 Hard switching uses the velocity at the start of each Euler step; a step that

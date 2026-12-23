@@ -107,8 +107,9 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
-        # NCL belongs to the training loss and never enters inference routing.
+        # Keep training-only settings out of inference routing.
         ncl_lambda = route_options.pop("ncl_lambda", 0.0)
+        split_batch = route_options.pop("split_batch", False)
         unknown_route_options = set(route_options) - {"enabled", "experts", "kappa", "strategy", "head", "gamma", "tau"}
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
@@ -236,6 +237,7 @@ class MoMoVoice(BaseLightningClass):
             reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
             rw_route=self.rw_route_enabled,
             ncl_lambda=ncl_lambda,
+            split_batch=split_batch,
             rw_route_kappa=route_options.get("kappa", 4.0),
             rw_route_sampling={
                 key: value for key, value in route_options.items() if key not in ("enabled", "experts", "kappa")

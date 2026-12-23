@@ -1035,11 +1035,14 @@ class Generator(nn.Module):
         reward_bins=None,
         return_heads=False,
         rw_route_sampling=None,
+        head_indices=None,
     ):
         batch, _, seq_len = x.shape
         routing = self.resolve_rw_route_sampling(rw_route_sampling)
         if return_heads and not self.rw_route:
             raise ValueError("return_heads requires an RW-Route generator.")
+        if head_indices is not None and (not self.training or not return_heads or len(self.reward_experts.heads) != 2):
+            raise ValueError("head_indices requires two-head RW-Route training with return_heads=True.")
         if window_size is not None and window_size <= 0:
             raise ValueError("window_size must be positive.")
         if self.reward_num_bins:
@@ -1166,10 +1169,20 @@ class Generator(nn.Module):
         heads = self.reward_experts.heads if return_heads or routing.single_head is None else (routing.single_head,)
         projections = {"intel": self.proj_out, "nat": self.proj_out_quality}
         velocities = []
-        for head in heads:
-            hidden = self._run_blocks(self.head_blocks[head], x, t_emb, **attention)
+        for index, head in enumerate(heads):
+            hidden, head_time, head_mask, head_attention = x, t_emb, mask, attention
+            if head_indices is not None:
+                # Only the private blocks and projection see a subset. Indexing
+                # keeps both paths connected to the same full-batch backbone.
+                rows = head_indices[index]
+                hidden = x[rows]
+                head_mask = mask[rows] if mask is not None else None
+                if self.head_blocks[head]:
+                    head_time = t_emb[rows]
+                    head_attention = dict(attention, mask=mask_bool[rows] if mask_bool is not None else None)
+            hidden = self._run_blocks(self.head_blocks[head], hidden, head_time, **head_attention)
             velocity = projections[head](hidden.transpose(1, 2))
-            velocities.append(velocity * mask if mask is not None else velocity)
+            velocities.append(velocity * head_mask if head_mask is not None else velocity)
         if return_heads:
             return tuple(velocities)
         if len(velocities) == 1:

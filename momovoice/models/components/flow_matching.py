@@ -43,6 +43,7 @@ class BASECFM(torch.nn.Module, ABC):
         rw_route_loss_weights=None,
         rw_route_experts=None,
         ncl_lambda=0.0,
+        split_batch=False,
     ):
         super().__init__()
         self.n_feats = n_feats
@@ -66,6 +67,13 @@ class BASECFM(torch.nn.Module, ABC):
         if ncl_lambda and (not rw_route or count != 2):
             raise ValueError("Negative correlation learning requires both RW-Route experts.")
         self.ncl_lambda = ncl_lambda
+        if not isinstance(split_batch, bool):
+            raise TypeError("rw_route.split_batch must be a boolean.")
+        if split_batch and (not rw_route or count != 2):
+            raise ValueError("rw_route.split_batch requires both RW-Route experts.")
+        if split_batch and ncl_lambda:
+            raise ValueError("rw_route.split_batch requires ncl_lambda=0 because NCL compares the same utterance.")
+        self.split_batch = split_batch
         self.last_route_metrics = {}
         self.solver = cfm_params.solver
         self.configure_sampling(
@@ -200,6 +208,16 @@ class BASECFM(torch.nn.Module, ABC):
                 count = len(self.reward_experts.names)
                 if sample_weights is None or sample_weights.shape != (x.shape[0], count):
                     raise ValueError(f"RW-Route training requires sample_weights with shape (batch, {count}).")
+                if self.split_batch:
+                    batch = x.shape[0]
+                    if batch < 2 or batch % 2:
+                        raise ValueError(
+                            "rw_route.split_batch requires an even per-device batch size of at least 2. "
+                            "Set data.train_drop_last=true to skip incomplete training batches."
+                        )
+                    # Use the same partition for post-backbone features and for the loss.
+                    indices = torch.randperm(batch, device=x.device).chunk(2)
+                    return {"return_heads": True, "head_indices": indices}
                 return {"return_heads": True}
             if sample_weights is not None:
                 raise ValueError("RW-Route validation uses unweighted blended predictions; omit sample_weights.")
@@ -362,14 +380,21 @@ class BASECFM(torch.nn.Module, ABC):
             return loss
         return error.sum() / denominator
 
-    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None):
+    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None, head_indices=None):
         if self.rw_route and self.training:
             if not isinstance(velocity, (tuple, list)) or len(velocity) != len(self.reward_experts.names):
                 raise ValueError("RW-Route training requires one velocity per enabled reward expert.")
-            losses = [
-                self._masked_flow_loss(prediction, target, mask, sample_weights[:, index])
-                for index, prediction in enumerate(velocity)
-            ]
+            losses = []
+            for index, prediction in enumerate(velocity):
+                weights = sample_weights[:, index]
+                if head_indices is None:
+                    loss = self._masked_flow_loss(prediction, target, mask, weights)
+                else:
+                    # Each head keeps the original EAWM weights and averages
+                    # over only the valid frames in its own half.
+                    rows = head_indices[index]
+                    loss = self._masked_flow_loss(prediction, target[rows], mask[rows], weights[rows])
+                losses.append(loss)
             self.last_route_metrics = {
                 f"{name}_loss": loss.detach() for name, loss in zip(self.reward_experts.metrics, losses)
             }
@@ -459,6 +484,7 @@ class BASECFM(torch.nn.Module, ABC):
             u,
             mask,
             sample_weights,
+            head_indices=reward_kwargs.get("head_indices"),
         )
         return loss, xt
 
@@ -482,6 +508,7 @@ class FlowMatchingGenerator(BASECFM):
         rw_route_sampling=None,
         rw_route_experts=None,
         ncl_lambda=0.0,
+        split_batch=False,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -495,6 +522,7 @@ class FlowMatchingGenerator(BASECFM):
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
             ncl_lambda=ncl_lambda,
+            split_batch=split_batch,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -545,6 +573,7 @@ class CFMForcingGenerator(BASECFM):
         rw_route_sampling=None,
         rw_route_experts=None,
         ncl_lambda=0.0,
+        split_batch=False,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -558,6 +587,7 @@ class CFMForcingGenerator(BASECFM):
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
             ncl_lambda=ncl_lambda,
+            split_batch=split_batch,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -845,5 +875,7 @@ class CFMForcingGenerator(BASECFM):
             **estimator_kwargs,
         )
         target = x1 - noise
-        loss = self._flow_matching_loss(velocity, target, mask, sample_weights)
+        loss = self._flow_matching_loss(
+            velocity, target, mask, sample_weights, head_indices=reward_kwargs.get("head_indices")
+        )
         return loss, xt

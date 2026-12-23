@@ -66,10 +66,13 @@ class TextMelDataModule(LightningDataModule):
         prefetch_factor=None,
         speaker_cleaners=None,
         reward_stratified=False,
+        train_drop_last=False,
     ):
         super().__init__()
         if not isinstance(reward_stratified, bool):
             raise TypeError("reward_stratified must be a boolean.")
+        if not isinstance(train_drop_last, bool):
+            raise TypeError("train_drop_last must be a boolean.")
 
         # this line allows to access init params with 'self.hparams' attribute
         # also ensures init params will be stored in ckpt
@@ -154,6 +157,7 @@ class TextMelDataModule(LightningDataModule):
         return DataLoader(
             dataset=self.trainset,
             sampler=sampler,
+            drop_last=self.hparams.train_drop_last,
             **self._dataloader_kwargs(shuffle=sampler is None),
         )
 

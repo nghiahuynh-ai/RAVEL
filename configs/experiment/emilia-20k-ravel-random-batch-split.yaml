@@ -1,0 +1,20 @@
+# @package _global_
+
+defaults:
+  - emilia-20k
+  - _self_
+
+tags: ["emilia-20k", "ravel", "random-batch-split"]
+run_name: emilia-20k-ravel-random-batch-split
+test: false
+
+trainer:
+  max_steps: 1000000
+  check_val_every_n_epoch: null
+
+data:
+  train_drop_last: true # Keep complete, even-sized batches on every rank.
+
+model:
+  rw_route:
+    split_batch: true
