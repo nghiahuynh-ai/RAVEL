@@ -104,7 +104,16 @@ textarea::placeholder { color: var(--faint); }
 .voice { position: relative; display: flex; align-items: center; gap: 11px; padding: 11px 12px; border-radius: 15px; border: 1px solid var(--line); background: rgba(255,255,255,.025);
   cursor: pointer; transition: transform .2s, border-color .2s, background .2s; text-align: left; }
 .voice:hover { transform: translateY(-2px); border-color: var(--line-strong); background: rgba(255,255,255,.05); }
-.voice.selected { border-color: rgba(255,31,75,.7); background: linear-gradient(140deg, rgba(255,31,75,.16), rgba(123,60,255,.08)); box-shadow: 0 10px 30px -14px var(--red-glow); }
+.voice.selected, .reference.selected { border-color: rgba(255,31,75,.7); background: linear-gradient(140deg, rgba(255,31,75,.16), rgba(123,60,255,.08)); box-shadow: 0 10px 30px -14px var(--red-glow); }
+.reference { display: flex; align-items: center; gap: 4px; padding: 4px 10px; margin-bottom: 10px; border: 1px dashed var(--line-strong); border-radius: 15px; }
+.reference.selected { border-style: solid; }
+.reference button { padding: 8px; background: none; border: 0; border-radius: 10px; cursor: pointer; }
+.reference button:hover, .reference .on { background: var(--line); color: var(--red-2); }
+.ref-choose { display: flex; align-items: center; gap: 14px; text-align: left; flex: 1; min-width: 0; }
+.ref-choose .ico { color: var(--red-2); }
+.ref-choose > span { min-width: 0; }
+.ref-choose .voice-name { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ref-hint { display: block; font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
 .voice-name { font-size: 13px; font-weight: 600; line-height: 1.25; }
 .voice-meta { font-size: 11px; color: var(--faint); font-family: var(--mono); margin-top: 2px; }
 .avatar { width: 36px; height: 36px; border-radius: 12px; flex: none; display: grid; place-items: center; font-weight: 700; font-size: 13px; color: white; position: relative; }
@@ -113,7 +122,10 @@ textarea::placeholder { color: var(--faint); }
 .voice:hover .preview, .voice .preview.on { opacity: 1; }
 .voice .preview .ico { width: 15px; height: 15px; }
 
-.advanced { margin-top: 22px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,.02); overflow: hidden; }
+.mode-options { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 22px; }
+#modeHint { font-size: 12px; color: var(--muted); }
+.advanced { margin-top: 14px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,.02); overflow: hidden; }
+.advanced.full-utterance .stream-only { display: none; }
 .advanced summary { list-style: none; cursor: pointer; padding: 14px 16px; display: flex; justify-content: space-between; align-items: center; font-size: 13.5px; font-weight: 600; color: var(--muted); }
 .advanced summary::-webkit-details-marker { display: none; }
 .advanced summary > span { display: flex; align-items: center; gap: 10px; }
@@ -139,7 +151,8 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 .advanced .toggle { margin: 10px 16px 16px; }
 
 .toggle { display: inline-flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; }
-.toggle input { display: none; }
+.toggle input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.toggle input:focus-visible + .switch { outline: 2px solid var(--text); outline-offset: 3px; }
 .toggle .switch { width: 36px; height: 21px; border-radius: 999px; background: var(--track); position: relative; transition: background .25s; flex: none; }
 .toggle .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: white; transition: transform .25s cubic-bezier(.2,.8,.2,1); }
 .toggle input:checked + .switch { background: var(--red); }
@@ -263,7 +276,7 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border: 0; bo
 .foot { text-align: center; color: var(--faint); font-size: 12px; padding: 10px 0 30px; font-family: var(--mono); }
 
 @media (max-width: 1060px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
   .player { position: static; }
 }
 @media (max-width: 560px) {

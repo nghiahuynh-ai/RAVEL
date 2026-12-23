@@ -7,17 +7,21 @@ import importlib.metadata
 import importlib.util
 import logging
 import math
+import multiprocessing
 import os
 import shutil
 import signal
 import uuid
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import grpc
 
+from momovoice.reference import ReferenceAudioError, encode_reference
 from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
-from streaming_app.service.config import LIMITS, Config
+from streaming_app.service.config import LIMITS, MAX_REFERENCE_SECONDS, Config
 from streaming_app.service.store import JobStore
 
 LOG = logging.getLogger(__name__)
@@ -25,7 +29,7 @@ SGLANG_VERSION = "0.5.9"
 
 
 def configure_cuda_environment():
-    # All learned inference is ONNX; the scheduler never needs DeepGEMM JIT.
+    # Synthesis uses ONNX, so the scheduler never needs DeepGEMM JIT.
     os.environ["SGLANG_ENABLE_JIT_DEEPGEMM"] = "0"
     if os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH"):
         return
@@ -93,6 +97,8 @@ class InferenceWorker(rpc.InferenceServiceServicer):
         self.store = JobStore(config)
         self.worker_id = uuid.uuid4().hex[:12]
         self.tasks = {}
+        self.reference_pool = None
+        self.reference_lock = asyncio.Lock()
 
     async def authorize(self, context):
         supplied = dict(context.invocation_metadata()).get("authorization", "")
@@ -111,8 +117,8 @@ class InferenceWorker(rpc.InferenceServiceServicer):
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "Attempt belongs to another worker")
         identity = (job["id"], job["attempt"])
         if self.store.active(*identity) and identity not in self.tasks:
-            # Every submission enters async_generate immediately. Only SGLang
-            # limits active prefills/decodes; this process has no waiting queue.
+            # Presets enter SGLang immediately. Uploaded clips first need both
+            # conditioning vectors, with their lease renewed like any other job.
             task = asyncio.create_task(self.execute(job))
             self.tasks[identity] = task
             task.add_done_callback(lambda done: self.tasks.pop(identity, None))
@@ -131,11 +137,47 @@ class InferenceWorker(rpc.InferenceServiceServicer):
         # removes waiting requests as well as currently decoding requests.
         self.engine.tokenizer_manager.abort_request(attempt)
 
+    async def prepare_reference(self, job_id, attempt):
+        # Spawn lazily and isolate the speaker recipe's patched Transformers from
+        # SGLang. Only one clip at a time is read into memory per worker.
+        async with self.reference_lock:
+            if not self.store.active(job_id, attempt):
+                return False
+            data = await asyncio.to_thread(self.store.reference_audio, job_id, attempt)
+            if data is None:
+                return False
+            if self.reference_pool is None:
+                self.reference_pool = ProcessPoolExecutor(
+                    max_workers=1, mp_context=multiprocessing.get_context("spawn")
+                )
+            try:
+                speaker, style = await asyncio.get_running_loop().run_in_executor(
+                    self.reference_pool, encode_reference, data, self.config, MAX_REFERENCE_SECONDS
+                )
+            except BrokenProcessPool:
+                self.reference_pool.shutdown(wait=False)
+                self.reference_pool = None
+                raise
+            return await asyncio.to_thread(
+                self.store.save_reference_vectors, job_id, attempt, speaker.tobytes(), style.tobytes()
+            )
+
     async def execute(self, job):
         from streaming_app.sglang_model.model import encode_attempt
 
         identity = (job["id"], job["attempt"])
         try:
+            if job["request"]["voice"] is None:
+                try:
+                    if not await self.prepare_reference(*identity):
+                        return
+                except ReferenceAudioError as error:
+                    self.store.finish(*identity, error=str(error))
+                    return
+                except Exception:
+                    LOG.exception("Reference encoding failed for job %s", job["id"])
+                    self.store.finish(*identity, error="Could not extract speaker and style. Check worker logs.")
+                    return
             await self.engine.async_generate(
                 input_ids=encode_attempt(*identity),
                 rid=job["attempt"],
@@ -202,6 +244,8 @@ async def run_worker(config, engine, max_steps, stopped):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if worker.reference_pool is not None:
+            worker.reference_pool.shutdown(wait=False, cancel_futures=True)
         maintenance.cancel()
         await asyncio.gather(maintenance, return_exceptions=True)
         stop.cancel()

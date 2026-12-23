@@ -1,12 +1,15 @@
 """Durability, protocol and actual ONNX execution tests without model checkpoints."""
 
 import asyncio
+import base64
+import io
 import json
 import time
 import unicodedata
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from types import SimpleNamespace
 
 import grpc
 import numpy as np
@@ -20,7 +23,12 @@ from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.server import build_app
 from streaming_app.service.api import Service, public_job
-from streaming_app.service.config import Config, validate_request
+from streaming_app.service.config import (
+    MAX_REFERENCE_BYTES,
+    MAX_REFERENCE_SECONDS,
+    Config,
+    validate_request,
+)
 from streaming_app.service.grpc_server import create_server
 from streaming_app.service.onnx_runtime import OnnxRuntime
 from streaming_app.service.store import Conflict, JobStore
@@ -147,6 +155,8 @@ def test_worker_crash_deadline_and_retention(config):
         {"context": 0.2},
         {"normalize": True},
         {"normalize": "false"},
+        {"streaming": "false"},
+        {"streaming": 0},
         {"guidance": 5},
     ],
 )
@@ -349,6 +359,180 @@ def test_browser_disconnect_cancels_only_browser_job(config):
     assert service.store.get(api_job["id"])["state"] == "queued"
 
 
+@pytest.fixture
+def reference_clip():
+    return (Config().voices_dir / "narrator.wavs.flac").read_bytes()
+
+
+def test_browser_reference_upload_and_http_submission(config, reference_clip):
+    clips = []
+
+    def prepare(job):
+        identity = job["id"], job["attempt"]
+        clips.append(service.store.reference_audio(*identity))
+        assert service.store.save_reference_vectors(*identity, b"speaker", b"style")
+
+    service = Service(config, dispatch=prepare)
+    app = build_app(voices_dir=config.voices_dir, stub=Stub(service, complete=True))
+    with TestClient(app) as client:
+        assert 'id="refAudio"' in client.get("/").text
+        assert client.get("/api/info").json()["max_reference_bytes"] == MAX_REFERENCE_BYTES
+        assert client.get("/api/info").json()["defaults"]["streaming"] is True
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"text": "test", "ref_audio": True, "streaming": False})
+            ws.send_bytes(reference_clip)
+            assert ws.receive_json()["type"] == "queued"
+            accepted = ws.receive_json()
+            assert accepted["voice"] is None and "ref_audio" not in accepted["settings"]
+            assert accepted["settings"]["streaming"] is False
+            assert "chunk" not in accepted["settings"]
+            assert ws.receive_json()["type"] == "chunk"
+            assert ws.receive_bytes() == b"\0" * 8
+            assert ws.receive_json()["type"] == "done"
+        with client.websocket_connect("/ws") as ws:
+            ws.send_json({"text": "test", "ref_audio": True})
+            ws.send_text("not binary")
+            assert ws.receive_json()["type"] == "error"
+        encoded = base64.b64encode(reference_clip).decode()
+        response = client.post("/api/jobs", json={"text": "test", "ref_audio": encoded, "streaming": False})
+        assert response.status_code == 202
+        assert response.json()["request"]["streaming"] is False
+        assert "ref_audio" not in response.json()["request"]
+        assert client.post("/api/jobs", json={"text": "test", "voice": "voice", "streaming": 1}).status_code == 422
+        assert client.post("/api/jobs", json={"text": "test", "ref_audio": "bad!"}).status_code == 422
+    assert clips == [reference_clip, reference_clip]
+
+
+@pytest.mark.asyncio
+async def test_gateway_receives_a_full_minute_in_one_reply(config):
+    service = Service(config, dispatch=lambda job: None)
+    server, _, port = await create_server(service, "127.0.0.1:0")
+    app = build_app(f"127.0.0.1:{port}", voices_dir=config.voices_dir)
+    try:
+        async with app.router.lifespan_context(app):
+            stub = app.state.stub
+            job = await stub.SubmitJob(pb.SubmitJobRequest(text="test", voice="voice", streaming=False))
+            identity = job.job_id, service.store.get(job.job_id)["attempt"]
+            service.store.start(*identity)
+            samples = 60 * 24000  # float32 PCM exceeds the default gRPC receive limit
+            header = {"index": 0, "total": samples, "samples": samples}
+            assert service.store.append_chunk(*identity, header, bytes(samples * 4))
+            assert service.store.finish(*identity, result_path="result.wav")
+            replies = [reply async for reply in stub.StreamChunks(pb.ChunksRequest(job_id=job.job_id))]
+            assert len(replies) == 1 and replies[0].job.status == "succeeded"
+            assert len(replies[0].chunks[0].pcm_f32le) == samples * 4
+    finally:
+        await server.stop(0)
+
+
+@pytest.mark.asyncio
+async def test_grpc_reference_identity_privacy_and_cancellation(config, reference_clip):
+    service = Service(config, dispatch=lambda job: None)
+    server, _, port = await create_server(service, "127.0.0.1:0")
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = rpc.SynthesisServiceStub(channel)
+            assert len(reference_clip) > 65536
+            message = pb.SubmitJobRequest(
+                text="test", ref_audio=reference_clip, idempotency_key="clip", streaming=False
+            )
+            job = await stub.SubmitJob(message)
+            assert "ref_audio" not in job.request_json and json.loads(job.request_json)["voice"] is None
+            assert json.loads(job.request_json)["streaming"] is False
+            identity = job.job_id, service.store.get(job.job_id)["attempt"]
+            assert service.store.reference_audio(*identity) == reference_clip
+            assert (await stub.SubmitJob(message)).job_id == job.job_id
+            message.ref_audio += b"changed"
+            with pytest.raises(grpc.aio.AioRpcError) as conflict:
+                await stub.SubmitJob(message)
+            assert conflict.value.code() == grpc.StatusCode.ALREADY_EXISTS
+            await stub.CancelJob(pb.JobRequest(job_id=job.job_id))
+            assert not service.store.save_reference_vectors(*identity, b"late", b"late")
+            with service.store.connection() as db:
+                assert db.execute("SELECT count(*) FROM job_references").fetchone()[0] == 0
+            for bad in ({"voice": "voice", "ref_audio": reference_clip}, {"ref_audio": b""}, {}):
+                with pytest.raises(grpc.aio.AioRpcError) as invalid:
+                    await stub.SubmitJob(pb.SubmitJobRequest(text="test", **bad))
+                assert invalid.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    finally:
+        await server.stop(0)
+
+
+def test_invalid_reference_audio(config):
+    from momovoice.reference import ReferenceAudioError, decode_reference
+
+    for data in (b"", b"x" * (MAX_REFERENCE_BYTES + 1)):
+        with pytest.raises(ValueError, match="Reference audio"):
+            validate_request({"text": "test", "ref_audio": data}, config, config.manifest(), config.voices())
+    with pytest.raises(ReferenceAudioError, match="Could not read"):
+        decode_reference(b"invalid", MAX_REFERENCE_SECONDS)
+    for seconds, reason in ((0.5, "between"), (31, "between"), (1, "silent")):
+        clip = io.BytesIO()
+        with wave.open(clip, "wb") as handle:
+            handle.setparams((1, 2, 16000, 0, "NONE", ""))
+            handle.writeframes(b"\0\0" * int(seconds * 16000))
+        with pytest.raises(ReferenceAudioError, match=reason):
+            decode_reference(clip.getvalue(), MAX_REFERENCE_SECONDS)
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.asyncio
+async def test_worker_extracts_both_vectors_before_onnx(config, reference_clip, monkeypatch, streaming):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torchaudio")
+    pytest.importorskip("soxr")
+    from momovoice import reference
+    from streaming_app.service.worker import InferenceWorker
+    from streaming_app.sglang_model.model import decode_attempt
+
+    config = replace(config, reference_device="cpu")
+    make_graphs(config)
+    service = Service(config, dispatch=lambda job: None)
+    runtime = OnnxRuntime(config, service.store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(9))
+    calls = []
+
+    def speaker(waveform):
+        assert waveform.shape == (1, 16000)  # recipe duration cap
+        calls.append("speaker")
+        return torch.tensor([[2.5]])
+
+    def style(*, audio, audio_lens, freeze_audio_encoder):
+        assert freeze_audio_encoder and audio.shape == (1, audio_lens.item())
+        assert audio.shape[1] > 16000
+        calls.append("style")
+        return torch.tensor([[-3.5]]), None, None
+
+    monkeypatch.setattr(reference, "load_speaker", lambda *_: (speaker, 16000, 16000))
+    monkeypatch.setattr(reference, "load_style", lambda *_: style)
+
+    async def generate(input_ids, **kwargs):
+        calls.append("generate")
+        identity = decode_attempt(input_ids)
+        assert service.store.reference_audio(*identity) is None
+        state = runtime.prepare(*identity)
+        assert len(state.branches) == 2
+        for _, _, spk, delivery in state.branches:
+            np.testing.assert_array_equal(spk, [2.5])
+            np.testing.assert_array_equal(delivery, [-3.5])
+        for _ in range(10):
+            if state.job_id in runtime.step([state]):
+                break
+
+    worker = InferenceWorker(config, SimpleNamespace(async_generate=generate), 100)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker.reference_pool = pool
+        job = service.submit({"text": "test", "ref_audio": reference_clip, "guidance": 2, "streaming": streaming})
+        await worker.execute(job)
+        assert service.store.get(job["id"])["state"] == "succeeded"
+        assert len(service.store.read_chunks(job["id"])) == (3 if streaming else 1)
+        bad = service.submit({"text": "test", "ref_audio": b"invalid"})
+        await worker.execute(bad)
+        assert "Could not read" in service.store.get(bad["id"])["error"]
+    assert calls == ["speaker", "style", "generate"]
+    with service.store.connection() as db:
+        assert db.execute("SELECT count(*) FROM job_references").fetchone()[0] == 0
+
+
 @pytest.mark.asyncio
 async def test_chunk_stream_auth_resume_backlog_and_disconnect(config):
     config = replace(config, api_key="secret")
@@ -501,6 +685,30 @@ def make_graphs(config):
             ("magnitude", np.array(0.2, np.float32)),
         ],
     )
+
+
+def test_non_streaming_uses_one_full_utterance_window(config):
+    make_graphs(config)
+    store = JobStore(config)
+    # Longer than the maximum streaming chunk of four seconds at 50 frames/s.
+    runtime = OnnxRuntime(config, store, provider="CPUExecutionProvider", tokenizer=lambda _: np.arange(249))
+    job = store.submit(request(config, streaming=False, guidance=2, chunk=0.08, context=1), "full")
+    state = runtime.prepare(job["id"], job["attempt"])
+    assert state.frames == 249 and state.x.shape == (2, 249)
+    assert runtime.frame_count(state, "context") == runtime.frame_count(state, "lookahead") == 0
+    assert runtime.step([state]) == set()
+    assert not store.read_chunks(job["id"])
+    assert runtime.step([state]) == {job["id"]}
+    [(header, pcm)] = store.read_chunks(job["id"])
+    assert header["n_chunks"] == 1 and header["start"] == 0
+    assert header["samples"] == header["total"] == len(pcm) // 4 == 496
+    assert store.get(job["id"])["state"] == "succeeded"
+    assert store.submit(request(config, streaming=False, guidance=2), "full")["id"] == job["id"]
+    with pytest.raises(Conflict):
+        store.submit(request(config, streaming=True, guidance=2), "full")
+    preset = store.submit(request(config), "default")
+    assert preset["request"]["streaming"] is True
+    assert store.submit(request(config, streaming=True), "default")["id"] == preset["id"]
 
 
 def test_actual_onnx_continuous_batching_context_and_results(config):

@@ -8,7 +8,12 @@ import grpc
 
 from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
-from streaming_app.service.config import LIMITS, validate_request
+from streaming_app.service.config import (
+    LIMITS,
+    MAX_REFERENCE_BYTES,
+    MAX_REFERENCE_SECONDS,
+    validate_request,
+)
 from streaming_app.service.store import JobStore, WorkerUnavailable
 
 
@@ -74,9 +79,11 @@ class Service:
             "device": "onnxruntime",
             "sample_rate": self.manifest["sample_rate"],
             "hop_length": self.manifest["hop_length"],
-            "defaults": self.manifest["defaults"],
+            "defaults": {**self.manifest["defaults"], "streaming": True},
             "limits": LIMITS,
             "max_text_chars": self.config.max_text_chars,
+            "max_reference_bytes": MAX_REFERENCE_BYTES,
+            "max_reference_seconds": MAX_REFERENCE_SECONDS,
             "normalizer_available": False,
             "busy": bool(health["jobs"].get("running")),
             "ready": health["ready"],

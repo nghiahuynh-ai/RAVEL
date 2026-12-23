@@ -40,6 +40,15 @@ class JobStore:
                     error TEXT, result_path TEXT, elapsed_ms REAL, rtf REAL
                 );
                 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
+                CREATE TABLE IF NOT EXISTS job_references (
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                    audio BLOB, speaker BLOB, style BLOB
+                );
+                CREATE TRIGGER IF NOT EXISTS release_reference AFTER UPDATE OF state ON jobs
+                WHEN NEW.state IN ('succeeded','failed','cancelled')
+                BEGIN
+                    DELETE FROM job_references WHERE job_id=NEW.id;
+                END;
                 CREATE TABLE IF NOT EXISTS chunks (
                     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
                     chunk_index INTEGER NOT NULL, header TEXT NOT NULL, pcm BLOB NOT NULL,
@@ -94,13 +103,23 @@ class JobStore:
             raise KeyError("Job not found")
         row = dict(row)
         row["request"] = json.loads(row["request"])
+        row["request"].setdefault("streaming", True)
         return row
 
     def submit(self, request, idempotency_key=None):
         if idempotency_key is not None and (not idempotency_key or len(idempotency_key) > 128):
             raise ValueError("Idempotency key must contain 1–128 characters")
+        # Keep clips and embeddings out of the JSON returned by every job RPC.
+        request = request.copy()
+        audio = request.pop("ref_audio", None)
+        # Preserve fingerprints for preset jobs submitted before streaming was optional.
+        if request.get("streaming") is True:
+            del request["streaming"]
         encoded = json.dumps(request, sort_keys=True, ensure_ascii=False, allow_nan=False)
-        fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
+        digest = hashlib.sha256(encoded.encode())
+        if audio is not None:
+            digest.update(audio)
+        fingerprint = digest.hexdigest()
         now = time.time()
         with self.connection(write=True) as db:
             if idempotency_key:
@@ -126,7 +145,32 @@ class JobStore:
                     now + self.config.lease_seconds,
                 ),
             )
+            if audio is not None:
+                db.execute("INSERT INTO job_references(job_id,audio) VALUES(?,?)", (job_id, audio))
             return self.decode(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+    def reference_audio(self, job_id, attempt):
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT audio FROM job_references JOIN jobs ON jobs.id=job_id "
+                "WHERE job_id=? AND attempt=? AND state='queued'",
+                (job_id, attempt),
+            ).fetchone()
+            return row["audio"] if row else None
+
+    def save_reference_vectors(self, job_id, attempt, speaker, style):
+        """Replace the clip only if this attempt is still waiting for conditioning."""
+        now = time.time()
+        with self.connection(write=True) as db:
+            return (
+                db.execute(
+                    "UPDATE job_references SET audio=NULL,speaker=?,style=? WHERE job_id=? "
+                    "AND EXISTS (SELECT 1 FROM jobs WHERE id=job_id AND attempt=? AND state='queued' "
+                    "AND deadline>? AND lease_until>?)",
+                    (speaker, style, job_id, attempt, now, now),
+                ).rowcount
+                == 1
+            )
 
     def get(self, job_id):
         with self.connection() as db:
@@ -168,7 +212,15 @@ class JobStore:
                 "SELECT * FROM jobs WHERE id=? AND attempt=? AND state='running' AND deadline>? AND lease_until>?",
                 (job_id, attempt, now, now),
             ).fetchone()
-            return self.decode(row) if row else None
+            if row is None:
+                return None
+            job = self.decode(row)
+            if job["request"].get("voice") is None:
+                vectors = db.execute("SELECT speaker,style FROM job_references WHERE job_id=?", (job_id,)).fetchone()
+                if vectors is None or vectors["speaker"] is None or vectors["style"] is None:
+                    raise ValueError("Reference audio has not been encoded")
+                job["reference_vectors"] = tuple(vectors)
+            return job
 
     def heartbeat(self, job_id, attempt):
         now = time.time()

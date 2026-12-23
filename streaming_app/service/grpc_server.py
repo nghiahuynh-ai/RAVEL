@@ -15,7 +15,7 @@ from grpc_reflection.v1alpha import reflection
 from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
 from streaming_app.service.api import Service, public_job
-from streaming_app.service.config import Config
+from streaming_app.service.config import MAX_CHUNK_REPLY_BYTES, MAX_REFERENCE_BYTES, MAX_REQUEST_BYTES, Config
 from streaming_app.service.store import TERMINAL, Conflict, WorkerUnavailable
 
 LOG = logging.getLogger(__name__)
@@ -49,6 +49,8 @@ class SynthesisService(rpc.SynthesisServiceServicer):
             await context.abort(grpc.StatusCode.INTERNAL, "Service operation failed")
 
     async def SubmitJob(self, request, context):
+        if request.ByteSize() - len(request.ref_audio) > MAX_REQUEST_BYTES:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Synthesis metadata exceeds 64 KiB")
         payload = {field.name: value for field, value in request.ListFields() if field.name != "idempotency_key"}
         job = await self.call(context, self.service.submit, payload, request.idempotency_key or None)
         return pb.Job(**public_job(job))
@@ -115,8 +117,8 @@ class SynthesisService(rpc.SynthesisServiceServicer):
 async def create_server(service, address):
     server = grpc.aio.server(
         options=[
-            ("grpc.max_receive_message_length", 65536),
-            ("grpc.max_send_message_length", 8 * 1024 * 1024),
+            ("grpc.max_receive_message_length", MAX_REFERENCE_BYTES + MAX_REQUEST_BYTES),
+            ("grpc.max_send_message_length", MAX_CHUNK_REPLY_BYTES),
         ]
     )
     rpc.add_SynthesisServiceServicer_to_server(SynthesisService(service), server)

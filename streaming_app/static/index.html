@@ -39,7 +39,7 @@
   <main class="layout">
     <section class="hero">
       <h1>Hear it <span class="grad">while it's being made.</span></h1>
-      <p>Each window of speech is generated, vocoded and sent to your browser as soon as it is ready. Press play on the first chunk while the rest is still being written.</p>
+      <p>Stream speech as each chunk is ready, or turn streaming off to generate the whole recording in one pass.</p>
     </section>
 
     <section class="card composer">
@@ -56,31 +56,48 @@
         <h2><span class="step-num">2</span>Pick a voice</h2>
         <span class="hint">Tap ▶ to hear the reference</span>
       </div>
+      <div class="reference" id="reference">
+        <input type="file" id="refAudio" accept=".wav,.flac,.mp3,audio/wav,audio/flac,audio/mpeg" hidden />
+        <button type="button" class="ref-choose" id="refChoose" disabled>
+          <svg viewBox="0 0 24 24" class="ico"><path d="M12 16V3M7 8l5-5 5 5M4 15v5h16v-5" /></svg>
+          <span><span class="voice-name" id="refName">Upload reference audio</span>
+            <span class="ref-hint" id="refHint">Use a recording for both voice and style</span></span>
+        </button>
+        <button type="button" class="preview" id="refPreview" aria-label="Preview reference audio" hidden></button>
+        <button type="button" id="refRemove" aria-label="Remove reference audio" title="Remove reference audio" hidden>
+          <svg viewBox="0 0 24 24" class="ico"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
       <div class="voices" id="voices"></div>
+
+      <div class="mode-options">
+        <label class="toggle"><input type="checkbox" id="streaming" checked autocomplete="off" aria-describedby="modeHint" /><span class="switch"></span>Streaming mode</label>
+        <span id="modeHint">Receive audio chunk by chunk</span>
+      </div>
 
       <details class="advanced" id="advanced">
         <summary>
-          <span><svg viewBox="0 0 24 24" class="ico"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>Streaming settings</span>
+          <span><svg viewBox="0 0 24 24" class="ico"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>Generation settings</span>
           <svg viewBox="0 0 24 24" class="ico chevron"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
-        <div class="window-viz" aria-label="Streaming window layout">
+        <div class="window-viz stream-only" aria-label="Streaming window layout">
           <div class="wv-seg wv-context" id="wvContext"><span>context</span><b id="wvContextLabel"></b></div>
           <div class="wv-seg wv-chunk" id="wvChunk"><span>emitted chunk</span><b id="wvChunkLabel"></b></div>
           <div class="wv-seg wv-look" id="wvLook"><span>lookahead</span><b id="wvLookLabel"></b></div>
         </div>
-        <p class="wv-caption">Every window is generated from noise in <b id="wvSteps"></b> steps. Only the middle part is played. The context is copied from the previous output, and the lookahead is discarded and generated again in the next window.</p>
+        <p class="wv-caption stream-only">Every window is generated from noise in <b id="wvSteps"></b> steps. Only the middle part is played. The context is copied from the previous output, and the lookahead is discarded and generated again in the next window.</p>
         <div class="sliders">
-          <label class="slider"><span>Chunk <output id="chunkOut"></output></span><input type="range" id="chunk" min="0.16" max="2.56" step="0.08" /></label>
-          <label class="slider"><span>Context <output id="contextOut"></output></span><input type="range" id="context" min="0" max="1.28" step="0.04" /></label>
-          <label class="slider"><span>Lookahead <output id="lookaheadOut"></output></span><input type="range" id="lookahead" min="0" max="1.28" step="0.04" /></label>
-          <label class="slider"><span>Steps per window <output id="stepsOut"></output></span><input type="range" id="steps" min="2" max="64" step="1" /></label>
+          <label class="slider stream-only"><span>Chunk <output id="chunkOut"></output></span><input type="range" id="chunk" min="0.16" max="2.56" step="0.08" /></label>
+          <label class="slider stream-only"><span>Context <output id="contextOut"></output></span><input type="range" id="context" min="0" max="1.28" step="0.04" /></label>
+          <label class="slider stream-only"><span>Lookahead <output id="lookaheadOut"></output></span><input type="range" id="lookahead" min="0" max="1.28" step="0.04" /></label>
+          <label class="slider"><span>Steps <output id="stepsOut"></output></span><input type="range" id="steps" min="2" max="64" step="1" /></label>
           <label class="slider"><span>Voice guidance <output id="guidanceOut"></output></span><input type="range" id="guidance" min="1" max="4" step="0.1" /></label>
           <label class="slider"><span>Speed <output id="speedOut"></output></span><input type="range" id="speed" min="0.6" max="1.6" step="0.05" /></label>
         </div>
       </details>
 
       <div class="actions">
-        <label class="toggle"><input type="checkbox" id="autoplay" checked /><span class="switch"></span>Auto-play first chunk</label>
+        <label class="toggle"><input type="checkbox" id="autoplay" checked /><span class="switch"></span>Auto-play when ready</label>
         <button class="btn-generate" id="generate">
           <span class="btn-shine"></span>
           <svg viewBox="0 0 24 24" class="ico fill"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z" /></svg>
@@ -96,7 +113,7 @@
           <div class="avatar big" id="nowAvatar">?</div>
           <div>
             <div class="eyebrow" id="nowState">Ready</div>
-            <div class="now-title" id="nowTitle">Nothing streamed yet</div>
+            <div class="now-title" id="nowTitle">No audio yet</div>
           </div>
         </div>
         <div class="eq" id="eq" aria-hidden="true"></div>
@@ -104,7 +121,7 @@
 
       <div class="wave-wrap">
         <canvas id="wave"></canvas>
-        <div class="wave-empty" id="waveEmpty">The waveform appears here, chunk by chunk.</div>
+        <div class="wave-empty" id="waveEmpty">The waveform appears here when audio arrives.</div>
       </div>
 
       <label class="toggle mel-toggle"><input type="checkbox" id="showMel" aria-controls="melSection" autocomplete="off" /><span class="switch"></span>Show mel-spectrogram</label>
@@ -152,13 +169,13 @@
       </div>
 
       <div class="stats">
-        <div class="stat"><div class="stat-label">First chunk</div><div class="stat-value" id="sTtfa">—</div><div class="stat-sub">worker time to first audio</div></div>
+        <div class="stat"><div class="stat-label">Time to audio</div><div class="stat-value" id="sTtfa">—</div><div class="stat-sub">worker time to first audio</div></div>
         <div class="stat"><div class="stat-label">RTF</div><div class="stat-value" id="sRtf">—</div><div class="stat-sub" id="sRtfSub">worker time ÷ audio</div></div>
         <div class="stat"><div class="stat-label">Throughput</div><div class="stat-value" id="sThroughput">—</div><div class="stat-sub" id="sThroughputSub">audio ÷ worker time</div></div>
         <div class="stat"><div class="stat-label">Audio</div><div class="stat-value" id="sAudio">—</div><div class="stat-sub" id="sAudioSub">generated</div></div>
       </div>
 
-      <div class="timeline-wrap">
+      <div class="timeline-wrap" id="timelineWrap">
         <div class="timeline-head"><span>Compute time per window, relative to the chunk length</span><span class="hint">below the line = faster than real time</span></div>
         <div class="timeline" id="timeline"><div class="rt-line"></div></div>
       </div>
@@ -171,12 +188,12 @@
     <div class="section-head">
       <div class="kicker"><span class="kicker-dot"></span>Live demo · continuous batching</div>
       <h2 id="batchTitle">One GPU, many listeners, <span class="grad">all served at once.</span></h2>
-      <p>Send several requests together and watch them stream side by side. The engine runs every active request in the same GPU step, lets new requests join at any moment and releases finished ones immediately. Then run the same requests without batching to see the difference.</p>
+      <p>Send several requests together and watch their progress side by side. New requests can join while others are generating. Run the same requests without batching to compare completion times.</p>
     </div>
 
     <ol class="guide" id="bGuide">
       <li data-step="1"><span class="guide-num">1</span><div><b>Choose the listeners</b><span>How many people ask at the same moment</span></div></li>
-      <li data-step="2"><span class="guide-num">2</span><div><b>Run with batching</b><span>Every row streams at the same time</span></div></li>
+      <li data-step="2"><span class="guide-num">2</span><div><b>Run with batching</b><span>Several requests can run together</span></div></li>
       <li data-step="3"><span class="guide-num">3</span><div><b>Run without batching</b><span>Rows wait in line; compare in Results</span></div></li>
     </ol>
 

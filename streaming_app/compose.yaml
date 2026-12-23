@@ -30,7 +30,11 @@ services:
       context: ..
       dockerfile: streaming_app/Dockerfile
       target: worker
-    environment: *service-env
+    environment:
+      <<: *service-env
+      MOMOVOICE_SPEAKER_REPOSITORY: /models/w2v-BERT-2.0_SV
+      MOMOVOICE_CLSP_MODEL_ID: ${MOMOVOICE_CLSP_MODEL_ID:-yfyeung/CLSP}
+      MOMOVOICE_REFERENCE_DEVICE: ${MOMOVOICE_REFERENCE_DEVICE:-cuda}
     volumes:
       - jobs:/app/streaming_app/data
       - ${MOMOVOICE_MODEL_DIR:-./onnx}:/models:ro

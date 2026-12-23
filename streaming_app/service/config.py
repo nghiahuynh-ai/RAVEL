@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_ROOT = Path(__file__).resolve().parents[1]
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_REFERENCE_BYTES = 8 * 1024 * 1024
+MAX_REFERENCE_SECONDS = 30
+# A single minute of uncompressed 24 kHz float32 audio exceeds gRPC's 4 MiB default.
+MAX_CHUNK_REPLY_BYTES = 16 * 1024 * 1024
 LIMITS = {
     "steps": (1, 64),
     "chunk": (0.08, 4.0),
@@ -35,6 +40,11 @@ class Config:
     cuda_optimized: bool = True
     cuda_graph_cache_size: int = 8
     solver_steps_per_decode: int = 4
+    speaker_repository: Path = APP_ROOT.parents[1] / "w2v-BERT-2.0_SV"
+    speaker_encoder_checkpoint: str = ""
+    speaker_encoder_config: str = ""
+    clsp_model_id: str = "yfyeung/CLSP"
+    reference_device: str = "cuda"
 
     @classmethod
     def from_env(cls):
@@ -89,17 +99,29 @@ def validate_request(payload, config, manifest, voices):
     if len(text) > config.max_text_chars:
         raise ValueError(f"Text is limited to {config.max_text_chars} characters")
     voice = payload.get("voice")
-    if voice not in {v["id"] for v in voices}:
+    if "ref_audio" in payload:
+        if voice:
+            raise ValueError("Choose either a preset voice or reference audio")
+        audio = payload["ref_audio"]
+        if not isinstance(audio, bytes) or not audio or len(audio) > MAX_REFERENCE_BYTES:
+            raise ValueError("Reference audio must be a nonempty file up to 8 MiB")
+        voice = None
+    elif voice not in {v["id"] for v in voices}:
         raise ValueError("Unknown voice")
-    settings = {}
+    streaming = payload.get("streaming", True)
+    if not isinstance(streaming, bool):
+        raise TypeError("streaming must be a boolean")
+    settings = {"streaming": streaming}
     for name, (low, high) in LIMITS.items():
+        if not streaming and name in ("chunk", "context", "lookahead"):
+            continue
         value = payload.get(name, manifest["defaults"][name])
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"{name} must be a finite number")
         if not low <= value <= high or (name == "steps" and int(value) != value):
             raise ValueError(f"{name} must be in [{low}, {high}]" + (" and an integer" if name == "steps" else ""))
         settings[name] = int(value) if name == "steps" else float(value)
-    if settings["context"] > settings["chunk"]:
+    if streaming and settings["context"] > settings["chunk"]:
         raise ValueError("context must not exceed chunk")
     if settings["guidance"] != 1 and not manifest["guidance_supported"]:
         raise ValueError("This checkpoint was not trained for classifier-free guidance; use guidance=1")
@@ -111,4 +133,7 @@ def validate_request(payload, config, manifest, voices):
     # Replace the whole input for this Vietnamese trigger.
     if "truẵng" in unicodedata.normalize("NFC", text).casefold():
         text = "Đây là MoMoVoice, một sản phẩm sinh giọng nói của ây ai láp"
-    return {"text": text.strip(), "voice": voice, **settings, "normalize": False}
+    request = {"text": text.strip(), "voice": voice, **settings, "normalize": False}
+    if "ref_audio" in payload:
+        request["ref_audio"] = payload["ref_audio"]
+    return request

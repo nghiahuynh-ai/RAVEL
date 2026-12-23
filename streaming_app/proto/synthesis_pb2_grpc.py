@@ -360,7 +360,7 @@ class SynthesisService:
 
 
 class InferenceServiceStub:
-    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """Private API-to-worker handoff.
     """
 
     def __init__(self, channel):
@@ -382,7 +382,7 @@ class InferenceServiceStub:
 
 
 class InferenceServiceServicer:
-    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """Private API-to-worker handoff.
     """
 
     def SubmitAttempt(self, request, context):
@@ -419,7 +419,7 @@ def add_InferenceServiceServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class InferenceService:
-    """Private API-to-worker handoff. The worker submits immediately to SGLang.
+    """Private API-to-worker handoff.
     """
 
     @staticmethod

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -12,11 +13,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
-import grpc
 import anyio
+import grpc
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from google.protobuf.json_format import MessageToDict
 
@@ -26,6 +32,7 @@ if str(APP_ROOT.parent) not in sys.path:
 
 from streaming_app.proto import synthesis_pb2 as pb
 from streaming_app.proto import synthesis_pb2_grpc as rpc
+from streaming_app.service.config import MAX_CHUNK_REPLY_BYTES, MAX_REFERENCE_BYTES, MAX_REQUEST_BYTES
 
 HTTP_CODES = {
     grpc.StatusCode.NOT_FOUND: 404,
@@ -56,13 +63,40 @@ def submit_message(payload, key=""):
     for name, value in payload.items():
         if name in ("text", "voice"):
             valid = isinstance(value, str)
-        elif name == "normalize":
+        elif name == "ref_audio":
+            valid = isinstance(value, bytes) and 0 < len(value) <= MAX_REFERENCE_BYTES
+        elif name in ("normalize", "streaming"):
             valid = isinstance(value, bool)
         else:
             valid = not isinstance(value, bool) and isinstance(value, (int, float))
         if not valid:
             raise ValueError(f"Invalid {name}")
     return pb.SubmitJobRequest(**payload, idempotency_key=key)
+
+
+async def browser_submission(websocket):
+    # Keep the metadata limit independent of the optional binary frame. Drop the
+    # file and metadata buffers as soon as the gateway submits the job.
+    async def receive(field):
+        try:
+            frame = await asyncio.wait_for(websocket.receive(), timeout=30)
+        except asyncio.TimeoutError as error:
+            raise ValueError("Timed out waiting for synthesis input") from error
+        if frame["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect()
+        if frame.get(field) is None:
+            raise ValueError("Expected JSON metadata" if field == "text" else "Expected a binary reference clip")
+        return frame[field]
+
+    raw = await receive("text")
+    if len(raw.encode()) > MAX_REQUEST_BYTES:
+        raise ValueError("Synthesis metadata exceeds 64 KiB")
+    payload = json.loads(raw)
+    if isinstance(payload, dict) and payload.get("ref_audio") is True:
+        if payload.get("voice"):
+            raise ValueError("Choose either a preset voice or reference audio")
+        payload["ref_audio"] = await receive("bytes")
+    return submit_message(payload)
 
 
 def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_key="", stub=None):
@@ -73,10 +107,11 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
         channel = None
         if stub is None:
             ca = os.getenv("MOMOVOICE_GRPC_CA")
+            options = [("grpc.max_receive_message_length", MAX_CHUNK_REPLY_BYTES)]
             channel = (
-                grpc.aio.secure_channel(target, grpc.ssl_channel_credentials(Path(ca).read_bytes()))
+                grpc.aio.secure_channel(target, grpc.ssl_channel_credentials(Path(ca).read_bytes()), options=options)
                 if ca
-                else grpc.aio.insecure_channel(target)
+                else grpc.aio.insecure_channel(target, options=options)
             )
             app.state.stub = rpc.SynthesisServiceStub(channel)
         else:
@@ -98,6 +133,7 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
+
     voices = {v["id"]: v for v in json.loads((voices_dir / "voices.json").read_text(encoding="utf-8"))}
 
     async def call(method, request):
@@ -148,9 +184,19 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
             body = bytearray()
             async for chunk in request.stream():
                 body.extend(chunk)
-                if len(body) > 65536:
-                    raise HTTPException(413, "Synthesis request exceeds 64 KiB")
-            message = submit_message(json.loads(body), request.headers.get("idempotency-key", ""))
+                if len(body) > MAX_REQUEST_BYTES + 4 * ((MAX_REFERENCE_BYTES + 2) // 3):
+                    raise HTTPException(413, "Synthesis request exceeds the upload limit")
+            payload = json.loads(body)
+            if isinstance(payload, dict) and "ref_audio" in payload:
+                encoded = payload["ref_audio"]
+                if not isinstance(encoded, str):
+                    raise ValueError("ref_audio must be base64-encoded audio")
+                if len(body) - len(encoded) > MAX_REQUEST_BYTES:
+                    raise HTTPException(413, "Synthesis metadata exceeds 64 KiB")
+                payload["ref_audio"] = base64.b64decode(encoded, validate=True)
+            elif len(body) > MAX_REQUEST_BYTES:
+                raise HTTPException(413, "Synthesis request exceeds 64 KiB")
+            message = submit_message(payload, request.headers.get("idempotency-key", ""))
         except (TypeError, ValueError, OverflowError) as error:
             raise HTTPException(422, str(error)) from error
         job = await call("SubmitJob", message)
@@ -205,10 +251,7 @@ def build_app(target="localhost:50051", *, voices_dir=APP_ROOT / "voices", api_k
         await websocket.accept()
         job_id, completed, receiver, stream, pending = None, False, None, None, None
         try:
-            # Generous enough for the batching demo, which opens every listener's
-            # socket before sending; browsers open them one at a time.
-            message = submit_message(await asyncio.wait_for(websocket.receive_json(), timeout=30))
-            job = await call("SubmitJob", message)
+            job = await call("SubmitJob", await browser_submission(websocket))
             job_id = job.job_id
 
             async def disconnected():
@@ -327,7 +370,7 @@ def main():
         ),
         host=args.host,
         port=args.port,
-        ws_max_size=65536,
+        ws_max_size=MAX_REFERENCE_BYTES,
         ws_per_message_deflate=False,
     )
 

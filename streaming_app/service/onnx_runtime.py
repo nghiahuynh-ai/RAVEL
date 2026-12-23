@@ -136,18 +136,22 @@ class OnnxRuntime:
             session.disable_fallback()
         self.voices = {}
         for voice in config.voices():
-            vectors = []
-            for kind, dimension in (
-                ("spks", self.manifest["speaker_dim"]),
-                ("styles", self.manifest["style_dim"]),
-            ):
-                vector = np.load(config.voices_dir / f"{voice['id']}.{kind}.npy", allow_pickle=False)
-                vector = np.asarray(vector, dtype=np.float32).reshape(1, -1)
-                if vector.shape[1] != dimension or not np.isfinite(vector).all():
-                    raise ValueError(f"Invalid {kind} vector for {voice['id']}")
-                vectors.append(vector)
-            self.voices[voice["id"]] = vectors
+            voice_id = voice["id"]
+            self.voices[voice_id] = self.voice_vectors(
+                np.load(config.voices_dir / f"{voice_id}.spks.npy", allow_pickle=False),
+                np.load(config.voices_dir / f"{voice_id}.styles.npy", allow_pickle=False),
+                voice_id,
+            )
         (store.root / "results").mkdir(exist_ok=True)
+
+    def voice_vectors(self, speaker, style, source):
+        def validate(vector, name):
+            vector = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+            if vector.shape[1] != self.manifest[f"{name}_dim"] or not np.isfinite(vector).all():
+                raise ValueError(f"Invalid {name} vector for {source}")
+            return vector
+
+        return validate(speaker, "speaker"), validate(style, "style")
 
     def run(self, name, feed):
         if self.cuda and name in ("velocity", "vocoder"):
@@ -184,7 +188,13 @@ class OnnxRuntime:
         started = time.perf_counter()
         request = job["request"]
         tokens = self.tokenizer(request["text"])
-        speaker, style = self.voices[request["voice"]]
+        if request["voice"] is None:
+            spk, delivery = job["reference_vectors"]
+            speaker, style = self.voice_vectors(
+                np.frombuffer(spk, dtype=np.float32), np.frombuffer(delivery, dtype=np.float32), "reference audio"
+            )
+        else:
+            speaker, style = self.voices[request["voice"]]
         branches = []
         # Equal speaker/style scales eliminate the intermediate branch.
         scales = [(request["guidance"], False)]
@@ -231,6 +241,9 @@ class OnnxRuntime:
         return state
 
     def frame_count(self, state, setting):
+        if not state.request.get("streaming", True):
+            # Denoise the full sequence together and flush Vocos once at the end.
+            return state.frames if setting == "chunk" else 0
         return max(
             int(state.request[setting] > 0),
             round(state.request[setting] * self.manifest["sample_rate"] / self.manifest["hop_length"]),

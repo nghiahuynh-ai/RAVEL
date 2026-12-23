@@ -29,11 +29,12 @@ async def run(args):
         info = json.loads((await stub.GetInfo(pb.Empty(), metadata=metadata, timeout=10)).json)
         if not info["ready"]:
             raise RuntimeError("Inference worker is not ready")
+        source = {"ref_audio": args.ref_audio.read_bytes()} if args.ref_audio else {"voice": args.voice}
         before = info["batching"]["multi_job_batches"]
         jobs = await asyncio.gather(
             *[
                 stub.SubmitJob(
-                    pb.SubmitJobRequest(text=args.text, voice=args.voice, steps=args.steps),
+                    pb.SubmitJobRequest(text=args.text, steps=args.steps, streaming=args.streaming, **source),
                     metadata=metadata,
                     timeout=10,
                 )
@@ -75,7 +76,15 @@ async def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", default="localhost:50051")
-    parser.add_argument("--voice", default="narrator")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--voice", default="narrator")
+    source.add_argument("--ref-audio", type=Path, help="Extract speaker and style from this WAV, FLAC or MP3 clip")
+    parser.add_argument(
+        "--streaming",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Generate in windows (default) or synthesize the entire utterance with --no-streaming",
+    )
     parser.add_argument("--text", default="Xin chào. Đây là dịch vụ tổng hợp giọng nói MoMoVoice. " * 5)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--concurrency", type=int, default=1)

@@ -21,7 +21,77 @@ flowchart LR
 
 Submission returns a job ID without waiting for inference. Clients call
 `GetJob` and `GetResult` separately. An API client's disconnection does not
-cancel its job. The old browser's **Stop** button still cancels its browser job.
+cancel its job. The browser's **Stop** button cancels the current job.
+
+## Streaming mode
+
+**Streaming mode** is on by default. Leave it on for early playback, or switch
+it off to generate the entire utterance in one pass and play it when ready.
+The switch applies to the next generation with either a preset or an upload.
+The batch demo follows the same setting and uses a different preset per listener.
+
+With streaming off, MoMoVoice ignores chunk, context and lookahead settings.
+It denoises all frames together and runs Vocos once. Long utterances can require
+more GPU memory. The job API still supports cancellation and WAV downloads.
+
+Use `--no-streaming` in the CLI, `streaming=False` in a Python gRPC request,
+or `"streaming": false` in HTTP or WebSocket JSON. For example, run
+
+```bash
+python -m streaming_app.client --voice narrator --text 'Xin chào!' --no-streaming
+```
+
+## Reference audio
+
+Under **Pick a voice**, choose **Upload reference audio**, preview the clip if
+desired, then press **Generate**. Selecting a preset clears the upload. Removing
+the clip restores the previous preset. Use a clear recording of one speaker in
+WAV, FLAC or MP3 format, 1–30 seconds, up to 8 MiB, mono or stereo at 8–96 kHz.
+The browser sends the clip only when you generate.
+
+MoMoVoice uses [w2v-BERT-2.0_SV](https://github.com/ZXHY-82/w2v-BERT-2.0_SV)
+for speaker identity and [CLSP](https://huggingface.co/yfyeung/CLSP) for style.
+The worker loads these encoders on the first upload in a separate process and
+reuses them for subsequent jobs. Preset jobs bypass extraction. The existing
+ONNX bundle needs no changes.
+
+Install the updated worker dependencies with `make install`. If you already use
+`generate.py` on `main`, the same speaker repository, checkpoint and YAML work
+here. For a new checkout, run the following from the repository root.
+
+```bash
+export MOMOVOICE_SPEAKER_REPOSITORY="$PWD/../w2v-BERT-2.0_SV"
+git clone https://github.com/ZXHY-82/w2v-BERT-2.0_SV.git "$MOMOVOICE_SPEAKER_REPOSITORY"
+git -C "$MOMOVOICE_SPEAKER_REPOSITORY" checkout 98ff0e29c41d22f8164f4ac5bff7f21cc5d9a95d
+weights=https://huggingface.co/zl389/w2v-bert-2.0_SV/resolve/4e7b92e88f69b6a0aa5a6fdd3dfdb458ed615967
+curl -fL "$weights/config/v1/s3.yaml" -o "$MOMOVOICE_SPEAKER_REPOSITORY/s3.yaml"
+curl -fL "$weights/model_lmft_0.14.pth" -o "$MOMOVOICE_SPEAKER_REPOSITORY/model_lmft_0.14.pth"
+```
+
+The worker needs access to the CLSP model and the `roberta-base` tokenizer
+and configuration through Hugging Face or a populated cache. To avoid spending
+the first job's timeout downloading weights, prefetch CLSP as the worker user.
+
+```bash
+hf download yfyeung/CLSP --revision 30355ce67960e4cc1562e4e5fa154baf86a21430
+```
+
+For Docker Compose,
+place the speaker checkout with both files under `$MOMOVOICE_MODEL_DIR/w2v-BERT-2.0_SV`
+on the host. The worker sees it at `/models/w2v-BERT-2.0_SV`. Use only trusted
+encoder repositories and configuration files, as they contain executable code.
+
+After deploying, test the entire path with a packaged clip.
+
+```bash
+python -m streaming_app.client --ref-audio streaming_app/voices/narrator.wavs.flac --text 'Xin chào!'
+```
+
+The API stores the clip in a private SQLite row while waiting for extraction.
+The two vectors replace the clip, and the row is deleted on success, failure,
+cancellation or expiry. Job metadata exposes `voice: null` for these requests.
+Neither the recording nor its vectors are returned by the job API or added to
+the voice catalog. The first upload can take longer while the models load.
 
 ## Run locally
 
@@ -151,7 +221,7 @@ layouts, including extra QK normalization or rotary transforms, are rejected.
 Frontend outputs are expanded into duration conditioning on the host once per
 job. Flow state, conditioning, velocity outputs, vocoder spectra and iSTFT then
 remain on the GPU through ONNX I/O binding. Torch provides storage, arithmetic
-and FFTs; all learned networks execute in ONNX. Generation windows transfer
+and FFTs. The synthesis networks execute in ONNX. Generation windows transfer
 completed PCM to the host. The worker warms the frontend and common guided batch/window shapes before
 readiness, uses heuristic convolution tuning, and caches up to eight specialized
 velocity CUDA graph sessions. Other shapes use dynamic CUDA I/O binding.
@@ -292,10 +362,12 @@ Times are Unix seconds. `GetResult` returns `FAILED_PRECONDITION` before success
 `NOT_FOUND` for expired or unknown jobs. Submissions return `UNAVAILABLE` when
 the inference worker cannot be reached; invalid requests return `INVALID_ARGUMENT`.
 
-`SubmitJob` accepts `text`, `voice`, and optional `steps`, `chunk`, `context`,
-`lookahead`, `guidance`, `speed`, `temperature`, and `idempotency_key`. Omitted
-options use the exported manifest defaults. Numbers must be finite and in range;
-context must not exceed chunk. Reusing an idempotency key with the same request
+`SubmitJob` accepts `text`, exactly one of `voice` (preset ID) or `ref_audio`
+(raw file bytes), and optional `streaming`, `steps`, `chunk`, `context`,
+`lookahead`, `guidance`, `speed`, `temperature`, and `idempotency_key`. Streaming
+defaults to true. Omitted synthesis parameters use the exported manifest defaults.
+Numbers must be finite and in range. When streaming, context must not exceed
+chunk. Reusing an idempotency key with the same request
 returns the original job; different input returns `ALREADY_EXISTS`. The key is
 retained for the lifetime of the job. Submit prepared text: the streaming service
 does not run `TextNormalizer` or VnCoreNLP and does not require Java. Requests with
@@ -317,7 +389,12 @@ The gateway also provides:
 | `GET /health/live` | Gateway process liveness |
 | `GET /health/ready` | HTTP 200 with a live worker; otherwise HTTP 503 |
 
-HTTP submission accepts an `Idempotency-Key` header. Example:
+HTTP submission accepts an `Idempotency-Key` header. For a reference job, omit
+`voice` and set `ref_audio` to the base64-encoded file without a data URL prefix.
+The WebSocket equivalent sends `"ref_audio": true` in the initial JSON followed
+by one binary frame containing the file. Metadata is limited to 64 KiB. The
+idempotency check includes the clip contents. Audio decoding errors appear as
+failed jobs and as error messages in the browser.
 
 ```bash
 curl -i http://localhost:7860/api/jobs \
@@ -338,7 +415,10 @@ python -m streaming_app.client --concurrency 4 --verify-batching
 The browser gateway internally submits a job, then follows its persisted
 chunks through `StreamChunks`. The API checks for changes at 10 ms intervals,
 drains existing backlog without waiting, and ends after terminal state and all
-remaining chunks. Disconnecting a native gRPC stream leaves the job running.
+remaining chunks. With streaming disabled, one chunk carries all the audio.
+Native clients using `StreamChunks` or `GetChunks` should allow 16 MiB replies
+for long recordings, or use `GetResult` to download the WAV in smaller blocks.
+Disconnecting a native gRPC stream leaves the job running.
 The gateway translates replies into the existing
 `queued / accepted / chunk / done / error` WebSocket protocol. No model executes
 inside a browser connection.
@@ -363,7 +443,7 @@ Small acoustic chunks can yield empty PCM while the vocoder awaits context;
 first-playable-audio metrics exclude those empty chunks.
 
 `config.json` supplies scheduler geometry. `load_format="dummy"` skips HF weight
-discovery for this parameterless adapter; ONNX Runtime loads all learned weights
+discovery for this parameterless adapter. ONNX Runtime loads synthesis weights
 from the exported graphs. There is no dummy synthesis or PyTorch model fallback.
 SGLang CUDA graph capture, overlap scheduling, prefix caching and split prefill are
 disabled because the adapter holds per-request flow state outside the KV cache.
@@ -371,11 +451,11 @@ The velocity network captures separate ONNX CUDA graphs with fixed shapes and
 buffer addresses. Request bookkeeping and flow updates remain outside those graphs.
 
 The API submits each job directly to a live worker over a private gRPC Unix
-socket in the shared data directory. Every job enters SGLang immediately; there
-is no SQLite waiting queue, worker polling, or external admission cap. SGLang's
+socket in the shared data directory. Presets enter SGLang immediately. Each worker
+encodes one reference at a time before submitting those jobs to SGLang. SGLang's
 `max_queued_requests` remains unset (no configured waiting-request limit).
-`MOMOVOICE_MAX_RUNNING` limits active synthesis requests per engine. SQLite
-persists status and audio only: `queued` means waiting inside SGLang, and
+`MOMOVOICE_MAX_RUNNING` limits active synthesis requests per engine.
+`queued` includes reference preparation and time waiting inside SGLang, and
 `running` begins when the adapter prepares its prefill. Deadlines start at
 submission, including SGLang queue time. Worker leases cover waiting and running jobs.
 Each attempt has a unique token that fences chunk and result writes. A dead
@@ -405,6 +485,11 @@ Use the same values in both:
 | `MOMOVOICE_MODEL_DIR` | `streaming_app/onnx` |
 | `MOMOVOICE_DATA_DIR` | `streaming_app/data` |
 | `MOMOVOICE_VOICES_DIR` | Packaged `voices/` |
+| `MOMOVOICE_SPEAKER_REPOSITORY` | Sibling `../w2v-BERT-2.0_SV` checkout for local workers |
+| `MOMOVOICE_SPEAKER_ENCODER_CHECKPOINT` | `model_lmft_0.14.pth` in the speaker checkout |
+| `MOMOVOICE_SPEAKER_ENCODER_CONFIG` | `s3.yaml` in the speaker checkout |
+| `MOMOVOICE_CLSP_MODEL_ID` | `yfyeung/CLSP` or a trusted local snapshot path |
+| `MOMOVOICE_REFERENCE_DEVICE` | `cuda` for both encoders. Set to `cpu` to conserve GPU memory |
 | `MOMOVOICE_MAX_RUNNING` | 8 active jobs per SGLang engine |
 | `MOMOVOICE_JOB_TIMEOUT` | 300 seconds, including queue time |
 | `MOMOVOICE_LEASE_SECONDS` | 30 seconds |

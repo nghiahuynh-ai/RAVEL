@@ -309,6 +309,7 @@ class Waveform {
 const state = {
   info: null,
   voice: null,
+  preset: null,
   ws: null,
   generating: false,
   run: null,
@@ -324,6 +325,8 @@ async function init() {
   buildEq();
   bindSliders();
   bindPlayer();
+  $("streaming").addEventListener("change", updateStreamingMode);
+  updateStreamingMode();
   $("showMel").checked = false;
   $("showMel").addEventListener("change", () => {
     const enabled = $("showMel").checked;
@@ -333,6 +336,10 @@ async function init() {
   $("text").value = SAMPLE_TEXTS[0].text;
   updateCount();
   $("text").addEventListener("input", updateCount);
+  $("refChoose").addEventListener("click", () => $("refAudio").click());
+  $("refAudio").addEventListener("change", chooseReference);
+  $("refPreview").addEventListener("click", () => togglePreview(state.voice, $("refPreview")));
+  $("refRemove").addEventListener("click", () => selectVoice(state.preset.voice, state.preset.card));
   $("generate").addEventListener("click", () => (state.generating ? stopGeneration() : startGeneration()));
   try {
     const res = await fetch("api/info");
@@ -362,6 +369,7 @@ function applyInfo(info) {
   sliderIds.forEach((id) => paintSlider($(id)));
   updateWindowViz();
   buildVoices(info.voices);
+  $("refChoose").disabled = !info.max_reference_bytes;
   // batch.js may still be loading; it applies state.info itself when it starts.
   if (typeof batchApplyInfo === "function") batchApplyInfo(info);
 }
@@ -421,8 +429,32 @@ function buildVoices(voices) {
 }
 
 function selectVoice(voice, card) {
+  if (state.voice?.url) {
+    stopPreview();
+    URL.revokeObjectURL(state.voice.url);
+  }
   state.voice = voice;
+  if (card) state.preset = { voice, card };
+  const uploaded = Boolean(voice.file);
+  $("reference").classList.toggle("selected", uploaded);
+  $("refName").textContent = uploaded ? voice.file.name : "Upload reference audio";
+  $("refHint").textContent = uploaded
+    ? "Using this voice and style · Click to replace"
+    : `WAV, FLAC or MP3 · 1–${state.info.max_reference_seconds} s · Up to ${state.info.max_reference_bytes / 1048576} MiB`;
+  $("refPreview").hidden = $("refRemove").hidden = !uploaded;
   document.querySelectorAll(".voice").forEach((el) => el.classList.toggle("selected", el === card));
+}
+
+function chooseReference() {
+  const file = $("refAudio").files[0];
+  $("refAudio").value = ""; // Allow choosing the same file again.
+  if (!file) return;
+  if (!file.size || file.size > state.info.max_reference_bytes || !/\.(wav|flac|mp3)$/i.test(file.name)) {
+    return showError("Choose a nonempty WAV, FLAC or MP3 file up to 8 MiB.");
+  }
+  hideError();
+  stopPreview();
+  selectVoice({ id: "reference", name: "Reference audio", file, url: URL.createObjectURL(file) });
 }
 
 const PLAY_ICON = '<svg viewBox="0 0 24 24" class="ico fill"><path d="M8 5.5v13l11-6.5z"/></svg>';
@@ -438,9 +470,13 @@ function togglePreview(voice, btn) {
   stopPreview();
   if (same) return;
   claimAudio("preview");
-  previewAudio.src = `voices/${voice.id}.flac`;
+  previewAudio.src = voice.url || `voices/${voice.id}.flac`;
   previewAudio.dataset.voice = voice.id;
-  previewAudio.play();
+  previewAudio.play().catch((error) => {
+    if (error.name === "AbortError") return;
+    stopPreview();
+    showError("Could not play this reference in your browser.");
+  });
   btn.classList.add("on");
   btn.innerHTML = STOP_ICON;
   previewAudio.onended = stopPreview;
@@ -494,33 +530,53 @@ function updateWindowViz() {
   $("wvSteps").textContent = $("steps").value;
 }
 
+function updateStreamingMode() {
+  const streaming = $("streaming").checked;
+  $("advanced").classList.toggle("full-utterance", !streaming);
+  $("modeHint").textContent = streaming ? "Receive audio chunk by chunk" : "Receive the complete recording at once";
+  if (!state.run) $("timelineWrap").hidden = !streaming;
+}
+
+function generationSettings() {
+  const streaming = $("streaming").checked;
+  const ids = streaming ? sliderIds : ["steps", "guidance", "speed"];
+  return { streaming, ...Object.fromEntries(ids.map((id) => [id, Number($(id).value)])) };
+}
+
 /* ---------------- generation ---------------- */
 function startGeneration() {
   const text = $("text").value.trim();
+  const voice = state.voice;
   if (!text) return showError("Please enter some text first.");
-  if (!state.voice) return showError("Pick a voice first.");
+  if (!voice) return showError("Pick a voice first.");
   hideError();
   stopPreview();
 
+  const settings = generationSettings();
   const sampleRate = state.info ? state.info.sample_rate : 24000;
   player.reset(sampleRate);
   player.ensureContext(sampleRate); // inside the click gesture, so autoplay is allowed
   wave.reset();
   mel.reset(sampleRate, state.info ? state.info.hop_length : 256);
   $("segments").innerHTML = "";
+  $("timelineWrap").hidden = !settings.streaming;
   $("timeline").querySelectorAll(".tl-bar").forEach((el) => el.remove());
   $("waveEmpty").classList.remove("hide");
-  $("waveEmpty").textContent = "Waiting for the first chunk…";
+  $("waveEmpty").textContent = voice.file ? "Uploading reference audio…" : "Preparing audio…";
   ["sTtfa", "sRtf", "sThroughput", "sAudio"].forEach((id) => ($(id).textContent = "—"));
+  $("sAudioSub").textContent = "generated";
   $("sRtfSub").textContent = "worker time ÷ audio";
   $("sThroughputSub").textContent = "audio ÷ worker time";
   $("download").disabled = true;
   $("play").disabled = true;
-  paintAvatar($("nowAvatar"), state.voice.name);
-  $("nowTitle").textContent = state.voice.name;
+  paintAvatar($("nowAvatar"), voice.name);
+  $("nowTitle").textContent = voice.name;
   $("transcript").hidden = true;
 
-  const run = { started: performance.now(), chunks: 0, nChunks: 0, total: 0, header: null, done: false, segments: [] };
+  const run = {
+    voiceId: voice.id, streaming: settings.streaming, started: performance.now(),
+    chunks: 0, nChunks: 0, total: 0, header: null, done: false, segments: [],
+  };
   state.run = run;
   setGenerating(true);
 
@@ -532,22 +588,19 @@ function startGeneration() {
   ws.onopen = () => {
     ws.send(JSON.stringify({
       text,
-      voice: state.voice.id,
-      chunk: Number($("chunk").value),
-      context: Number($("context").value),
-      lookahead: Number($("lookahead").value),
-      steps: Number($("steps").value),
-      guidance: Number($("guidance").value),
-      speed: Number($("speed").value),
+      ...(voice.file ? { ref_audio: true } : { voice: voice.id }),
+      ...settings,
     }));
+    if (voice.file) ws.send(voice.file);
   };
   ws.onmessage = (event) => {
-    if (state.run !== run) return;
+    if (state.run !== run || run.done) return;
     if (typeof event.data === "string") {
       const msg = JSON.parse(event.data);
       if (msg.type === "chunk") run.header = msg;
       else if (msg.type === "accepted") onAccepted(msg);
-      else if (msg.type === "queued") $("waveEmpty").textContent = "Queued: the GPU is busy with another request…";
+      else if (msg.type === "queued") $("waveEmpty").textContent = voice.file
+        ? "Preparing speaker and style…" : "Queued: the GPU is busy with another request…";
       else if (msg.type === "done") onDone(run, msg);
       else if (msg.type === "error") { showError(msg.message); finishRun(run, true); }
     } else if (run.header) {
@@ -566,7 +619,8 @@ function stopGeneration() {
 }
 
 function onAccepted(msg) {
-  if (state.run) state.run.chunkMs = msg.settings.chunk * 1000;
+  if (state.run.streaming) state.run.chunkMs = msg.settings.chunk * 1000;
+  $("waveEmpty").textContent = state.run.streaming ? "Waiting for the first chunk…" : "Generating the full recording…";
   const box = $("transcript");
   box.hidden = false;
   box.innerHTML = "<b>Speaking:</b> ";
@@ -589,10 +643,12 @@ function onChunk(run, h, pcm) {
   mel.append(pcm);
   run.chunks += 1;
   addSegment(run, h.start, pcm.length);
-  addTimelineBar(h, pcm.length, run.chunkMs);
+  if (run.streaming) addTimelineBar(h, pcm.length, run.chunkMs);
   const audioSec = (h.start + pcm.length) / h.sample_rate;
   setStat("sAudio", `${audioSec.toFixed(1)} s`);
-  $("sAudioSub").textContent = `of ${(run.total / h.sample_rate).toFixed(1)} s · ${run.chunks}/${run.nChunks} chunks`;
+  $("sAudioSub").textContent = run.streaming
+    ? `of ${(run.total / h.sample_rate).toFixed(1)} s · ${run.chunks}/${run.nChunks} chunks`
+    : "full recording";
   if (audioSec > 0) showRates(h.elapsed_ms / 1000 / audioSec, false);
   if (pcm.length && !run.startedAudio) {
     run.startedAudio = true;
@@ -718,7 +774,7 @@ function bindPlayer() {
   $("download").addEventListener("click", () => {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(player.toWav());
-    a.download = `momovoice-${state.voice ? state.voice.id : "stream"}.wav`;
+    a.download = `momovoice-${state.run?.voiceId || "stream"}.wav`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   });
@@ -824,7 +880,7 @@ function frame() {
   else if (generating) {
     pill = run.chunks ? `Generating ${run.chunks}/${run.nChunks}` : "Preparing…";
     cls = "gen";
-    eyebrow = player.playing ? "Playing · streaming" : "Streaming";
+    eyebrow = run.streaming ? (player.playing ? "Playing · streaming" : "Streaming") : "Generating";
   } else if (player.playing) { pill = "Playing"; cls = "play"; eyebrow = "Playing"; }
   else if (run && run.done && player.buffered) { pill = "Complete"; cls = "done"; eyebrow = "Paused"; }
   $("statusText").textContent = pill;

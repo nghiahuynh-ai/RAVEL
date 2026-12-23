@@ -16,7 +16,7 @@ service SynthesisService {
 }
 
 message Empty {}
-// Private API-to-worker handoff. The worker submits immediately to SGLang.
+// Private API-to-worker handoff.
 service InferenceService {
   rpc SubmitAttempt(AttemptRequest) returns (Empty);
   rpc CancelAttempt(AttemptRequest) returns (Empty);
@@ -35,6 +35,10 @@ message SubmitJobRequest {
   optional double temperature = 9;
   bool normalize = 10;
   string idempotency_key = 11;
+  // Supply a reference clip instead of a preset voice. MoMoVoice extracts both vectors.
+  optional bytes ref_audio = 12;
+  // Defaults to true. False synthesizes the full utterance in one window.
+  optional bool streaming = 13;
 }
 message JobRequest { string job_id = 1; }
 message Job {

@@ -5,3 +5,5 @@ pytest>=8,<10
 pytest-asyncio>=1,<2
 httpx>=0.28,<0.29
 numpy>=1.26,<3
+soundfile==0.13.1
+soxr>=1,<2

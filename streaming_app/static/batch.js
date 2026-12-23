@@ -83,6 +83,7 @@ function initBatch() {
   $("bLaunch").addEventListener("click", () => (running() ? stopBatch() : launchBatch("batched")));
   $("bBaseline").addEventListener("click", () => (running() ? stopBatch() : launchBatch("sequential")));
   for (const id of sliderIds) $(id).addEventListener("input", refreshNote);
+  $("streaming").addEventListener("change", refreshNote);
   window.addEventListener("momo:audio", (e) => { if (e.detail !== "batch") stopListening(); });
   bindHover();
   new ResizeObserver(() => resizeOcc()).observe($("bOccPlot"));
@@ -156,7 +157,8 @@ function refreshNote() {
   const chunk = Math.round(Number($("chunk").value) * 1000);
   const steps = $("steps").value;
   const listeners = `${batch.count} listener${batch.count === 1 ? "" : "s"}`;
-  let note = `${listeners}, each with a different voice and sentence, using the settings from the top of the page (${chunk} ms chunks, ${steps} steps).`;
+  const mode = $("streaming").checked ? `${chunk} ms chunks` : "full recordings";
+  let note = `${listeners}, each with a different voice and sentence, using the settings from the top of the page (${mode}, ${steps} steps).`;
   if (batch.capacity) {
     note += ` The GPU serves up to ${batch.capacity} requests at once`;
     note += batch.count > batch.capacity ? "; the rest wait for a free place." : ".";
@@ -242,7 +244,7 @@ function laneStateText(lane) {
     case "connecting": return "Submitting…";
     case "queued": return "Waiting for a slot";
     case "generating": return lane.nChunks ? `Generating · ${lane.chunks.length}/${lane.nChunks}` : "Preparing…";
-    case "done": return `Done · ${lane.chunks.length} windows`;
+    case "done": return batch.run.settings.streaming ? `Done · ${lane.chunks.length} windows` : "Done · full recording";
     case "stopped": return "Stopped";
     default: return lane.error || "Failed";
   }
@@ -258,7 +260,7 @@ async function launchBatch(mode) {
     mode,
     arrival: batch.arrival,
     count: batch.count,
-    settings: Object.fromEntries(sliderIds.map((id) => [id, Number($(id).value)])),
+    settings: generationSettings(),
     domain: 4000,
     timers: [],
     events: [],
