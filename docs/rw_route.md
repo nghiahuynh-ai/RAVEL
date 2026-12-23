@@ -150,6 +150,35 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+### RAVEL with negative correlation learning (NCL)
+
+```bash
+python momovoice/train.py experiment=emilia-20k-ravel-ncl
+```
+
+This preset uses the original independent EAWM weights, shuffled training
+data and both heads for one million optimizer updates. It sets
+`model.rw_route.ncl_lambda=0.5` from the first step. The default is 0 (off)
+for existing experiments and checkpoints. Values must be in [0, 1).
+
+For each utterance let `a = wer_weight * w_I` and `b = mos_weight * w_Q`.
+The training loss subtracts the following amount from the two-head FM loss,
+using the same valid-frame mask and denominator as above.
+
+\[
+\lambda_{\mathrm{NCL}}
+\frac{\sum_i \frac{a_i b_i}{a_i+b_i}
+  \sum_{c,n}m_{i,n}(v_{I,i,c,n}-v_{Q,i,c,n})^2}
+{C\sum_{i,n}m_{i,n}}.
+\]
+
+An utterance contributes zero to this term if either weight is zero or
+the two predictions coincide. At 0.5, NCL halves the implicit penalty for
+head disagreement. TensorBoard logs the subtracted amount as
+`rw_route/ncl_discount` before `diff_loss_weight`. NCL uses the weights
+supplied to the loss and works independently of competitive weighting.
+Validation and inference use the existing routing settings.
+
 ### Emilia-20k competitive weighting with shuffled or stratified sampling
 
 ```bash

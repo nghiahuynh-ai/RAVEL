@@ -42,6 +42,7 @@ class BASECFM(torch.nn.Module, ABC):
         rw_route=False,
         rw_route_loss_weights=None,
         rw_route_experts=None,
+        ncl_lambda=0.0,
     ):
         super().__init__()
         self.n_feats = n_feats
@@ -60,6 +61,11 @@ class BASECFM(torch.nn.Module, ABC):
             raise ValueError(f"RW-Route loss weights must contain {count} finite non-negative values.")
         self.rw_route = rw_route
         self.rw_route_loss_weights = tuple(rw_route_loss_weights)
+        if isinstance(ncl_lambda, bool) or not isinstance(ncl_lambda, (int, float)) or not 0 <= ncl_lambda < 1:
+            raise ValueError("rw_route.ncl_lambda must be a finite number in [0, 1).")
+        if ncl_lambda and (not rw_route or count != 2):
+            raise ValueError("Negative correlation learning requires both RW-Route experts.")
+        self.ncl_lambda = ncl_lambda
         self.last_route_metrics = {}
         self.solver = cfm_params.solver
         self.configure_sampling(
@@ -367,7 +373,19 @@ class BASECFM(torch.nn.Module, ABC):
             self.last_route_metrics = {
                 f"{name}_loss": loss.detach() for name, loss in zip(self.reward_experts.metrics, losses)
             }
-            return sum(coefficient * loss for coefficient, loss in zip(self.rw_route_loss_weights, losses))
+            total = sum(coefficient * loss for coefficient, loss in zip(self.rw_route_loss_weights, losses))
+            if self.ncl_lambda:
+                # The agreement term in weighted squared error is a*b/(a+b)
+                # times the squared head difference. Include both loss lambdas.
+                a = sample_weights[:, 0].float() * self.rw_route_loss_weights[0]
+                b = sample_weights[:, 1].float() * self.rw_route_loss_weights[1]
+                # Avoid overflowing the product or sum of large EAWM weights.
+                low, high = torch.minimum(a, b), torch.maximum(a, b)
+                overlap = low / (1.0 + low / high.masked_fill(high == 0, 1.0))
+                discount = self.ncl_lambda * self._masked_flow_loss(velocity[0], velocity[1], mask, overlap)
+                self.last_route_metrics["ncl_discount"] = discount.detach()
+                total = total - discount
+            return total
         # Validation measures the deployed blend with ordinary, unweighted MSE.
         self.last_route_metrics = {}
         return self._masked_flow_loss(velocity, target, mask, sample_weights)
@@ -463,6 +481,7 @@ class FlowMatchingGenerator(BASECFM):
         rw_route_loss_weights=None,
         rw_route_sampling=None,
         rw_route_experts=None,
+        ncl_lambda=0.0,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -475,6 +494,7 @@ class FlowMatchingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
+            ncl_lambda=ncl_lambda,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -524,6 +544,7 @@ class CFMForcingGenerator(BASECFM):
         rw_route_loss_weights=None,
         rw_route_sampling=None,
         rw_route_experts=None,
+        ncl_lambda=0.0,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -536,6 +557,7 @@ class CFMForcingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
+            ncl_lambda=ncl_lambda,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length

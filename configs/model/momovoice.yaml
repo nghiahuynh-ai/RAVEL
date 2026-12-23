@@ -66,6 +66,7 @@ quality_weighting:
 # unweighted configured inference velocity; inference needs no scores or gate training.
 rw_route:
   enabled: true # Branch default; disable explicitly for single-head EAWM/PAWM or MIRO.
+  ncl_lambda: 0.0 # Training-only negative correlation learning in [0, 1). Zero disables it.
   experts: # At least one must be enabled. Disabled experts have no blocks, projection or loss.
     wer: true # Intelligibility (intel); requires WER during training.
     mos: true # Naturalness (nat); requires MOS during training.

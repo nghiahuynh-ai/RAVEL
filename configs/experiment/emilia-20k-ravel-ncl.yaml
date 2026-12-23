@@ -1,0 +1,19 @@
+# @package _global_
+
+defaults:
+  - emilia-20k
+  - _self_
+
+tags: ["emilia-20k", "ravel", "ncl"]
+run_name: emilia-20k-ravel-ncl
+test: false
+
+trainer:
+  max_steps: 1000000
+  check_val_every_n_epoch: null
+
+model:
+  rw_route:
+    ncl_lambda: 0.5
+  quality_weighting:
+    competition_gamma: 1.0 # Keep the original independent EAWM weights.
