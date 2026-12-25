@@ -4,6 +4,7 @@ import datetime as dt
 import math
 import random
 import time
+from dataclasses import fields
 from pathlib import Path
 
 import torch
@@ -21,6 +22,7 @@ from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowM
 from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.reward_conditioning import RewardConditioning
 from momovoice.models.components.reward_experts import RewardExperts
+from momovoice.models.components.sampling import RWRouteSampling
 from momovoice.models.components.text_frontend import TextFrontend
 from momovoice.utils.generation_metrics import synchronize_device
 from momovoice.utils.model import (
@@ -107,11 +109,18 @@ class MoMoVoice(BaseLightningClass):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
         route_options = {} if rw_route is None else dict(rw_route)
-        unknown_route_options = set(route_options) - {"enabled", "experts", "kappa", "strategy", "head", "gamma", "tau"}
+        self.rw_route_enabled = route_options.pop("enabled", False)
+        experts = route_options.pop("experts", None)
+        residual = route_options.pop("residual", False)
+        z_loss_weight = route_options.pop("z_loss_weight", 0.1)
+        if not isinstance(residual, bool):
+            raise ValueError("rw_route.residual must be a boolean.")
+        if residual and not self.rw_route_enabled:
+            raise ValueError("Residual pretraining requires rw_route.enabled=true.")
+        unknown_route_options = set(route_options) - {field.name for field in fields(RWRouteSampling)}
         if unknown_route_options:
             raise ValueError(f"Unknown rw_route options: {', '.join(sorted(unknown_route_options))}.")
-        self.rw_route_enabled = route_options.get("enabled", False)
-        self.reward_experts = RewardExperts.from_options(route_options.get("experts")) if self.rw_route_enabled else None
+        self.reward_experts = RewardExperts.from_options(experts) if self.rw_route_enabled else None
         if self.rw_route_enabled and (
             quality_weighting is None
             or not quality_weighting.get("enabled", False)
@@ -144,6 +153,13 @@ class MoMoVoice(BaseLightningClass):
                 **{name: value for name, value in quality_weighting.items() if name != "enabled"},
                 separate_rewards=self.rw_route_enabled,
                 reward_experts=self.reward_experts,
+            )
+        if residual and (
+            self.quality_weighting.exponential_input != "reward" or self.quality_weighting.use_reward_factor
+        ):
+            raise ValueError(
+                "Residual pretraining needs exp(beta * reward). Set quality_weighting.exponential_input=reward "
+                "and quality_weighting.use_reward_factor=false."
             )
 
         if vocoder != "vocos":
@@ -233,16 +249,29 @@ class MoMoVoice(BaseLightningClass):
             style_dropout=style_dropout,
             reward_num_bins=self.reward_conditioning.num_bins if self.reward_conditioning is not None else 0,
             rw_route=self.rw_route_enabled,
-            rw_route_kappa=route_options.get("kappa", 4.0),
-            rw_route_sampling={
-                key: value for key, value in route_options.items() if key not in ("enabled", "experts", "kappa")
-            },
+            rw_route_sampling=route_options,
             rw_route_experts=self.reward_experts,
+            residual_beta=self.quality_weighting.beta if residual else None,
+            z_loss_weight=z_loss_weight,
             rw_route_loss_weights=(
                 tuple(getattr(self.quality_weighting, f"{name}_weight") for name in self.reward_experts.names)
                 if self.rw_route_enabled else (1.0, 1.0)
             ),
         )
+
+    def on_train_epoch_end(self):
+        """Report mean absolute signed guidance per flow-time quarter across ranks."""
+        totals = self.generator.guidance_totals
+        if totals is None:
+            return
+        self.generator.guidance_totals = None
+        totals = self.all_gather(totals).reshape(-1, *totals.shape).sum(0)
+        metrics = {}
+        for i, row in enumerate(totals):
+            if row[0] > 0:
+                for name, value in zip(self.reward_experts.metrics, row[1:]):
+                    metrics[f"rw_route/{name}_abs_guidance_t{i * 25}_{(i + 1) * 25}"] = value / row[0]
+        self.log_dict(metrics)
 
     def _ensure_reward_calibration(self):
         """Fit fixed empirical reward quantiles from training metadata, never a minibatch.
@@ -797,7 +826,7 @@ class MoMoVoice(BaseLightningClass):
                 (1 + omega) * v(positive) - omega * v(negative). Zero samples the
                 positive condition alone; None uses the checkpoint default.
             rw_route_sampling (mapping, optional): per-call RW-Route overrides:
-                strategy, head (intel/nat), gamma, tau, kappa. Omitted fields use
+                strategy, head (intel/nat), gamma, tau, kappa, intel_scale and nat_scale. Omitted fields use
                 checkpoint defaults. The model's defaults are not changed.
 
         Returns:

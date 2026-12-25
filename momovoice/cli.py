@@ -55,6 +55,11 @@ def add_sampling_arguments(parser):
         "--rw-route-kappa", type=float, default=None,
         help="exp-blend sharpness, finite and >=0; default 4. Zero gives 50/50 mixing.",
     )
+    for head in ("intel", "nat"):
+        parser.add_argument(
+            f"--rw-route-{head}-scale", type=float, default=None,
+            help=f"Independent {head} correction strength with --rw-route-strategy residual (default 0).",
+        )
 
 
 def configure_sampling(model, args):
@@ -63,7 +68,7 @@ def configure_sampling(model, args):
     if scheduler is not None or power is not None:
         model.generator.configure_sampling(scheduler=scheduler, power=power)
     routing = {
-        key: value for key in ("strategy", "head", "gamma", "tau", "kappa")
+        key: value for key in ("strategy", "head", "gamma", "tau", "kappa", "intel_scale", "nat_scale")
         if (value := getattr(args, f"rw_route_{key}", None)) is not None
     }
     if routing:

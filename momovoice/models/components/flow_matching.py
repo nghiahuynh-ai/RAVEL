@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from momovoice.models.components.conditioning import ConditionBranch, ConditionDropout
-from momovoice.models.components.generator import Generator
+from momovoice.models.components.generator import Generator, ResidualFields
 from momovoice.models.components.reward_conditioning import validate_reward_bins
 from momovoice.models.components.reward_experts import RewardExperts
 from momovoice.models.components.sampling import TaperedStepSizeScheduler
@@ -42,6 +42,7 @@ class BASECFM(torch.nn.Module, ABC):
         rw_route=False,
         rw_route_loss_weights=None,
         rw_route_experts=None,
+        z_loss_weight=0.1,
     ):
         super().__init__()
         self.n_feats = n_feats
@@ -60,7 +61,13 @@ class BASECFM(torch.nn.Module, ABC):
             raise ValueError(f"RW-Route loss weights must contain {count} finite non-negative values.")
         self.rw_route = rw_route
         self.rw_route_loss_weights = tuple(rw_route_loss_weights)
+        if isinstance(z_loss_weight, bool) or not isinstance(z_loss_weight, (int, float)) or not (
+            math.isfinite(z_loss_weight) and z_loss_weight >= 0
+        ):
+            raise ValueError("rw_route.z_loss_weight must be finite and non-negative.")
+        self.z_loss_weight = z_loss_weight
         self.last_route_metrics = {}
+        self.guidance_totals = None
         self.solver = cfm_params.solver
         self.configure_sampling(
             scheduler=getattr(cfm_params, "sampling_scheduler", "uniform"),
@@ -356,8 +363,52 @@ class BASECFM(torch.nn.Module, ABC):
             return loss
         return error.sum() / denominator
 
-    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None):
+    def _accumulate_guidance(self, signed, flow_time):
+        """Accumulate utterance counts and absolute guidance sums by flow-time quarter."""
+        bins = (flow_time.reshape(-1, 1) * 4).long().clamp(max=3)
+        membership = bins == torch.arange(4, device=bins.device)
+        values = torch.cat((torch.ones_like(signed[:, :1]), signed.abs()), dim=1)
+        totals = (membership[:, :, None] * values[:, None, :]).sum(dim=0)
+        self.guidance_totals = totals if self.guidance_totals is None else self.guidance_totals + totals
+
+    def _residual_loss(self, fields: ResidualFields, target, mask, sample_weights, flow_time):
+        """Joint OT-CFM, conditional normalizer regression and signed corrections."""
+        weights = sample_weights.detach().float()
+        if not torch.isfinite(weights).all() or (weights <= 0).any():
+            raise ValueError("Residual training requires finite, strictly positive reward weights.")
+        base_loss = self._masked_flow_loss(fields.base, target, mask)
+        z_loss = torch.nn.functional.mse_loss(fields.z.float(), weights)
+        # Only the base and Z losses train their respective readouts. All losses
+        # still reach the shared DiT through their own predictions.
+        error = target.float() - fields.base.detach().float()
+        signed = 1.0 - fields.z.detach().float() / weights
+        loss = base_loss + self.z_loss_weight * z_loss
+        metrics = {"base_loss": base_loss.detach(), "z_loss": z_loss.detach()}
+        base_norm = (fields.base.detach().float() * mask).norm().clamp_min(1e-8)
+        deltas = []
+        for i, name in enumerate(self.reward_experts.metrics):
+            delta_target = signed[:, i, None, None] * error
+            delta_loss = self._masked_flow_loss(fields.deltas[i], delta_target, mask, weights[:, i])
+            loss = loss + self.rw_route_loss_weights[i] * delta_loss
+            delta = fields.deltas[i].detach().float() * mask
+            deltas.append(delta)
+            metrics[f"{name}_loss"] = delta_loss.detach()
+            metrics[f"{name}_z"] = fields.z[:, i].detach().mean()
+            metrics[f"{name}_abs_guidance"] = signed[:, i].abs().mean()
+            metrics[f"{name}_delta_ratio"] = delta.norm() / base_norm
+        if len(deltas) == 2:
+            metrics["delta_cosine"] = torch.nn.functional.cosine_similarity(
+                deltas[0].flatten(1), deltas[1].flatten(1), dim=1
+            ).mean()
+        if flow_time is not None:
+            self._accumulate_guidance(signed, flow_time)
+        self.last_route_metrics = metrics
+        return loss
+
+    def _flow_matching_loss(self, velocity, target, mask, sample_weights=None, flow_time=None):
         if self.rw_route and self.training:
+            if isinstance(velocity, ResidualFields):
+                return self._residual_loss(velocity, target, mask, sample_weights, flow_time)
             if not isinstance(velocity, (tuple, list)) or len(velocity) != len(self.reward_experts.names):
                 raise ValueError("RW-Route training requires one velocity per enabled reward expert.")
             losses = [
@@ -441,6 +492,7 @@ class BASECFM(torch.nn.Module, ABC):
             u,
             mask,
             sample_weights,
+            flow_time=t[:, 0, 0],
         )
         return loss, xt
 
@@ -463,6 +515,8 @@ class FlowMatchingGenerator(BASECFM):
         rw_route_loss_weights=None,
         rw_route_sampling=None,
         rw_route_experts=None,
+        residual_beta=None,
+        z_loss_weight=0.1,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -475,6 +529,7 @@ class FlowMatchingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
+            z_loss_weight=z_loss_weight,
         )
 
         estimator_in_channels = in_channels + condition_channels
@@ -488,6 +543,7 @@ class FlowMatchingGenerator(BASECFM):
             rw_route_kappa=rw_route_kappa,
             rw_route_sampling=rw_route_sampling,
             rw_route_experts=self.reward_experts,
+            residual_beta=residual_beta,
             **generator_params,
         )
 
@@ -524,6 +580,8 @@ class CFMForcingGenerator(BASECFM):
         rw_route_loss_weights=None,
         rw_route_sampling=None,
         rw_route_experts=None,
+        residual_beta=None,
+        z_loss_weight=0.1,
     ):
         super().__init__(
             n_feats=in_channels,
@@ -536,6 +594,7 @@ class CFMForcingGenerator(BASECFM):
             rw_route=rw_route,
             rw_route_loss_weights=rw_route_loss_weights,
             rw_route_experts=rw_route_experts,
+            z_loss_weight=z_loss_weight,
         )
         self.sample_rate = sample_rate
         self.hop_length = hop_length
@@ -590,6 +649,7 @@ class CFMForcingGenerator(BASECFM):
             rw_route_kappa=rw_route_kappa,
             rw_route_sampling=rw_route_sampling,
             rw_route_experts=self.reward_experts,
+            residual_beta=residual_beta,
             **generator_kwargs,
         )
 
@@ -823,5 +883,5 @@ class CFMForcingGenerator(BASECFM):
             **estimator_kwargs,
         )
         target = x1 - noise
-        loss = self._flow_matching_loss(velocity, target, mask, sample_weights)
+        loss = self._flow_matching_loss(velocity, target, mask, sample_weights, flow_time=times[:, 0])
         return loss, xt

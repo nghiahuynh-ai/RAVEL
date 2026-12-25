@@ -1,0 +1,32 @@
+# @package _global_
+
+defaults:
+  - override /data: emilia-20k.yaml
+
+tags: ["emilia-20k", "residual"]
+run_name: emilia-20k-residual
+test: false # Emilia supplies train and validation loaders.
+
+trainer:
+  max_steps: 1200000 # Match the default linear warmup/decay horizon.
+  check_val_every_n_epoch: null # Allow validation intervals to span short epochs.
+
+model:
+  generator:
+    num_layers: 16
+    num_intel_layers: 4
+    num_nat_layers: 4
+  rw_route:
+    enabled: true
+    residual: true
+    z_loss_weight: 0.1
+    strategy: constant-blending
+    gamma: 0.5
+  quality_weighting:
+    enabled: true
+    method: eawm
+    exponential_input: reward
+    use_reward_factor: false
+    beta: 1.0
+    wer_weight: 0.5
+    mos_weight: 0.5

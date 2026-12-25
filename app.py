@@ -7,6 +7,7 @@ import soundfile as sf
 import streamlit as st
 import streamlit.components.v1 as components
 import torch
+from momovoice.models.components.sampling import RW_ROUTE_STRATEGIES
 from momovoice.vocos import DEFAULT_VOCOS_CHECKPOINT, DEFAULT_VOCOS_CONFIG, decode, load_vocos
 
 APP_TITLE = "MoMoVoice-MoMo Suite"
@@ -264,7 +265,7 @@ def render_playground():
         temperature = st.slider("Temperature", min_value=0.3, max_value=1.2, value=0.67, step=0.05)
         routing_strategy = st.selectbox(
             "Reward head sampling",
-            ["Checkpoint default", "non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend"],
+            ["Checkpoint default", *RW_ROUTE_STRATEGIES],
             help="Select how an RW-Route checkpoint combines intelligibility and naturalness velocities.",
         )
         rw_route_sampling = None
@@ -274,6 +275,12 @@ def render_playground():
                 rw_route_sampling["head"] = st.selectbox("Head", ["intel", "nat"])
             elif routing_strategy == "constant-blending":
                 rw_route_sampling["gamma"] = st.slider("Intelligibility ratio (gamma)", 0.0, 1.0, 0.5, 0.01)
+            elif routing_strategy == "residual":
+                st.caption("Requires a residual checkpoint. Set both scales to zero for the base alone.")
+                for head in ("intel", "nat"):
+                    rw_route_sampling[f"{head}_scale"] = st.number_input(
+                        f"{head.title()} correction scale", min_value=0.0, value=0.0, step=0.1
+                    )
             else:
                 lower, upper = (0.01, 0.99) if routing_strategy == "linear-blend" else (0.0, 1.0)
                 rw_route_sampling["tau"] = st.slider("Crossover time (tau)", lower, upper, 0.5, 0.01)

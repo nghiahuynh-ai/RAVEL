@@ -373,6 +373,12 @@ sigmoid, weight clipping, or weight normalization is applied to the EAWM weights
 Training requires six-column metadata; unweighted validation also accepts
 four-column metadata. Duration and alignment losses retain their usual weights.
 
+For [single-run residual pretraining](docs/rw_route.md#residual-pretraining),
+run `python momovoice/train.py experiment=emilia-20k-residual` with the Emilia
+filelists configured. A direct readout after 16 shared DiT blocks learns
+ordinary OT-CFM. Four blocks per expert learn WER and UTMOS corrections
+from the first batch. The same checkpoint supports base-only sampling.
+
 Configure [DiT depth](docs/rw_route.md#configure-dit-depth) in
 [`configs/model/generator/default.yaml`](configs/model/generator/default.yaml).
 For 16 shared blocks and 2 blocks before each head's linear projection, use

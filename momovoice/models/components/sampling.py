@@ -8,7 +8,7 @@ from numbers import Integral, Real
 import torch
 
 
-RW_ROUTE_STRATEGIES = ("non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend")
+RW_ROUTE_STRATEGIES = ("non-blending", "constant-blending", "hard-switching", "linear-blend", "exp-blend", "residual")
 
 
 @dataclass(frozen=True)
@@ -20,13 +20,15 @@ class RWRouteSampling:
     gamma: float = 0.5
     tau: float = 0.5
     kappa: float = 4.0
+    intel_scale: float = 0.0
+    nat_scale: float = 0.0
 
     def __post_init__(self):
         if self.strategy not in RW_ROUTE_STRATEGIES:
             raise ValueError(f"rw_route.strategy must be one of {RW_ROUTE_STRATEGIES}.")
         if self.head not in ("intel", "nat"):
             raise ValueError("rw_route.head must be 'intel' or 'nat'.")
-        for name in ("gamma", "tau", "kappa"):
+        for name in ("gamma", "tau", "kappa", "intel_scale", "nat_scale"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
                 raise ValueError(f"rw_route.{name} must be a finite number.")
@@ -38,6 +40,10 @@ class RWRouteSampling:
             raise ValueError("rw_route.tau must be strictly between 0 and 1 for linear-blend.")
         if self.kappa < 0:
             raise ValueError("rw_route.kappa must be finite and non-negative.")
+        if self.intel_scale < 0 or self.nat_scale < 0:
+            raise ValueError("Residual scales must be non-negative.")
+        if self.strategy != "residual" and (self.intel_scale or self.nat_scale):
+            raise ValueError("Independent residual scales require rw_route.strategy=residual.")
 
     def with_overrides(self, options):
         """Resolve an immutable per-call override without changing the model."""
@@ -50,6 +56,8 @@ class RWRouteSampling:
         unknown = set(options) - {field.name for field in fields(self)}
         if unknown:
             raise ValueError(f"Unknown RW-Route sampling options: {', '.join(sorted(unknown))}.")
+        if self.strategy == "residual" and options.get("strategy", self.strategy) != "residual":
+            options = {"intel_scale": 0.0, "nat_scale": 0.0, **options}
         return replace(self, **options)
 
     @property
@@ -62,6 +70,8 @@ class RWRouteSampling:
 
     def intel_weight(self, time):
         """Return g(t) for global [B] or local [B, T] flow times."""
+        if self.strategy == "residual":
+            raise ValueError("Independent residual scales do not use a complementary gate.")
         time = time.float()
         if self.single_head is not None:
             return torch.full_like(time, float(self.single_head == "intel"))

@@ -12,7 +12,7 @@ d - dimension
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
@@ -826,6 +826,14 @@ class RewardTokenEmbedding(nn.Module):
         return self.projection(encoded.to(dtype=self.projection[0].weight.dtype)) + self.metric_identity
 
 
+class ResidualFields(NamedTuple):
+    """Training predictions, in the same expert order as the reward weights."""
+
+    base: torch.Tensor
+    deltas: tuple[torch.Tensor, ...]
+    z: torch.Tensor
+
+
 class Generator(nn.Module):
     """Speech generator."""
     def __init__(
@@ -853,6 +861,7 @@ class Generator(nn.Module):
         rw_route_experts=None,
         num_intel_layers=0,
         num_nat_layers=0,
+        residual_beta=None,
     ):
         super().__init__()
         for name, depth in (
@@ -878,8 +887,18 @@ class Generator(nn.Module):
         self.reward_num_bins = reward_num_bins
         self.rw_route = rw_route
         self.reward_experts = RewardExperts.from_options(rw_route_experts)
+        self.residual = residual_beta is not None
+        if self.residual:
+            if not rw_route:
+                raise ValueError("Residual pretraining requires RW-Route.")
+            # Both the targets and their squared regression error must fit in FP32.
+            if not 0 < residual_beta < 0.5 * math.log(torch.finfo(torch.float32).max):
+                raise ValueError("Residual beta must be positive and allow finite squared weights in float32.")
+            self.z_span = math.expm1(residual_beta)
         self.rw_route_sampling = RWRouteSampling(kappa=rw_route_kappa).with_overrides(rw_route_sampling)
-        if rw_route and len(self.reward_experts.heads) == 1:
+        if self.rw_route_sampling.strategy == "residual":
+            self.resolve_rw_route_sampling()
+        elif rw_route and len(self.reward_experts.heads) == 1:
             head = self.reward_experts.heads[0]
             selected = self.rw_route_sampling.single_head
             if selected is not None and selected != head:
@@ -921,13 +940,19 @@ class Generator(nn.Module):
             for head in self.reward_experts.heads:
                 self.head_blocks[head] = make_blocks(depths[head])
 
-        # Keep the original projection names for checkpoint compatibility.
-        self.proj_out = (
-            nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if not rw_route or self.reward_experts.wer else None
-        )
-        self.proj_out_quality = (
-            nn.Conv1d(self.model_dim, out_channels, kernel_size=1) if rw_route and self.reward_experts.mos else None
-        )
+        # A residual model uses the ordinary shared readout as its OT-CFM base.
+        # Keep corrections distinct from the legacy full-velocity projections.
+        def readout():
+            return nn.Conv1d(self.model_dim, out_channels, kernel_size=1)
+
+        self.proj_out = readout() if self.residual or not rw_route or self.reward_experts.wer else None
+        self.proj_out_quality = readout() if rw_route and not self.residual and self.reward_experts.mos else None
+        self.delta_projections = nn.ModuleDict()
+        if self.residual:
+            self.delta_projections.update({head: readout() for head in self.reward_experts.heads})
+            self.z_predictor = nn.Sequential(
+                nn.Linear(model_dim, model_dim), nn.SiLU(), nn.Linear(model_dim, len(self.reward_experts.heads))
+            )
 
         self.initialize_weights()
 
@@ -955,7 +980,7 @@ class Generator(nn.Module):
 
         nn.init.constant_(self.norm_out.linear.weight, 0)
         nn.init.constant_(self.norm_out.linear.bias, 0)
-        for projection in (self.proj_out, self.proj_out_quality):
+        for projection in (self.proj_out, self.proj_out_quality, *self.delta_projections.values()):
             if projection is not None:
                 nn.init.constant_(projection.weight, 0)
                 nn.init.constant_(projection.bias, 0)
@@ -968,6 +993,13 @@ class Generator(nn.Module):
         if options is not None and not self.rw_route:
             raise ValueError("RW-Route sampling options require an RW-Route reward-expert checkpoint.")
         routing = self.rw_route_sampling.with_overrides(options)
+        if routing.strategy == "residual":
+            if not self.residual:
+                raise ValueError("Independent residual scales require a residual checkpoint.")
+            for head in ("intel", "nat"):
+                if head not in self.reward_experts.heads and getattr(routing, f"{head}_scale"):
+                    raise ValueError(f"RW-Route head {head!r} is disabled.")
+            return routing
         if self.rw_route and len(self.reward_experts.heads) == 1:
             head = self.reward_experts.heads[0]
             if routing.single_head != head:
@@ -988,7 +1020,7 @@ class Generator(nn.Module):
         Partial heads are left for strict loading to reject. Only explicit warm
         starts drop disabled branches; ordinary checkpoint loading stays strict.
         """
-        if not self.rw_route:
+        if not self.rw_route or self.residual:
             return
         projections = {"intel": prefix + "proj_out.", "nat": prefix + "proj_out_quality."}
         blocks = {head: prefix + f"head_blocks.{head}." for head in projections}
@@ -1021,6 +1053,16 @@ class Generator(nn.Module):
             else:
                 x = block(x, t_emb, **attention)
         return x
+
+    def _predict_z(self, hidden, mask):
+        # Pool once per utterance. Scores never enter the network as features.
+        if mask is None:
+            pooled = hidden.mean(dim=1)
+        else:
+            valid = mask.transpose(1, 2).float()
+            pooled = (hidden * valid).sum(dim=1) / valid.sum(dim=1).clamp_min(1)
+        logits = self.z_predictor(pooled.to(hidden.dtype))
+        return 1.0 + self.z_span * logits.float().sigmoid()
 
     def forward(
         self,
@@ -1161,17 +1203,31 @@ class Generator(nn.Module):
             velocity = self.proj_out(x.transpose(1, 2))
             return velocity * mask if mask is not None else velocity
 
-        # Each selected branch starts from the same shared features. Single-head
-        # inference skips both the other branch's blocks and its projection.
+        # All branches see the same features. The base bypasses private blocks.
         heads = self.reward_experts.heads if return_heads or routing.single_head is None else (routing.single_head,)
         projections = {"intel": self.proj_out, "nat": self.proj_out_quality}
+        if self.residual:
+            base = self.proj_out(x.transpose(1, 2))
+            if mask is not None:
+                base = base * mask
+            projections = self.delta_projections
+            if not return_heads and routing.strategy == "residual":
+                scales = {"intel": routing.intel_scale, "nat": routing.nat_scale}
+                heads = tuple(head for head in heads if scales[head])
         velocities = []
         for head in heads:
             hidden = self._run_blocks(self.head_blocks[head], x, t_emb, **attention)
             velocity = projections[head](hidden.transpose(1, 2))
             velocities.append(velocity * mask if mask is not None else velocity)
         if return_heads:
+            if self.residual:
+                return ResidualFields(base, tuple(velocities), self._predict_z(x, mask))
             return tuple(velocities)
+        if self.residual:
+            if routing.strategy == "residual":
+                return sum((scales[head] * delta for head, delta in zip(heads, velocities)), start=base)
+            # Existing gates mix complete velocities and so retain one copy of the base.
+            velocities = [base + delta for delta in velocities]
         if len(velocities) == 1:
             return velocities[0]
         intelligibility, quality = velocities

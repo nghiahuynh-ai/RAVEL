@@ -150,6 +150,92 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+## Residual pretraining
+
+The [Emilia residual experiment](../configs/experiment/emilia-20k-residual.yaml)
+trains all components from scratch in one run using existing WER and UTMOS
+labels. Set the two paths below or use the configured Emilia filelists.
+
+```bash
+python momovoice/train.py experiment=emilia-20k-residual \
+  data.train_filelist_path=/path/train-reward.txt \
+  data.valid_filelist_path=/path/valid.txt
+```
+
+Training rows use `audio|speaker.npy|style.npy|text|wer|mos` with WER as a
+fraction and UTMOS on the 1–5 scale. Validation can use four columns.
+The preset stops at the scheduler's 1,200,000-step horizon. For a shorter
+run, set both `trainer.max_steps` and `model.scheduler.scheduler.total_steps`
+to the same value and keep `model.scheduler.scheduler.warmup_steps` below it.
+
+### Joint loss
+
+With `model.rw_route.residual=true`, a 1×1 projection immediately after
+the 16 shared blocks predicts the OT-CFM base velocity. Each expert has
+four private blocks and a zero-initialized projection for its correction.
+An MLP on the masked mean of the shared features predicts one normalizer
+per enabled expert per utterance. All parameters train together.
+
+This is a centered adaptation of [guidance matching](https://arxiv.org/html/2502.02150v3#A7).
+For each reward use the clipped score defined above with
+`exponential_input=reward`, `use_reward_factor=false` and shared `beta=1`.
+The batch statistics are diagnostics only. With noise \(x_0\), data \(x_1\),
+and \(u=x_1-x_0\), the targets are
+
+\[
+w_k=e^{\beta r_k},\qquad
+\hat Z_k=1+(e^\beta-1)\sigma(\mathrm{MLP}(\mathrm{pool}(h))_k),\qquad
+d_k=\left(1-\frac{\mathrm{sg}(\hat Z_k)}{w_k}\right)(u-\mathrm{sg}(v_b)).
+\]
+
+The base uses unweighted masked MSE. Each correction uses the existing
+valid-frame denominator with weights \(w_k\). The normalizer loss is the
+mean of \((\hat Z_k-w_k)^2\) over utterances and enabled experts. The
+default flow loss is
+
+\[
+L_{\rm flow}=L_{\rm base}+0.5L_{\rm intel}+0.5L_{\rm nat}+0.1L_Z .
+\]
+
+Set the last three coefficients with `model.quality_weighting.wer_weight`,
+`model.quality_weighting.mos_weight` and `model.rw_route.z_loss_weight`.
+Stop-gradient applies to the target only. The shared stack receives gradients
+through each prediction. Duration and alignment training stay unchanged.
+
+### Compare the fields
+
+Validation and generation default to the base plus half of each correction.
+The existing routes select or mix the corrected velocities. To specify
+independent scales, append one of these flag sets to the same generation
+command with matching prompts, speaker, style, noise seed and solver settings.
+
+```bash
+# Base alone
+--rw-route-strategy residual --rw-route-intel-scale 0 --rw-route-nat-scale 0
+# Base + Intel
+--rw-route-strategy residual --rw-route-intel-scale 1 --rw-route-nat-scale 0
+# Base + Nat
+--rw-route-strategy residual --rw-route-intel-scale 0 --rw-route-nat-scale 1
+# Base + both full corrections
+--rw-route-strategy residual --rw-route-intel-scale 1 --rw-route-nat-scale 1
+```
+
+The Python equivalent for the last case is
+`rw_route_sampling={"strategy": "residual", "intel_scale": 1, "nat_scale": 1}`.
+Scales must be finite and non-negative. A zero scale skips that branch.
+The normalizer MLP runs only for training. Neither scores nor a reward
+model are needed for inference.
+
+Inspect `rw_route/base_loss`, `z_loss`, `delta_cosine` and each expert's
+`*_delta_ratio` (correction norm divided by base norm), `*_z` and
+`*_abs_guidance` under the same prefix. Epoch metrics ending in
+`_t0_25`, `_t25_50`, `_t50_75` and `_t75_100` show mean
+\(|1-\hat Z_k/w_k|\) per flow-time quarter, omitting empty quarters.
+Check held-out WER, UTMOS and speaker similarity for each route. A difference
+between velocity fields alone does not establish useful specialization.
+The base also uses reward-trained features. To isolate the effect of the
+labels on pretraining, compare with a separate matched shuffled-label run.
+
 ## Inference and validation
 
 Flow time runs from `t=0` (noise) to `t=1` (clean speech). `intel` selects the
@@ -160,7 +246,7 @@ the existing `proj_out_quality` checkpoint name. Sampling uses
 v_{\mathrm{route}}=g(t)v_I+[1-g(t)]v_Q.
 \]
 
-Five strategies are available via `model.rw_route.strategy`:
+Five standard strategies are available via `model.rw_route.strategy`:
 
 | Strategy | Intel weight `g(t)` | Controls |
 |---|---|---|
