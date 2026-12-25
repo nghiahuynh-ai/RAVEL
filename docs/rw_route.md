@@ -150,6 +150,145 @@ and `quality/quality/*`, plus the separately reward-weighted head losses under
 `rw_route/intelligibility_loss` and `rw_route/quality_loss` before their lambdas.
 Only enabled experts produce these metrics.
 
+## Optional CTC and naturalness objectives
+
+These experiments give each expert a different training signal. Both retain
+the original reward-weighted velocity loss. The base `emilia-20k` experiment
+keeps `model.expert_objectives.enabled=false`.
+
+Run from the repository root on the training machine. These commands use
+two GPUs. Omit `trainer=ddp` for a single GPU. Check the filelist paths in
+[`configs/data/emilia-20k.yaml`](../configs/data/emilia-20k.yaml) first.
+
+### Online CTC in one training run
+
+Choose one of these presets. Both train the recognizer from scratch alongside
+MoMoVoice, with 16 shared DiT blocks and 4 private blocks per head. Both use
+1M optimizer updates and validate every 25k updates.
+
+```bash
+# Nat uses multi-scale mel gradients
+python -m momovoice.train experiment=emilia-20k-online-ctc-mel trainer=ddp
+
+# Nat uses adversarial loss and feature matching
+python -m momovoice.train experiment=emilia-20k-online-ctc-gan trainer=ddp
+```
+
+Every training step uses two CTC evaluations with the same phoneme targets.
+
+1. The recognizer learns from the full batch of real mels. It receives
+   `recognizer_weight * CTC(A(x_1), tokens)` regardless of flow time or reward.
+2. Intel estimates `x_tilde_1 = x_t + (1 - t) * v_intel` using the existing
+   forward pass. CTC on this estimate uses the recognizer with detached
+   parameters and dropout disabled. Gradients flow through its input to
+   Intel and the shared model. This adds no ODE sampling steps.
+
+The two losses share an optimizer step. The online recognizer has its own
+parameters, saved with the TTS checkpoint. Resume with `ckpt_path` to restore
+its weights, optimizer state and step count. Leave `ctc_checkpoint` unset.
+Recognition is bypassed during synthesis.
+
+The following settings live under `model.expert_objectives`.
+
+| Option | Online preset | Meaning |
+|---|---:|---|
+| `ctc_mode` | `online` | Train the recognizer on ground truth |
+| `recognizer_weight` | 1.0 | Scale the separate real-mel loss |
+| `ctc_weight` | 0.05 | Target coefficient for Intel CTC |
+| `ctc_warmup_steps` | 0 | Updates before applying Intel CTC |
+| `ctc_ramp_steps` | 50000 | Linear increase from the first eligible update |
+| `ctc_all_times` | true | Evaluate Intel at every sampled flow time |
+
+These presets apply Intel CTC starting at update 1 with coefficient 0.000001,
+reaching 0.05 at update 50000. Set `ctc_ramp_steps=0` for full weight from
+the start. To delay supervision until the recognizer has trained for 50k
+updates, set `ctc_warmup_steps=50000`. Nat uses the 0.3 to 0.8 time window.
+Set `ctc_all_times=false` to apply that window to Intel too.
+
+Track `rw_route/real_ctc_loss` for recognizer training, `rw_route/ctc_loss`
+for estimated mels and `rw_route/ctc_weight` for the active coefficient.
+Use `val/recognizer/token_error_rate` to check for blank predictions on held-out
+real speech. The online recognizer contributes a separate training loss.
+Its validation metrics do not enter the TTS validation loss.
+
+### Alternative with a pretrained recognizer
+
+First train the recognizer once.
+
+```bash
+CTC_RUN="$PWD/logs/phoneme-ctc/$(date +%Y%m%d-%H%M%S)"
+python -m momovoice.train experiment=emilia-20k-phoneme-ctc trainer=ddp \
+  hydra.run.dir="$CTC_RUN"
+CTC_CKPT="$CTC_RUN/checkpoints/phoneme-ctc-best.ckpt"
+```
+
+The recognizer learns from real mels and the same cleaned symbol sequences
+as the TTS model. CTC removes padding and interspersed blanks and skips
+empty or impossible alignments. The preset trains for 100k steps and
+selects the lowest `val/ctc` every 5k steps. Check `val/feasible_fraction`
+and `val/token_error_rate`. A recognizer predicting only blanks has a token
+error rate of 1 on nonempty targets. Verify that it learns to decode before
+using it for supervision. The metric includes all nonblank text symbols.
+
+Use a trusted local checkpoint with matching mel settings and token IDs.
+All workers need access to it during TTS training and resume. Inference
+works without the recognizer file. CTC requires `model.out_size=null` so
+the targets describe the complete utterance.
+
+Then choose a TTS experiment. The two frozen presets both train for 1M steps
+with 18 shared blocks, two private blocks per expert and validation every
+25k steps. Override `trainer.max_steps=100000` for a shorter pilot.
+
+```bash
+python -m momovoice.train experiment=emilia-20k-ctc-mel trainer=ddp \
+  model.expert_objectives.ctc_checkpoint="$CTC_CKPT"
+```
+
+For the adversarial comparison, use the same recognizer, seed and starting
+TTS weights. Keep the two runs in separate output directories.
+
+```bash
+python -m momovoice.train experiment=emilia-20k-ctc-gan trainer=ddp \
+  model.expert_objectives.ctc_checkpoint="$CTC_CKPT"
+```
+
+For a matched baseline, append `model.expert_objectives.enabled=false`
+and `run_name=emilia-20k-private-fm` to the mel command. For Intel-only
+auxiliary supervision set `model.expert_objectives.nat_objective=none`.
+For Nat-only supervision set `model.expert_objectives.ctc_weight=0`
+and omit the checkpoint. Both heads still receive their usual FM losses.
+
+### Objectives and diagnostics
+
+For each head, the estimate of clean speech is
+`x_hat = x_t + (1 - t) * velocity`. Both parallel and streaming training
+reuse the current flow sample. Nat and time-filtered CTC use utterances
+with `time_min <= t <= time_max`, initially 0.3 to 0.8. FM still covers all
+times. These are single-step estimates, so validate on fully sampled speech.
+
+| Head | Objective | Initial weights under `model.expert_objectives` |
+|---|---|---|
+| Intel | Mel-to-phoneme CTC with gradients through the predicted mel | `ctc_weight=0.05` |
+| Nat, `mel_gradient` | L1 error in temporal and frequency differences at pooling scales 1, 2 and 4 | `mel_gradient_weight=0.1` |
+| Nat, `gan` | Least-squares adversarial loss and L1 feature matching at two resolutions | `adversarial_weight=0.05`, `feature_matching_weight=0.5` |
+
+Treat these coefficients as starting values. The head coefficients
+`wer_weight` and `mos_weight` scale the corresponding FM and auxiliary terms.
+Per-example reward weights apply only to FM. The GAN uses one simultaneous
+optimizer step with separate gradients. Its discriminator learns from real
+and detached generated mels. Generator losses use detached discriminator
+parameters. Discriminator weights are saved for resume and bypassed at inference.
+
+Monitor `rw_route/aux_fraction`, `ctc_feasible_fraction`, `ctc_loss` and
+`auxiliary_loss` under the same prefix. Nat logs `mel_gradient_loss` or
+`adversarial_loss`, `feature_matching_loss` and `discriminator_loss`.
+Empty local windows contribute zero to time-filtered losses. The training `diff_loss` includes
+the weighted FM and auxiliary terms scaled by `diff_loss_weight`, plus the
+discriminator loss for GAN runs. Validation keeps the ordinary blended FM
+loss. Compare the isolated heads on identical prompts and seeds using
+`--rw-route-strategy non-blending` with `--rw-route-head intel` or
+`--rw-route-head nat`. Check both WER and listening quality alongside UTMOS.
+
 ## Inference and validation
 
 Flow time runs from `t=0` (noise) to `t=1` (clean speech). `intel` selects the

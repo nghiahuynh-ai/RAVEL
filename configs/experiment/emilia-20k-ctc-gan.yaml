@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - emilia-20k-ctc-mel
+  - _self_
+
+run_name: emilia-20k-ctc-gan
+tags: [emilia-20k, ctc, gan]
+model:
+  expert_objectives:
+    nat_objective: gan

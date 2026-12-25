@@ -17,6 +17,7 @@ from momovoice.models.components.conditioning import (
     guidance_coefficients,
     sample_condition_dropout,
 )
+from momovoice.models.components.expert_objectives import ExpertObjectives
 from momovoice.models.components.flow_matching import CFMForcingGenerator, FlowMatchingGenerator
 from momovoice.models.components.quality_weighting import QualityWeighting
 from momovoice.models.components.reward_conditioning import RewardConditioning
@@ -66,6 +67,7 @@ class MoMoVoice(BaseLightningClass):
         quality_weighting=None,
         reward_conditioning=None,
         rw_route=None,
+        expert_objectives=None,
     ):
         super().__init__()
 
@@ -103,6 +105,7 @@ class MoMoVoice(BaseLightningClass):
             ("rw_route", rw_route),
             ("quality_weighting", quality_weighting),
             ("reward_conditioning", reward_conditioning),
+            ("expert_objectives", expert_objectives),
         ):
             if options is not None and not isinstance(options.get("enabled", False), bool):
                 raise ValueError(f"{name}.enabled must be a boolean.")
@@ -244,6 +247,19 @@ class MoMoVoice(BaseLightningClass):
             ),
         )
 
+        self.expert_objectives = None
+        if expert_objectives is not None and expert_objectives.get("enabled", False):
+            self.expert_objectives = ExpertObjectives(
+                self.reward_experts,
+                recognizer_config=dict(
+                    n_feats=n_feats, n_vocab=n_vocab, sample_rate=sample_rate,
+                    hop_length=hop_length, blank_token_id=blank_token_id,
+                ),
+                **{key: value for key, value in expert_objectives.items() if key != "enabled"},
+            )
+            if self.expert_objectives.ctc_weight and out_size is not None:
+                raise ValueError("Phoneme CTC requires complete utterances. Set model.out_size=null.")
+
     def _ensure_reward_calibration(self):
         """Fit fixed empirical reward quantiles from training metadata, never a minibatch.
 
@@ -270,6 +286,8 @@ class MoMoVoice(BaseLightningClass):
         )
 
     def on_fit_start(self):
+        if self.expert_objectives is not None:
+            self.expert_objectives.prepare_recognizer(self.device)
         # FSDP/DeepSpeed may restore module buffers after this hook. Wait until
         # validation/train start in those strategies rather than fitting before
         # the checkpoint's calibrated boundaries have been restored.
@@ -284,6 +302,24 @@ class MoMoVoice(BaseLightningClass):
 
     def on_validation_start(self):
         self._ensure_reward_calibration()
+
+    def get_losses(self, batch):
+        losses = super().get_losses(batch)
+        auxiliary = self.expert_objectives
+        if self.training and auxiliary is not None and auxiliary.online_ctc:
+            # Keep real-mel CTC independent of sampled flow times and reward weights.
+            loss, feasible, _ = auxiliary.recognizer.real_mel_loss(batch)
+            losses["recognizer_loss"] = auxiliary.recognizer_weight * loss
+            self.generator.last_route_metrics.update(
+                real_ctc_loss=loss.detach(), real_ctc_feasible_fraction=feasible,
+            )
+        return losses
+
+    def validation_step(self, batch, batch_idx):
+        total = super().validation_step(batch, batch_idx)
+        if self.expert_objectives is not None and self.expert_objectives.online_ctc:
+            self.expert_objectives.recognizer.log_validation(batch, self, "val/recognizer")
+        return total
 
     def _prepare_reward_kwargs(self, batch_size, device, reward_bins, negative_reward_bins, reward_guidance_scale):
         if self.reward_conditioning is None:
@@ -957,10 +993,15 @@ class MoMoVoice(BaseLightningClass):
         dur_loss = duration_loss(logw, logw_, x_lengths)
         dur_loss = dur_loss * self.dur_loss_weight
         
+        auxiliary = self.expert_objectives if self.training else None
+        if auxiliary is not None:
+            if auxiliary.ctc_weight and out_size is not None:
+                raise ValueError("Phoneme CTC requires complete utterances. Set model.out_size=null.")
+            reward_kwargs["return_flow_state"] = True
         y, y_mask, attn = self._crop_training_segment(y, y_lengths, y_mask, attn, out_size)
         mu_y = self._expand_phoneme_condition(attn, mu_x)
         frame_condition = self._expand_phoneme_condition(attn, generator_features)
-        diff_loss, _ = self.generator.compute_loss(
+        diff_loss, state = self.generator.compute_loss(
             x1=y,
             mask=y_mask,
             cond=frame_condition,
@@ -971,7 +1012,13 @@ class MoMoVoice(BaseLightningClass):
             **({"sample_weights": sample_weights} if sample_weights is not None else {}),
             **reward_kwargs,
         )
-        diff_loss = diff_loss * self.diff_loss_weight
+        discriminator_loss = 0.0
+        if auxiliary is not None:
+            intel, nat, discriminator_loss, metrics = auxiliary(state, y, y_mask, x, x_lengths, step=self.global_step)
+            aux_loss = self.quality_weighting.wer_weight * intel + self.quality_weighting.mos_weight * nat
+            diff_loss = diff_loss + aux_loss
+            self.generator.last_route_metrics.update(metrics, auxiliary_loss=aux_loss.detach())
+        diff_loss = diff_loss * self.diff_loss_weight + discriminator_loss
 
         # MAS is discrete, so its path is treated as fixed. This loss supplies the
         # missing gradient that makes the alignment projection a valid mel-space prior.

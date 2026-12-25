@@ -75,6 +75,24 @@ rw_route:
   gamma: 0.5 # constant-blending: gamma*v_intel + (1-gamma)*v_nat.
   tau: 0.5 # Flow-time crossover; [0,1], strictly (0,1) for linear-blend.
   kappa: 4.0 # exp-blend: g(t)=sigmoid(2*kappa*(tau-t)); 0 gives constant 50/50 mixing.
+# Training only. Head coefficients still apply, per-sample EAWM weights affect FM only.
+expert_objectives:
+  enabled: false
+  ctc_weight: 0.0
+  ctc_mode: frozen # frozen | online
+  ctc_checkpoint: null # Local checkpoint from experiment=emilia-20k-phoneme-ctc.
+  ctc_all_times: false # When true, time_min/time_max apply only to Nat.
+  ctc_warmup_steps: 0 # Delay Intel supervision. Online recognition always starts immediately.
+  ctc_ramp_steps: 0 # Increase the Intel loss coefficient linearly to ctc_weight.
+  recognizer_weight: 1.0 # Online only, scales CTC on real mels.
+  recognizer_channels: 256
+  recognizer_layers: 8
+  nat_objective: none # none | mel_gradient | gan
+  mel_gradient_weight: 0.1
+  adversarial_weight: 0.05
+  feature_matching_weight: 0.5
+  time_min: 0.3
+  time_max: 0.8
 # Bootstrap the new acoustic prior before MAS is allowed to label it. This
 # matters when warm-starting a checkpoint whose MAS paths had already collapsed.
 alignment_bootstrap_steps: 10000

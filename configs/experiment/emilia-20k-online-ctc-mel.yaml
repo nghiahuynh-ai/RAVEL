@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - emilia-20k-ctc-mel
+  - _self_
+
+run_name: emilia-20k-online-ctc-mel
+tags: [emilia-20k, online-ctc, mel-gradient]
+model:
+  generator:
+    num_layers: 16
+    num_intel_layers: 4
+    num_nat_layers: 4
+  expert_objectives:
+    ctc_mode: online
+    ctc_all_times: true
+    ctc_ramp_steps: 50000

@@ -17,6 +17,15 @@ log = get_pylogger(__name__)
 
 
 @dataclass
+class FlowTrainingState:
+    """Reuse the actual training path for auxiliary supervision without resampling."""
+
+    xt: torch.Tensor
+    times: torch.Tensor
+    velocity: tuple[torch.Tensor, ...]
+
+
+@dataclass
 class StreamingMelWindow:
     mel: torch.Tensor
     start: int
@@ -383,6 +392,7 @@ class BASECFM(torch.nn.Module, ABC):
         drop_style=None,
         sample_weights=None,
         reward_bins=None,
+        return_flow_state=False,
     ):
         """Computes diffusion loss
 
@@ -428,21 +438,17 @@ class BASECFM(torch.nn.Module, ABC):
         xt = t * x1 + (1 - t) * x0
         u = x1 - x0
 
-        loss = self._flow_matching_loss(
-            self.estimator(
-                xt,
-                mask,
-                t.squeeze(),
-                spk_vectors=spk_vectors,
-                style_vectors=style_vectors,
-                cond=cond,
-                **reward_kwargs,
-            ),
-            u,
+        velocity = self.estimator(
+            xt,
             mask,
-            sample_weights,
+            t.squeeze(),
+            spk_vectors=spk_vectors,
+            style_vectors=style_vectors,
+            cond=cond,
+            **reward_kwargs,
         )
-        return loss, xt
+        loss = self._flow_matching_loss(velocity, u, mask, sample_weights)
+        return loss, FlowTrainingState(xt, t, velocity) if return_flow_state else xt
 
 
 class FlowMatchingGenerator(BASECFM):
@@ -791,6 +797,7 @@ class CFMForcingGenerator(BASECFM):
         drop_style=None,
         sample_weights=None,
         reward_bins=None,
+        return_flow_state=False,
     ):
         """Train every valid frame, isolating randomly sized chunks in streaming batches."""
         self._validate_condition(cond, mask)
@@ -824,4 +831,4 @@ class CFMForcingGenerator(BASECFM):
         )
         target = x1 - noise
         loss = self._flow_matching_loss(velocity, target, mask, sample_weights)
-        return loss, xt
+        return loss, FlowTrainingState(xt, times, velocity) if return_flow_state else xt

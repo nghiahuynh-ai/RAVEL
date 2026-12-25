@@ -1,0 +1,21 @@
+# @package _global_
+defaults:
+  - override /data: emilia-20k
+  - override /model: phoneme_ctc
+
+run_name: emilia-20k-phoneme-ctc
+tags: [emilia-20k, phoneme-ctc]
+test: false
+trainer:
+  max_steps: 100000
+  val_check_interval: 5000
+  check_val_every_n_epoch: null
+callbacks:
+  model_checkpoint:
+    monitor: val/ctc
+    mode: min
+    filename: phoneme-ctc-best
+    save_top_k: 1
+    save_last: false
+    enable_version_counter: false
+    save_on_train_epoch_end: false
